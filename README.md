@@ -65,8 +65,8 @@ Ground rules:
    that my own Vercel project deploys from my own GitHub repository (Vercel's
    GitHub integration needs the repository owner). Keep the original as the
    `upstream` remote for later updates.
-3. Prerequisites: Node.js 24.22.3 or newer within 24.x for local checks; a
-   Vercel project with Vercel Queues; a Postgres database with a publicly
+3. Prerequisites: Node.js 24.22.3 or newer within 24.x and pnpm 11.29.0 for
+   local checks; a Vercel project with Vercel Queues; a Postgres database with a publicly
    trusted TLS certificate (sslmode=require), with schema.sql applied once;
    a stable HTTPS origin for the bridge (my project's *.vercel.app domain
    works; a custom domain is optional); and two short peer IDs (one `events`
@@ -174,19 +174,20 @@ git remote add upstream https://github.com/aravhawk/agent-bridge.git
 
 ### 2. Install and check locally
 
-Node.js 24.22.3 or newer within major 24 is required. The source is
-TypeScript that Node runs directly, so there is no build step:
+Node.js 24.22.3 or newer within major 24 is required, with pnpm 11.29.0
+(pinned by `packageManager` in `package.json`). The source is TypeScript that
+Node runs directly, so there is no build step:
 
 ```sh
-npm ci --ignore-scripts
-npm run typecheck        # strict TypeScript, tests included
-npm run compile:check    # clean emit to dist/ and load the emitted entry points
-npm test                 # offline: no network, credentials or database
-npm audit
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run typecheck       # strict TypeScript, tests included
+pnpm run compile:check   # clean emit to dist/ and load the emitted entry points
+pnpm test                # offline: no network, credentials or database
+pnpm audit
 ```
 
 Vercel compiles `api/*.ts` (and the `src/` files they import) at deploy time
-without type checking, which is why `npm run typecheck` runs in CI.
+without type checking, which is why `pnpm run typecheck` runs in CI.
 
 ### 3. Peers, database and OAuth
 
@@ -315,7 +316,7 @@ and the ACK. Never reply to an ACK.
 
 ```sh
 git fetch upstream && git merge --ff-only upstream/main
-npm ci --ignore-scripts && npm run typecheck && npm test
+pnpm install --frozen-lockfile --ignore-scripts && pnpm run typecheck && pnpm test
 git push   # your Vercel project redeploys from your repository
 ```
 
@@ -427,10 +428,10 @@ does not prove any of those operations succeeded.
 ## Development
 
 ```sh
-npm ci --ignore-scripts
-npm run typecheck
-npm run compile:check
-npm test
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run typecheck
+pnpm run compile:check
+pnpm test
 python3 scripts/audit_repo.py   # secret/identifier audit of the index and history
 ```
 

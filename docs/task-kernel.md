@@ -233,7 +233,7 @@ With the repository's Node 24.22.3 toolchain:
 
 ```sh
 node --test test/task*.test.ts
-npm test
+pnpm test
 ```
 
 Fixtures use MemoryStore transactions, restart snapshots, fake data contexts,

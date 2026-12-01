@@ -26,14 +26,14 @@ Vercel SDK first, then `frontend.consume`; never expose a public raw queue endpo
 QStash remains the signed five-minute recovery source; no alarms or timers replace it.
 
 ```sh
-npm ci --ignore-scripts
-npm run typecheck
-npm run typecheck:cloudflare
-npm run compile:check
-npm run build:cloudflare
-npm test
-npm run profile:cloudflare
-npm audit --audit-level=moderate
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run typecheck
+pnpm run typecheck:cloudflare
+pnpm run compile:check
+pnpm run build:cloudflare
+pnpm test
+pnpm run profile:cloudflare
+pnpm audit --audit-level moderate
 ```
 
 Tests run an actual local workerd/SQLite object with synthetic identities, intercepted
