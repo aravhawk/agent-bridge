@@ -1,4 +1,4 @@
-// Clean-compile check for `npm run compile:check`: the JavaScript tsc emits
+// Clean-compile check for `pnpm run compile:check`: the JavaScript tsc emits
 // into dist/ keeps no relative `.ts` import specifiers, and every deployed
 // entry point (plus the runtime and the client helper) loads as an ES module.
 // Vercel compiles api/*.ts itself; this checks the same sources compile and

@@ -1,0 +1,13 @@
+# pnpm 11 reads settings from this file (not package.json "overrides").
+overrides:
+  zod: 4.6.7
+  minimatch: ^11.0.3
+  # GHSA-ghv9-86vm-4v8m / CVE-2026-137199: @vercel/blob -> execa pulls cross-spawn.
+  # ^7.1.2 = the fixed 7.x line execa expects (8.0.0 is a new major).
+  cross-spawn: ^7.1.2
+
+# Dependency install scripts stay off, matching the previous `npm ci --ignore-scripts`
+# posture. esbuild and workerd ship prebuilt platform binaries via optional deps.
+allowBuilds:
+  esbuild: false
+  workerd: false

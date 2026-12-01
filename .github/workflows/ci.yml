@@ -10,17 +10,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Installs the pnpm version pinned by package.json "packageManager".
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.22.3'
-          cache: npm
-      - run: npm ci --ignore-scripts
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       # Vercel compiles api/*.ts without type checking (noCheck), so the strict
       # typecheck and a clean emitted-JavaScript compile/load check gate here.
-      - run: npm run typecheck
-      - run: npm run typecheck:cloudflare
-      - run: npm run build:cloudflare
-      - run: npm run compile:check
-      - run: npm test
-      - run: npm audit --audit-level=moderate
+      - run: pnpm run typecheck
+      - run: pnpm run typecheck:cloudflare
+      - run: pnpm run build:cloudflare
+      - run: pnpm run compile:check
+      - run: pnpm test
+      - run: pnpm audit --audit-level moderate
       - run: python3 scripts/audit_repo.py
