@@ -11,3 +11,9 @@ overrides:
 allowBuilds:
   esbuild: false
   workerd: false
+
+# @types/node's Request/Response/fetch globals come from undici-types. Vercel's
+# TypeScript pass resolves without following symlinks, so it cannot reach
+# undici-types inside pnpm's isolated store; hoist it to node_modules/.
+publicHoistPattern:
+  - undici-types
