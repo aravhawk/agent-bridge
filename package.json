@@ -24,15 +24,15 @@
     "profile:cloudflare": "node scripts/profile-cloudflare.ts"
   },
   "dependencies": {
-    "@vercel/blob": "2.8.2",
-    "@vercel/queue": "0.10.0",
+    "@vercel/blob": "2.9.0",
+    "@vercel/queue": "0.11.0",
     "ipaddr.js": "2.5.0",
     "jose": "6.2.19",
     "pg": "8.23.1",
-    "standardwebhooks": "1.1.1"
+    "standardwebhooks": "1.3.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261116.1",
+    "@cloudflare/workers-types": "5.20261129.1",
     "@types/node": "24.19.2",
     "@types/pg": "8.23.1",
     "esbuild": "0.28.2",
