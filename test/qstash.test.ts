@@ -124,7 +124,9 @@ test('qstash NumericDate: fractional seconds preserve time bounds and replay exp
       assert.equal(tick.expiresAt, (claims.exp ?? seconds + 300) * 1000);
       const state = emptyState(); recordTick(state, tick.jti, tick.expiresAt, start);
       assert.equal(tickSeen(state, tick.jti, tick.expiresAt - 0.5), true);
-      assert.equal(tickSeen(state, tick.jti, tick.expiresAt), false);
+      // Still remembered while the verifier's clock tolerance would admit it.
+      assert.equal(tickSeen(state, tick.jti, tick.expiresAt + 5000 - 0.5), true);
+      assert.equal(tickSeen(state, tick.jti, tick.expiresAt + 5000), false);
     }
   }
   // No truncation/rounding may admit a token across an existing time bound.
@@ -282,9 +284,9 @@ test('qstash route: a replayed delivery is a no-op; overlapping ticks wake once'
   const replay = await f.deliver({ signature });
   assert.deepEqual(await replay.json(), { status: 'duplicate_tick' });
   assert.equal(dispatched(f).length, 1);
-  // The replay record is bounded by token expiry and holds no content.
+  // The replay record is bounded by token expiry plus clock tolerance and holds no content.
   const ticks = f.document().schedulerTicks as Record<string, number>;
-  assert.ok(Object.values(ticks).every(until => until <= noon + 10 * MINUTE + 1000));
+  assert.ok(Object.values(ticks).every(until => until <= noon + 10 * MINUTE + 5000 + 1000));
   assert.equal(JSON.stringify(ticks).includes(DEST), false);
 });
 
@@ -329,9 +331,10 @@ test('qstash replay cache: every accepted jti is representable, including reserv
     assert.equal(tickSeen(state, jti, start), false, jti);
     recordTick(state, jti, start + 300000, start);
     assert.equal(tickSeen(state, jti, start), true, jti);
-    assert.equal(tickSeen(state, jti, start + 300000), false, `${jti} expires`);
+    assert.equal(tickSeen(state, jti, start + 300000), true, `${jti} kept through clock tolerance`);
+    assert.equal(tickSeen(state, jti, start + 305000), false, `${jti} expires`);
     assert.equal(Object.getPrototypeOf(state.schedulerTicks), Object.prototype, 'prototype untouched');
-    assert.deepEqual(JSON.parse(JSON.stringify(state)).schedulerTicks, { ['j:' + jti]: start + 300000 }, 'survives a JSON round trip');
+    assert.deepEqual(JSON.parse(JSON.stringify(state)).schedulerTicks, { ['j:' + jti]: start + 305000 }, 'survives a JSON round trip');
   }
   // End to end: a signed tick whose jti is '__proto__' is replay-suppressed like any other.
   const f = await fixture();
@@ -517,4 +520,19 @@ test('qstash diagnostic route: unchanged HTTP rejection/body/headers, no pre-aut
   t.mock.method(console,'warn',()=>{throw Error(poison);});
   const ignored=await f.deliver({signature:bad});assert.equal(ignored.status,489);
   assert.deepEqual(await ignored.json(),{error:'scheduler_signature_invalid'});
+});
+
+test('qstash replay: a tick accepted inside the exp clock tolerance cannot be replayed there', async () => {
+  const signature = await sign({ at: start });
+  const tick = await verify(signature);
+  const state = emptyState(); recordTick(state, tick.jti, tick.expiresAt, start);
+  // jose still admits the token a few seconds past exp (clockTolerance)...
+  const late = tick.expiresAt + 3000;
+  const again = await verify(signature, { now: late });
+  assert.equal(again.jti, tick.jti);
+  // ...so the replay record must still be live at that instant.
+  assert.equal(tickSeen(state, again.jti, late), true);
+  // Pruning on a later record keeps it as well.
+  recordTick(state, 'jwt_other', late + 60000, late);
+  assert.equal(tickSeen(state, tick.jti, late), true);
 });
