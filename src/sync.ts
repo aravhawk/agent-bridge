@@ -108,6 +108,41 @@ export function nextFlushBoundary(now: Millis): Millis {
   throw new Error('no_flush_boundary');
 }
 export const chicagoDate = (ms: number): string => chicagoWall(ms).date;
+
+// --- Digest schedule ---------------------------------------------------------
+// Digest-lane items wait for fixed America/Chicago wall times (default 07:30
+// and 19:30, just before the 8 AM and 8 PM reports) instead of the 2-hour
+// window, so they may wait about 12 hours: DIGEST_MESSAGE_TTL_MS keeps them
+// live until the next scheduled time. A time that does not exist (spring
+// forward) fires one hour later; a repeated one (fall back) fires once, at its
+// first occurrence.
+export const DIGEST_FLUSH_FLAG = 'BRIDGE_DIGEST_FLUSH_TIMES';
+export const DEFAULT_DIGEST_FLUSH_TIMES = Object.freeze([7 * 60 + 30, 19 * 60 + 30]);
+export const DIGEST_MESSAGE_TTL_MS = 24 * HOUR;
+// Live (non-ACK) messages at which digest items stop waiting for the digest
+// schedule and flush at the next SYNC boundary: the store refuses new sends at
+// 100, and queued items are held until acknowledged.
+export const SYNC_PRESSURE_MESSAGES = 80;
+/** 'HH:MM' list (minutes after local midnight). Unset or empty: the defaults; malformed: invalid (defaults apply). */
+export function digestFlushTimes(value: unknown): { configured: boolean; valid: boolean; minutes: readonly number[] } {
+  if (typeof value !== 'string' || !value.trim()) return { configured: typeof value === 'string', valid: true, minutes: DEFAULT_DIGEST_FLUSH_TIMES };
+  const parts = value.split(',').map(t => /^\s*([01]\d|2[0-3]):([0-5]\d)\s*$/.exec(t));
+  if (parts.some(m => !m)) return { configured: true, valid: false, minutes: DEFAULT_DIGEST_FLUSH_TIMES };
+  return { configured: true, valid: true, minutes: [...new Set(parts.map(m => Number(m![1]) * 60 + Number(m![2])))].sort((a, b) => a - b) };
+}
+function digestInstant(date: string, minutes: number): Millis {
+  const [y, m, d] = date.split('-').map(Number) as [number, number, number], local = Date.UTC(y, m - 1, d, 0, minutes);
+  const exact = [5, 6].map(h => local + h * HOUR).filter(u => chicagoWall(u).key === local);
+  return exact.length ? Math.min(...exact) : local + 6 * HOUR; // Gap: the standard-time reading, one hour later.
+}
+function digestInstants(times: readonly number[], now: Millis): Millis[] {
+  // Calendar arithmetic: stepping by 24 elapsed hours could jump a 23-hour day.
+  const [y, m, d] = chicagoDate(now).split('-').map(Number) as [number, number, number];
+  const dates = [-2, -1, 0, 1, 2].map(k => new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10));
+  return dates.flatMap(date => times.map(t => digestInstant(date, t))).sort((a, b) => a - b);
+}
+export const latestDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).filter(u => u <= now).at(-1)!;
+export const nextDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).find(u => u > now)!;
 // Real hours in a Chicago calendar day: 23 (spring forward), 24 or 25 (fall back).
 const dayHours = new Map<string, number>();
 export function chicagoDayHours(date: string): number {
@@ -274,7 +309,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: now,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
-    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}), ...extra };
+    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
+    ...(item.sync!.lane ? { lane: item.sync!.lane } : {}), ...extra };
 }
 // Unacknowledged batches whose replay lifetime is over: their unhandled items
 // go back to the queue (a newer same-subject update supersedes them).
@@ -623,8 +659,11 @@ const strandedItems = (state: BridgeState, stranded: BatchMessage[]): StoredMess
 // as with a WAKE), or, with nothing else due, the oldest one is delivered on
 // its own; either way one wake and one daily-cap slot.
 export function flushDue(state: BridgeState, now: Millis,
-  { policyIds, recipients = [] }: { policyIds: PolicyIds | null | undefined; recipients?: readonly string[] }): FlushResult {
+  { policyIds, recipients = [], digestTimes = DEFAULT_DIGEST_FLUSH_TIMES }: { policyIds: PolicyIds | null | undefined;
+    recipients?: readonly string[]; digestTimes?: readonly number[] }): FlushResult {
   const boundary = latestFlushBoundary(now), nextRun = Math.floor(now / HOUR) * HOUR + HOUR;
+  const digestAt = latestDigestFlush(digestTimes, now);
+  const pressure = Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= SYNC_PRESSURE_MESSAGES;
   const day = chicagoDate(now), results: FlushOutcome[] = [];
   for (const recipient of PEER_IDS) {
     const queue = queueOf(state, recipient);
@@ -651,13 +690,24 @@ export function flushDue(state: BridgeState, now: Millis,
       reason = 'rollback';
     } else {
       const due = [...live, ...strandedItems(state, stranded)];
-      const oldest = Math.min(...due.map(m => m.sync?.queuedAt ?? m.storedAt));
-      reason = boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
-        : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
-          : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring' : null;
+      // Digest-lane items never trigger the 2-hour rules; they ride any flush.
+      const queuedAt = (m: StoredMessage) => m.sync?.queuedAt ?? m.storedAt;
+      const routine = due.filter(m => m.sync?.lane !== 'digest' || !live.includes(m)), digest = live.filter(m => m.sync?.lane === 'digest');
+      const oldest = Math.min(...routine.map(queuedAt));
+      // A due digest time comes first: it is outside the SYNC cap, so a capped
+      // trigger can never hold digest data (routine items ride along). Under
+      // pressure the even-hour cadence replaces the digest times (one wake, not two).
+      reason = !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
+        : boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
+          : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
+            : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
+              // Under store pressure, digest items fall back to the SYNC even-hour cadence.
+              : pressure && boundary > (queue.lastFlushBoundary ?? -Infinity) && digest.some(m => queuedAt(m) < boundary) ? 'pressure' : null;
       if (!reason) continue;
       if (queue.flushDay !== day) { queue.flushDay = day; queue.flushCount = 0; }
-      if ((queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
+      // Digest flushes (at most one per configured time) never spend SYNC cap slots,
+      // so they cannot push routine SYNC data past its 2-hour maximum.
+      if (reason !== 'digest' && (queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
     }
     let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true }) : null;
     let carried = stranded;
@@ -680,8 +730,8 @@ export function flushDue(state: BridgeState, now: Millis,
     const rehomed = fitting.length + (batch === stranded[0] ? 1 : 0);
     if (batch === stranded[0]) Object.assign(batch.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });
     batch.syncBatch.trigger = reason;
-    queue.lastFlushBoundary = boundary;
-    if (reason !== 'rollback') queue.flushCount!++; // Set on the non-rollback path above.
+    queue.lastFlushBoundary = boundary; queue.lastDigestFlush = digestAt;
+    if (reason !== 'rollback' && reason !== 'digest') queue.flushCount!++; // Set on the non-rollback path above.
     (queue.undispatched ||= []).push(batch.envelope.id);
     results.push({ recipient, outcome: 'flushed', reason, items: live.length ? batch.syncBatch.itemIds.length : 0,
       ...(rehomed ? { rehomedBatches: rehomed } : {}) });
