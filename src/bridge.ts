@@ -432,7 +432,10 @@ export class Bridge {
   }
   // Scheduled flush (trigger route): see flushDue. Returns message IDs still to be
   // published for dispatch.
-  async flushSync(): Promise<FlushResult> {
+  // withWakeCounts adds the per-day wake counts read in the same transaction.
+  async flushSync(): Promise<FlushResult>;
+  async flushSync(options: { withWakeCounts: true }): Promise<FlushResult & { wakeCounts: WakeCounts }>;
+  async flushSync({ withWakeCounts = false } = {}): Promise<FlushResult & { wakeCounts?: WakeCounts }> {
     const initial = this.syncConfiguration();
     if (!initial.valid) fail('wake_sync_configuration_invalid', 503);
     return this.store.transaction(state => {
@@ -441,11 +444,10 @@ export class Bridge {
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
       const now = this.clock(); retainMessages(state, now);
-      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
+      const result = flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
+      return withWakeCounts ? { ...result, wakeCounts: wakeCounts(state, this.clock()) } : result;
     });
   }
-  // Per-day, per-cause wake counts (observation only; see appendDeliveryJobs).
-  async wakeCounts(): Promise<WakeCounts> { return this.store.transaction(state => wakeCounts(state)); }
   async markSyncDispatched(ids: readonly string[]): Promise<void> {
     return this.store.transaction(state => { markDispatched(state, ids); });
   }
