@@ -509,7 +509,8 @@ The implementation does not settle the following. Resolve them before setting
   [flagged receiver contract](inbox-policy.md#flagged-receiver-contract): exact
   native-event reads, claim-held batches only, truthful completion/dispositions
   and immediate terminal ACKs. No model polling or all-turn inbox reads are
-  required; `bridge_inbox_read` is optional manual recovery. The signed
+  required; `bridge_inbox_read` is manual recovery and, for receivers that
+  accept `digest` items, the read at the start of their scheduled report runs. The signed
   scheduler's bounded receipt-aware notifications cover live unacknowledged
   batches (including accepted HTTP delivery without a receipt), subject to
   existing authorization, claims, retry and daily-wake budgets. Recovery spends

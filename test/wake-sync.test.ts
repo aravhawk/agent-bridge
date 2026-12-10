@@ -1217,7 +1217,7 @@ test('runtime: tool schemas, readiness and inbox tool follow the per-recipient f
   for (const field of ['class', 'subject', 'effectiveAt', 'dueAt']) {
     assert.ok(schema.properties[field], field); assert.equal(schema.required!.includes(field), false);
   }
-  assert.deepEqual(schema.properties.class!.enum, ['wake', 'sync']);
+  assert.deepEqual(schema.properties.class!.enum, ['wake', 'sync', 'digest']);
   const complete = fridayTools.find(t => t.name === 'bridge_receipt_complete')!.inputSchema;
   assert.equal(complete.properties.syncBatchIds!.type, 'array'); assert.equal(complete.required!.includes('syncBatchIds'), false);
   assert.deepEqual(complete.required, ['messageId', 'claimId', 'hostedEventId', 'hostedTurnId']);
@@ -2694,4 +2694,58 @@ test('runtime: BRIDGE_DIGEST_FLUSH_TIMES validity is reported only once set', as
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, true);
   f.env.BRIDGE_DIGEST_FLUSH_TIMES = undefined;
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, undefined);
+});
+
+// --- DIGEST class (opt-in per message) -------------------------------------------
+test('digest class: validated with a 24h lifetime; classification is opt-in and promotes anything due before the next digest', () => {
+  const draft = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(start),
+    threadId: randomUUID(), route: 'inbox', text: 'FYI.', class: 'digest' };
+  assert.equal(validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR) }, jarvis, start).envelope.class, 'digest');
+  assert.throws(() => validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR + 1000) }, jarvis, start), /invalid_message_lifetime/);
+  // start is 10:30 CDT: the next digest time is 19:30 CDT (00:30Z), so the deadline is 20:00 CDT.
+  const deadline = Date.UTC(2026, 9, 20, 1, 0);
+  assert.deepEqual(classify({ class: 'digest', expiresAt: iso(start + 24 * HOUR) }, start), { class: 'digest' });
+  assert.deepEqual(classify({ class: 'digest', dueAt: iso(deadline) }, start), { class: 'wake', promoted: 'due_before_sync_deadline' });
+  assert.deepEqual(classify({ class: 'digest', dueAt: iso(deadline + 1000) }, start), { class: 'digest' });
+  assert.deepEqual(classify({ class: 'digest', expiresAt: iso(deadline) }, start), { class: 'wake', promoted: 'expires_before_sync_deadline' });
+  assert.deepEqual(classify({ class: 'digest', kind: 'handoff_request' }, start), { class: 'wake', promoted: 'handoff_requires_wake' });
+  assert.deepEqual(classify({}, start), { class: 'wake' }, 'unlabeled stays WAKE');
+  assert.deepEqual(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start, [12 * 60]), { class: 'digest' },
+    'configured times move the deadline (12:00 -> the 2h30m floor)');
+  assert.equal(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start).class, 'wake');
+});
+test('digest class: queued without a wake, read by bridge_inbox_read, and an all-digest batch gets no recovery wakes', async () => {
+  const f = await fixture();
+  const d = f.message('jarvis', { class: 'digest', text: 'Logged decision.', expiresAt: iso(start + 24 * HOUR) });
+  const sent = await f.send(d);
+  assert.deepEqual([sent.class, sent.delivery, sent.jobIds], ['digest', 'batched', []]);
+  assert.equal((await f.bridge.status(jarvis, { messageId: d.id })).sync!.class, 'digest');
+  f.set(noon + 5000);
+  assert.deepEqual((await f.bridge.flushSync()).results, [], 'no SYNC-boundary wake');
+  const read = await f.bridge.inboxRead(friday);
+  assert.deepEqual(read.syncBatches.map(b => b!.items.map(i => [i.messageId, i.class])), [[[d.id, 'digest']]]);
+  const batch = read.syncBatches[0]!.messageId;
+  assert.ok((await f.handle(friday, batch)).ackMessageId);
+  assert.equal(wakeCounts(f.snapshot())['2026-10-19']?.friday, undefined, 'friday was never woken');
+  // Carried by a WAKE that was accepted but never read: SYNC data would be recovered, digest data is not.
+  const g = await fixture();
+  await g.send(g.message('jarvis', { class: 'digest', text: 'FYI.', expiresAt: iso(start + 24 * HOUR) }));
+  const w = g.message(); await g.send(w);
+  await g.store.transaction(s => { for (const id of s.messages[w.id]!.jobIds) s.jobs[id]!.state = 'accepted'; });
+  g.set(noon + 5000);
+  assert.deepEqual((await g.bridge.flushSync()).results, []);
+  g.set(start + 3 * HOUR); // Unread carrier past the 2-hour wait: a SYNC batch would be re-homed now.
+  assert.deepEqual((await g.bridge.flushSync()).results, []);
+  const carried = g.snapshot().messages[w.id]!.syncBatchIds![0]!;
+  assert.equal(g.snapshot().messages[carried]!.syncBatch!.recovery, undefined);
+  const h = structuredClone(g.store.state);
+  assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches.map(b => b!.messageId), [carried], 'still outstanding for the report read');
+  // Had the report read not run, the 19:30 CDT fallback re-delivers it once.
+  g.store.state = h; g.set(Date.UTC(2026, 9, 20, 0, 30, 5));
+  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 0, rehomedBatches: 1 }]);
+});
+test('digest class: a recipient without wake/sync gets it as an ordinary WAKE', async () => {
+  const f = await fixture({ recipients: [] });
+  const sent = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }));
+  assert.equal(sent.jobIds.length, 1); assert.equal(sent.delivery, undefined);
 });
