@@ -2571,7 +2571,10 @@ test('quiet ACKs: with the option on, ACKs to friday are stored and reported but
   const toFriday = f.message('jarvis'); await f.send(toFriday);
   const back = await f.handle(f.principal('friday'), toFriday.id);
   assert.equal(ackJobs(f.snapshot(), back.ackMessageId).length, 1);
-  assert.deepEqual(wakeCounts(f.snapshot())['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+  const probe = { id: randomUUID(), testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'friday', to: 'jarvis', kind: 'probe', sentAt: iso(start), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
+  await f.bridge.send(f.principal('friday'), probe);
+  assert.equal((await f.handle(jarvis, probe.id)).jobIds!.length, 1, 'a probe ACK is never quiet');
 });
 test('quiet ACKs: a batch ACK to friday is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
   const quiet = await fixture({ recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
@@ -2611,8 +2614,9 @@ test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reporte
 test('dedupe: exact subjectless repeats collapse into the newest, with repeatCount and collapsedInto recorded', async () => {
   const f = await fixture();
   const a = f.sync('jarvis', { text: 'Build green.' }), b = f.sync('jarvis', { text: '  Build   green. ' }), c = f.sync('jarvis', { text: 'Build green.' });
-  for (const m of [a, b, c]) assert.equal((await f.send(m)).delivery, 'batched');
+  for (const m of [a, b, c]) { assert.equal((await f.send(m)).delivery, 'batched'); f.advance(MINUTE); }
   const s = f.snapshot();
+  assert.equal(s.messages[c.id]!.sync!.queuedAt, start, 'the earliest queue time is kept: repeats never postpone a flush');
   assert.deepEqual([a, b].map(m => [s.messages[m.id]!.sync!.state, s.messages[m.id]!.sync!.collapsedInto]), [['superseded', b.id], ['superseded', c.id]],
     'each repeat folds into the next; the newest carries the total');
   assert.equal(s.messages[c.id]!.sync!.repeatCount, 3);
@@ -2626,15 +2630,28 @@ test('dedupe: different text or kind, effective/due times, subjects and WAKE sen
   const base = { text: 'Same words.' };
   const kept = [f.sync('jarvis', base), f.sync('jarvis', { ...base, text: 'Other words.' }), f.sync('jarvis', { ...base, kind: 'message' }),
     f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }),
-    f.sync('jarvis', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, subject: 'S' })];
+    f.sync('jarvis', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, subject: 'S' }),
+    f.sync('jarvis', { ...base, expiresAt: iso(start + 2 * HOUR + 31 * MINUTE) })]; // A shorter-lived repeat never replaces a copy.
   for (const m of kept) assert.equal((await f.send(m)).delivery, 'batched');
   // An identical subjectless WAKE does not supersede the queued SYNC copy (it carries it instead).
   const wake = f.message('jarvis', base); const sent = await f.send(wake);
   assert.equal(sent.piggybackedSyncItems, kept.length);
   const s = f.snapshot();
   for (const m of kept) assert.equal(s.messages[m.id]!.sync!.collapsedInto, undefined, m.id);
-  assert.equal(textKey({ ...wake, kind: 'handoff_request' } as unknown as Envelope), undefined);
-  assert.match(textKey(wake as unknown as Envelope)!, /^t:[a-f0-9]{64}$/);
+  const owner = 'a'.repeat(64);
+  assert.equal(textKey({ ...wake, kind: 'handoff_request' } as unknown as Envelope, owner), undefined);
+  assert.match(textKey(wake as unknown as Envelope, owner)!, /^t:[a-f0-9]{64}$/);
+  assert.notEqual(textKey(wake as unknown as Envelope, owner), textKey(wake as unknown as Envelope, 'b'.repeat(64)), 'never across owners');
+});
+test('dedupe: a reclaimed, previously presented copy keeps its own slot instead of folding into a pending repeat', async () => {
+  const f = await fixture();
+  const a = f.sync('jarvis', { text: 'Build green.', expiresAt: iso(start + 12 * HOUR) }); await f.send(a);
+  await f.bridge.inboxRead(friday); // Presented live, never acknowledged.
+  f.advance(MINUTE);
+  const b = f.sync('jarvis', { text: 'Build green.', expiresAt: iso(start + 12 * HOUR) }); await f.send(b);
+  f.set(start + 12 * HOUR + 2 * MINUTE); await f.bridge.inboxRead(friday); // Reclaim runs.
+  const s = f.snapshot();
+  assert.notEqual(s.messages[a.id]!.sync!.state, 'superseded'); assert.equal(s.messages[a.id]!.sync!.collapsedInto, undefined);
 });
 
 // --- Digest schedule, digest lane and pressure flush -----------------------------
