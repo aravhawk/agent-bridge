@@ -2666,6 +2666,8 @@ test('digest schedule: HH:MM parsing, defaults, and America/Chicago instants acr
   assert.equal(latestDigestFlush(times, at('2026-12-10T13:29:59Z')), at('2026-12-10T01:30:00Z'), 'previous evening');
   // 02:30 does not exist on 2027-03-14: it fires once, at 03:30 CDT.
   assert.equal(nextDigestFlush([150], at('2027-03-14T06:00:00Z')), at('2027-03-14T08:30:00Z'));
+  assert.equal(nextDigestFlush(times, at('2027-03-14T05:30:00Z')), at('2027-03-14T12:30:00Z'), 'the 23-hour day is not skipped');
+  assert.equal(latestDigestFlush(times, at('2027-03-15T05:30:00Z')), at('2027-03-15T00:30:00Z'));
   // 01:30 happens twice on 2026-11-01: only the first (CDT) occurrence fires.
   assert.equal(nextDigestFlush([90], at('2026-11-01T05:00:00Z')), at('2026-11-01T06:30:00Z'));
   assert.equal(nextDigestFlush([90], at('2026-11-01T06:30:00Z')), at('2026-11-02T07:30:00Z'));
@@ -2679,6 +2681,7 @@ test('digest lane: waits past SYNC boundaries and the 2-hour window, flushes onc
   }
   f.set(Date.UTC(2026, 9, 20, 0, 30, 5)); // 19:30 CDT
   assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 1 }]);
+  assert.equal(f.snapshot().syncQueues!.friday!.flushCount ?? 0, 0, 'digest flushes spend no SYNC cap slot');
   f.set(Date.UTC(2026, 9, 20, 0, 40));
   assert.deepEqual((await f.bridge.flushSync()).results, []);
   const custom = await fixture({ bridgeOptions: { digestFlushTimes: () => [12 * 60] } });

@@ -136,8 +136,10 @@ function digestInstant(date: string, minutes: number): Millis {
   return exact.length ? Math.min(...exact) : local + 6 * HOUR; // Gap: the standard-time reading, one hour later.
 }
 function digestInstants(times: readonly number[], now: Millis): Millis[] {
-  const dates = new Set([-2, -1, 0, 1, 2].map(k => chicagoDate(now + k * 24 * HOUR)));
-  return [...dates].flatMap(date => times.map(t => digestInstant(date, t))).sort((a, b) => a - b);
+  // Calendar arithmetic: stepping by 24 elapsed hours could jump a 23-hour day.
+  const [y, m, d] = chicagoDate(now).split('-').map(Number) as [number, number, number];
+  const dates = [-2, -1, 0, 1, 2].map(k => new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10));
+  return dates.flatMap(date => times.map(t => digestInstant(date, t))).sort((a, b) => a - b);
 }
 export const latestDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).filter(u => u <= now).at(-1)!;
 export const nextDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).find(u => u > now)!;
@@ -307,7 +309,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: now,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
-    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}), ...extra };
+    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
+    ...(item.sync!.lane ? { lane: item.sync!.lane } : {}), ...extra };
 }
 // Unacknowledged batches whose replay lifetime is over: their unhandled items
 // go back to the queue (a newer same-subject update supersedes them).
@@ -694,12 +697,15 @@ export function flushDue(state: BridgeState, now: Millis,
       reason = boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
         : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
           : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
-            : digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
+            // Under pressure the even-hour cadence replaces the digest times (one wake, not two).
+            : !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
               // Under store pressure, digest items fall back to the SYNC even-hour cadence.
               : pressure && boundary > (queue.lastFlushBoundary ?? -Infinity) && digest.some(m => queuedAt(m) < boundary) ? 'pressure' : null;
       if (!reason) continue;
       if (queue.flushDay !== day) { queue.flushDay = day; queue.flushCount = 0; }
-      if ((queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
+      // Digest flushes (at most one per configured time) never spend SYNC cap slots,
+      // so they cannot push routine SYNC data past its 2-hour maximum.
+      if (reason !== 'digest' && (queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
     }
     let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true }) : null;
     let carried = stranded;
@@ -723,7 +729,7 @@ export function flushDue(state: BridgeState, now: Millis,
     if (batch === stranded[0]) Object.assign(batch.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });
     batch.syncBatch.trigger = reason;
     queue.lastFlushBoundary = boundary; queue.lastDigestFlush = digestAt;
-    if (reason !== 'rollback') queue.flushCount!++; // Set on the non-rollback path above.
+    if (reason !== 'rollback' && reason !== 'digest') queue.flushCount!++; // Set on the non-rollback path above.
     (queue.undispatched ||= []).push(batch.envelope.id);
     results.push({ recipient, outcome: 'flushed', reason, items: live.length ? batch.syncBatch.itemIds.length : 0,
       ...(rehomed ? { rehomedBatches: rehomed } : {}) });
