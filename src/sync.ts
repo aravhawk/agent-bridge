@@ -220,7 +220,8 @@ export function enqueueSync(state: BridgeState, message: StoredMessage, now: Mil
   // the earliest queue time, so it never postpones a flush.
   const digest = envelope.class === 'digest' && absorbed.every(m => m!.sync!.lane === 'digest');
   const queuedAt = key.startsWith('t:') || (envelope.class === 'digest' && !digest)
-    ? Math.min(now, ...absorbed.map(m => m!.sync!.queuedAt ?? now)) : now;
+    // A routine result counts only routine copies' time, never time spent waiting in the digest lane.
+    ? Math.min(now, ...absorbed.filter(m => digest || m!.sync!.lane !== 'digest').map(m => m!.sync!.queuedAt ?? now)) : now;
   message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}),
     ...(digest ? { lane: 'digest' as const } : {}) };
 }

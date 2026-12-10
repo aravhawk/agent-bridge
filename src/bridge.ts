@@ -167,7 +167,8 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
   if (queued || envelope.subject !== undefined) stampAdmission(state, message);
   if (queued) {
     enqueueSync(state, message, now);
-    return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, delivery: 'batched' };
+    // The effective class: a digest that replaced routine SYNC data stays routine.
+    return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, class: (message as StoredMessage).sync!.lane ?? 'sync', delivery: 'batched' };
   }
   // Piggyback: pending SYNC data rides with this WAKE (no extra wake).
   supersedeBySubject(state, envelope, now);
