@@ -377,14 +377,16 @@ For an enabled recipient:
   each again with `orderUnknown: true`, rather than guessing and discarding
   what may be the newest.
 - **Exact repeats collapse.** A queued SYNC item without a `subject` is keyed
-  by a hash of its kind, whitespace-normalized text and attachment IDs. A
-  newer exact repeat supersedes the queued one, which records
-  `collapsedInto` (shown by `bridge_status`); the newest records
-  `repeatCount`, the number of copies it stands for, also shown on its batch
-  item. Items with `effectiveAt` or `dueAt`, handoff requests and every WAKE
-  are never collapsed by text, and text is only compared, never interpreted
-  (no message is guessed to be a "receipt"). Re-queued repeats follow the
-  same admission-order rule as subjects.
+  by a hash of its admitting owner, kind, whitespace-normalized text and
+  ordered attachment IDs. A newer exact repeat supersedes the queued one,
+  which records `collapsedInto` (shown by `bridge_status`); the newest
+  records `repeatCount`, the number of copies it stands for (also on its
+  batch item), and keeps the earliest queue time. A repeat that would
+  expire before a queued copy is kept apart. Items with `effectiveAt` or
+  `dueAt`, handoff requests and every WAKE are never collapsed by text, and
+  text is only compared, never interpreted (no message is guessed to be a
+  "receipt"). Collapse happens only at admission: a re-queued item keeps
+  its own slot.
 - **One fence per item.** A queued or batch-carried SYNC item is handled only
   through its batch: claiming the item itself is refused with
   `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered` or
