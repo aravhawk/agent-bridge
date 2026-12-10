@@ -5,7 +5,8 @@ overrides:
   # GHSA-ghv9-86vm-4v8m / CVE-2026-137199: @vercel/blob -> execa pulls cross-spawn.
   # ^7.1.2 = the fixed 7.x line execa expects (8.0.0 is a new major).
   cross-spawn: ^7.1.2
-  # GHSA-rx28-c24h-x234 / GHSA-w7p6-25gg-jppr: miniflare pins ws 8.23.1; require the fixed release.
+  # GHSA-rx28-c24h-x234 / GHSA-w7p6-25gg-jppr: miniflare pins ws 8.21.0 upstream; this override
+  # forces a patched release (the previous ^8.23.0 floor resolved to vulnerable 8.23.1).
   ws: ^8.23.2
 
 # Dependency install scripts stay off, matching the previous `npm ci --ignore-scripts`
