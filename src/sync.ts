@@ -64,15 +64,17 @@ export function wakeSyncRecipients(value: unknown): WakeSyncSetting {
 }
 export const subjectKey = (subject: unknown): string | undefined => typeof subject === 'string'
   ? 's:' + subject.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase() : undefined;
-// Dedupe key for a subjectless queued item: a hash of its kind, normalized text
-// and attachment IDs, so only an exact repeat collapses (text is compared, never
-// interpreted). Items with an effective or due time, and handoff requests, are
-// never collapsed: each keeps its own 'id:' slot.
-export function textKey(e: Envelope): string | undefined {
+// Dedupe key for a subjectless queued item: a hash of its admitting owner,
+// kind, normalized text and ordered attachment IDs, so only an exact repeat
+// from the same principal collapses (text is compared, never interpreted).
+// Items with an effective or due time, and handoff requests, are never
+// collapsed: each keeps its own 'id:' slot. Collapse happens only at
+// admission; a re-queued item keeps its own slot (see requeue).
+export function textKey(e: Envelope, owner: string): string | undefined {
   if (e.subject !== undefined || e.effectiveAt !== undefined || e.dueAt !== undefined || e.kind === 'handoff_request' ||
       typeof e.text !== 'string') return undefined;
-  return 't:' + createHash('sha256').update(JSON.stringify([e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
-    [...(e.attachmentIds || [])].sort()])).digest('hex');
+  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
+    e.attachmentIds || []])).digest('hex');
 }
 
 // --- America/Chicago even-hour flush boundaries ------------------------------
@@ -162,10 +164,17 @@ const queueFor = (state: BridgeState, recipient: Role): SyncQueue => (state.sync
 const slotOf = (sync: SyncInfo): string => (sync.slot ?? sync.key) as string;
 export function enqueueSync(state: BridgeState, message: StoredMessage, now: Millis): void {
   const { envelope } = message, queue = queueFor(state, envelope.to);
-  const key = subjectKey(envelope.subject) ?? textKey(envelope) ?? 'id:' + envelope.id;
+  let key = subjectKey(envelope.subject) ?? textKey(envelope, message.authorization.owner) ?? 'id:' + envelope.id;
+  const repeats = Object.values(queue.pending).map(id => state.messages[id]).filter(m => m?.sync?.state === 'pending' && m.sync.key === key);
+  // A repeat never shortens a queued copy's lifetime: it is then kept apart.
+  if (key.startsWith('t:') && repeats.some(m => Date.parse(m!.envelope.expiresAt as string) > Date.parse(envelope.expiresAt as string))) {
+    key = 'id:' + envelope.id;
+  }
   const collapsed = supersedePending(state, queue, key, envelope.id, now);
   queue.pending[key] = envelope.id;
-  message.sync = { state: 'pending', key, queuedAt: now, ...(collapsed > 1 ? { repeatCount: collapsed } : {}) };
+  // A collapsed repeat keeps the earliest queue time, so repeats never postpone a flush.
+  const queuedAt = key.startsWith('t:') ? Math.min(now, ...repeats.map(m => m!.sync!.queuedAt ?? now)) : now;
+  message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}) };
 }
 // A new admission is the newest update for its subject: every queued item
 // with that subject (in any slot) is superseded. An exact text repeat ('t:'
@@ -230,7 +239,7 @@ function admittedAfter(m: StoredMessage, item: StoredMessage): boolean | null {
 function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMessage | null; ambiguous: boolean } {
   const { key } = item.sync!; // Only queued/delivered SYNC items are ordered.
   let newer: StoredMessage | null = null, ambiguous = false;
-  if (!key || key.startsWith('id:')) return { newer, ambiguous };
+  if (!key?.startsWith('s:')) return { newer, ambiguous };
   for (const m of Object.values(state.messages)) {
     if (m === item || m.syncBatch || m.envelope.to !== item.envelope.to || m.envelope.kind === 'ack' ||
         ['superseded', 'withdrawn'].includes(m.sync?.state as string) || (m.sync?.key ?? subjectKey(m.envelope.subject)) !== key) continue;
@@ -247,12 +256,11 @@ function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMes
 // are kept and flagged orderUnknown rather than guessing and discarding one.
 function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: Millis, extra: Partial<SyncInfo> = {}): void {
   // A requeued item was queued before, so it has SYNC metadata with a key.
-  const queue = queueFor(state, recipient), { key } = item.sync as SyncInfo & { key: string }, { newer, ambiguous } = orderAmong(state, item);
-  if (newer) {
-    item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now,
-      ...(key.startsWith('t:') ? { collapsedInto: newer.envelope.id } : {}) };
-    return;
-  }
+  // A text-keyed item gets its own slot: its earlier presentation and repeat
+  // count stay with it instead of folding into a newer copy.
+  const queue = queueFor(state, recipient), { newer, ambiguous } = orderAmong(state, item);
+  const key = item.sync!.key!.startsWith('t:') ? 'id:' + item.envelope.id : item.sync!.key!;
+  if (newer) { item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now }; return; }
   const represented = supersedePending(state, queue, key, item.envelope.id, now, item) - 1 + (item.sync!.repeatCount ?? 1);
   if (ambiguous) {
     for (const id of Object.values(queue.pending)) {
