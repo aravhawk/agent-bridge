@@ -16,13 +16,13 @@ import { DeliveryWorker, reofferOverdueJobs } from '../src/worker.ts';
 import { ISSUER } from './fixtures/provider.ts';
 import { classify, wakeSyncRecipients, isFlushBoundary, latestFlushBoundary, nextFlushBoundary, chicagoDate,
   chicagoWall, chicagoDayHours, dailyFlushCap, SYNC_DAILY_FLUSH_CAP, WAKE_WINDOW_MS, SYNC_DEADLINE_MS,
-  SYNC_BATCH_TTL_MS, SYNC_RECEIPT_RECOVERY_MS, MAX_SYNC_RECEIPT_RECOVERIES } from '../src/sync.ts';
+  SYNC_BATCH_TTL_MS, SYNC_RECEIPT_RECOVERY_MS, MAX_SYNC_RECEIPT_RECOVERIES, textKey } from '../src/sync.ts';
 import type { BatchPresentation, BridgeOptions } from '../src/bridge.ts';
 import type { RuntimePoolConstructor, RuntimeQueueClient } from '../src/runtime.ts';
 import type { QueueClient } from '../src/queue.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
 import type { BridgeError } from '../src/policy.ts';
-import type { BridgeState, JsonObject, Principal, ResourceDenial, Store, StoredMessage, Transition, VerifiedPrincipal } from '../src/types.ts';
+import type { BridgeState, Envelope, JsonObject, Principal, ResourceDenial, Store, StoredMessage, Transition, VerifiedPrincipal } from '../src/types.ts';
 import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 
 /** A message draft as the fixture builds it (the bridge validates it). */
@@ -804,8 +804,8 @@ test('unclassified messages to an enabled recipient store exactly the v1 record 
 
 test('rollback: leftovers are re-sent under their own message IDs where v1 authority allows, otherwise in one batch', async () => {
   const f = await fixture();
-  const native = f.sync(); await f.send(native);
-  const expiredAuthority = f.sync(); await f.send(expiredAuthority, who('jarvis', start + 10 * MINUTE));
+  const native = f.sync('jarvis', { text: 'Native item.' }); await f.send(native);
+  const expiredAuthority = f.sync('jarvis', { text: 'Expired-authority item.' }); await f.send(expiredAuthority, who('jarvis', start + 10 * MINUTE));
   f.enabled.recipients = [];
   const after = f.sync(); assert.equal((await f.send(after)).jobIds.length, 1, 'new SYNC is WAKE once rolled back');
   assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: after.id }), false);
@@ -2604,4 +2604,34 @@ test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reporte
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, false);
   assert.equal(await ackJobCount(undefined), 1);
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, undefined);
+});
+
+// --- Text-hash dedupe of subjectless queued items ---------------------------------
+test('dedupe: exact subjectless repeats collapse into the newest, with repeatCount and collapsedInto recorded', async () => {
+  const f = await fixture();
+  const a = f.sync('jarvis', { text: 'Build green.' }), b = f.sync('jarvis', { text: '  Build   green. ' }), c = f.sync('jarvis', { text: 'Build green.' });
+  for (const m of [a, b, c]) assert.equal((await f.send(m)).delivery, 'batched');
+  const s = f.snapshot();
+  assert.deepEqual([a, b].map(m => [s.messages[m.id]!.sync!.state, s.messages[m.id]!.sync!.collapsedInto]), [['superseded', b.id], ['superseded', c.id]],
+    'each repeat folds into the next; the newest carries the total');
+  assert.equal(s.messages[c.id]!.sync!.repeatCount, 3);
+  const status = await f.bridge.status(jarvis, { messageId: a.id });
+  assert.equal(status.sync!.collapsedInto, b.id);
+  const read = await f.bridge.inboxRead(friday);
+  assert.deepEqual(read.syncBatches[0]!.items.map(i => [i.messageId, i.repeatCount]), [[c.id, 3]]);
+});
+test('dedupe: different text or kind, effective/due times, subjects and WAKE sends never collapse by text', async () => {
+  const f = await fixture();
+  const base = { text: 'Same words.' };
+  const kept = [f.sync('jarvis', base), f.sync('jarvis', { ...base, text: 'Other words.' }), f.sync('jarvis', { ...base, kind: 'message' }),
+    f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }),
+    f.sync('jarvis', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, subject: 'S' })];
+  for (const m of kept) assert.equal((await f.send(m)).delivery, 'batched');
+  // An identical subjectless WAKE does not supersede the queued SYNC copy (it carries it instead).
+  const wake = f.message('jarvis', base); const sent = await f.send(wake);
+  assert.equal(sent.piggybackedSyncItems, kept.length);
+  const s = f.snapshot();
+  for (const m of kept) assert.equal(s.messages[m.id]!.sync!.collapsedInto, undefined, m.id);
+  assert.equal(textKey({ ...wake, kind: 'handoff_request' } as unknown as Envelope), undefined);
+  assert.match(textKey(wake as unknown as Envelope)!, /^t:[a-f0-9]{64}$/);
 });

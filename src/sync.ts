@@ -64,6 +64,16 @@ export function wakeSyncRecipients(value: unknown): WakeSyncSetting {
 }
 export const subjectKey = (subject: unknown): string | undefined => typeof subject === 'string'
   ? 's:' + subject.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase() : undefined;
+// Dedupe key for a subjectless queued item: a hash of its kind, normalized text
+// and attachment IDs, so only an exact repeat collapses (text is compared, never
+// interpreted). Items with an effective or due time, and handoff requests, are
+// never collapsed: each keeps its own 'id:' slot.
+export function textKey(e: Envelope): string | undefined {
+  if (e.subject !== undefined || e.effectiveAt !== undefined || e.dueAt !== undefined || e.kind === 'handoff_request' ||
+      typeof e.text !== 'string') return undefined;
+  return 't:' + createHash('sha256').update(JSON.stringify([e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
+    [...(e.attachmentIds || [])].sort()])).digest('hex');
+}
 
 // --- America/Chicago even-hour flush boundaries ------------------------------
 // Chicago offsets are whole hours, so every UTC top-of-hour is a local
@@ -152,21 +162,26 @@ const queueFor = (state: BridgeState, recipient: Role): SyncQueue => (state.sync
 const slotOf = (sync: SyncInfo): string => (sync.slot ?? sync.key) as string;
 export function enqueueSync(state: BridgeState, message: StoredMessage, now: Millis): void {
   const { envelope } = message, queue = queueFor(state, envelope.to);
-  const key = subjectKey(envelope.subject) ?? 'id:' + envelope.id;
-  supersedePending(state, queue, key, envelope.id, now);
+  const key = subjectKey(envelope.subject) ?? textKey(envelope) ?? 'id:' + envelope.id;
+  const collapsed = supersedePending(state, queue, key, envelope.id, now);
   queue.pending[key] = envelope.id;
-  message.sync = { state: 'pending', key, queuedAt: now };
+  message.sync = { state: 'pending', key, queuedAt: now, ...(collapsed > 1 ? { repeatCount: collapsed } : {}) };
 }
 // A new admission is the newest update for its subject: every queued item
-// with that subject (in any slot) is superseded.
+// with that subject (in any slot) is superseded. An exact text repeat ('t:'
+// key) is also marked collapsedInto. Returns how many items byId now
+// represents (itself plus the repeat counts it absorbed).
 function supersedePending(state: BridgeState, queue: SyncQueue, key: string, byId: string, now: Millis,
-  olderThan: StoredMessage | null = null): void {
+  olderThan: StoredMessage | null = null): number {
+  let represented = 1;
   for (const [slot, id] of Object.entries(queue.pending)) {
     const prior = state.messages[id];
     if (prior?.sync?.state !== 'pending' || prior.sync.key !== key || (olderThan && admittedAfter(prior, olderThan) !== false)) continue;
-    Object.assign(prior.sync, { state: 'superseded', supersededBy: byId, supersededAt: now });
+    Object.assign(prior.sync, { state: 'superseded', supersededBy: byId, supersededAt: now, ...(key.startsWith('t:') ? { collapsedInto: byId } : {}) });
+    if (key.startsWith('t:')) represented += prior.sync.repeatCount ?? 1;
     delete queue.pending[slot];
   }
+  return represented;
 }
 // A WAKE with a subject is the newest update for that subject.
 export function supersedeBySubject(state: BridgeState, envelope: Envelope, now: Millis): void {
@@ -215,7 +230,7 @@ function admittedAfter(m: StoredMessage, item: StoredMessage): boolean | null {
 function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMessage | null; ambiguous: boolean } {
   const { key } = item.sync!; // Only queued/delivered SYNC items are ordered.
   let newer: StoredMessage | null = null, ambiguous = false;
-  if (!key?.startsWith('s:')) return { newer, ambiguous };
+  if (!key || key.startsWith('id:')) return { newer, ambiguous };
   for (const m of Object.values(state.messages)) {
     if (m === item || m.syncBatch || m.envelope.to !== item.envelope.to || m.envelope.kind === 'ack' ||
         ['superseded', 'withdrawn'].includes(m.sync?.state as string) || (m.sync?.key ?? subjectKey(m.envelope.subject)) !== key) continue;
@@ -233,8 +248,12 @@ function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMes
 function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: Millis, extra: Partial<SyncInfo> = {}): void {
   // A requeued item was queued before, so it has SYNC metadata with a key.
   const queue = queueFor(state, recipient), { key } = item.sync as SyncInfo & { key: string }, { newer, ambiguous } = orderAmong(state, item);
-  if (newer) { item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now }; return; }
-  supersedePending(state, queue, key, item.envelope.id, now, item);
+  if (newer) {
+    item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now,
+      ...(key.startsWith('t:') ? { collapsedInto: newer.envelope.id } : {}) };
+    return;
+  }
+  const represented = supersedePending(state, queue, key, item.envelope.id, now, item) - 1 + (item.sync!.repeatCount ?? 1);
   if (ambiguous) {
     for (const id of Object.values(queue.pending)) {
       const peer = state.messages[id];
@@ -247,7 +266,7 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: now,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
-    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...extra };
+    ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}), ...extra };
 }
 // Unacknowledged batches whose replay lifetime is over: their unhandled items
 // go back to the queue (a newer same-subject update supersedes them).
@@ -468,7 +487,7 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
         receivedAt: new Date(storedAt).toISOString(), expired,
         disposition: previous ?? (complete ? 'handled' as const : expired ?
           livePresentation(state, id, expires) !== undefined ? 'requires_disposition' as const : 'skipped_expired' as const : 'pending' as const),
-        late: !!b.lateItemIds?.includes(e.id), orderUnknown: !!sync?.orderUnknown,
+        late: !!b.lateItemIds?.includes(e.id), orderUnknown: !!sync?.orderUnknown, ...(sync?.repeatCount ? { repeatCount: sync.repeatCount } : {}),
         ...(e.attachmentIds && actionable ? { attachmentIds: [...e.attachmentIds] } : {}) };
     }) };
 }

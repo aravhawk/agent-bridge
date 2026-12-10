@@ -123,6 +123,10 @@ export interface SyncInfo {
   redeliveries?: number;
   supersededBy?: string;
   supersededAt?: Millis;
+  /** Text-hash dedupe (sync.ts textKey): the newer identical item this one was folded into. */
+  collapsedInto?: string;
+  /** Identical subjectless items this one represents (itself included), when more than one. */
+  repeatCount?: number;
   withdrawnAt?: Millis;
   reason?: string;
   /** Same-millisecond legacy item whose order against a same-subject peer is unknown. */

@@ -376,6 +376,15 @@ For an enabled recipient:
   cannot be reconstructed: the bridge then supersedes neither and delivers
   each again with `orderUnknown: true`, rather than guessing and discarding
   what may be the newest.
+- **Exact repeats collapse.** A queued SYNC item without a `subject` is keyed
+  by a hash of its kind, whitespace-normalized text and attachment IDs. A
+  newer exact repeat supersedes the queued one, which records
+  `collapsedInto` (shown by `bridge_status`); the newest records
+  `repeatCount`, the number of copies it stands for, also shown on its batch
+  item. Items with `effectiveAt` or `dueAt`, handoff requests and every WAKE
+  are never collapsed by text, and text is only compared, never interpreted
+  (no message is guessed to be a "receipt"). Re-queued repeats follow the
+  same admission-order rule as subjects.
 - **One fence per item.** A queued or batch-carried SYNC item is handled only
   through its batch: claiming the item itself is refused with
   `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered` or
