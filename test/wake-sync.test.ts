@@ -2732,6 +2732,7 @@ test('digest class: validated with a 24h lifetime; classification is opt-in and 
   assert.deepEqual(classify({}, start), { class: 'wake' }, 'unlabeled stays WAKE');
   assert.deepEqual(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start, [12 * 60]), { class: 'digest' },
     'configured times move the deadline (12:00 -> the 2h30m floor)');
+  assert.deepEqual(classify({ class: 'digest', attachmentIds: [randomUUID()] }, start), { class: 'wake', promoted: 'attachments_require_wake' });
   assert.equal(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start).class, 'wake');
 });
 test('digest class: queued without a wake, read by bridge_inbox_read, and an all-digest batch gets no recovery wakes', async () => {
@@ -2760,9 +2761,19 @@ test('digest class: queued without a wake, read by bridge_inbox_read, and an all
   assert.equal(g.snapshot().messages[carried]!.syncBatch!.recovery, undefined);
   const h = structuredClone(g.store.state);
   assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches.map(b => b!.messageId), [carried], 'still outstanding for the report read');
+  g.enabled.recipients = []; // After a rollback the presented batch is no longer readable there: it is recovered.
+  assert.ok((await g.bridge.flushSync()).results.some(r => r.outcome === 'receipt_recovery'));
+  g.enabled.recipients = ['friday'];
   // Had the report read not run, the 19:30 CDT fallback re-delivers it once.
   g.store.state = h; g.set(Date.UTC(2026, 9, 20, 0, 30, 5));
   assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 0, rehomedBatches: 1 }]);
+});
+test('digest class: replacing routine SYNC data keeps it routine, with the earlier queue time', async () => {
+  const f = await fixture();
+  const s = f.sync('jarvis', { text: 'Same words.' }); await f.send(s);
+  f.advance(MINUTE); const d = f.message('jarvis', { class: 'digest', text: 'Same words.', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  assert.deepEqual([f.snapshot().messages[d.id]!.sync!.lane, f.snapshot().messages[d.id]!.sync!.queuedAt], [undefined, start]);
+  f.set(noon + 5000); assert.equal((await f.bridge.flushSync()).results[0]!.reason, 'scheduled');
 });
 test('digest class: a recipient without wake/sync gets it as an ordinary WAKE', async () => {
   const f = await fixture({ recipients: [] });

@@ -295,8 +295,8 @@ For an enabled recipient:
   of 1 hour, the batch's expiry, that subscription and the completing token.
   Each attached batch is also checked against its own current authority
   (policy, durable denial, expiry) at claim and again at completion.
-- **Two classes.** `bridge_message_send` takes optional `class` (`wake` or
-  `sync`), `subject`, `effectiveAt` and `dueAt`. A message with no class is
+- **Three classes.** `bridge_message_send` takes optional `class` (`wake`,
+  `sync` or the opt-in `digest`; see [inbox policy](inbox-policy.md)), `subject`, `effectiveAt` and `dueAt`. A message with no class is
   WAKE, unchanged. SYNC is only for dependency-free, nonblocking routine FYI;
   any action, decision, blocker, awaited reply, workflow dependency or
   uncertainty is WAKE, and `handoff_request` always routes WAKE even if
@@ -306,9 +306,12 @@ For an enabled recipient:
   somewhat late; it does not make on-time delivery certain if the scheduled
   trigger is delayed further or skipped (see
   [pre-rollout requirements](#pre-rollout-requirements)). This time check is a
-  safety floor, not proof arbitrary text is safe to delay. Only
-  `class: sync` may set `expiresAt` up to 12 h after `sentAt`; everything else
-  keeps 1 h.
+  safety floor, not proof arbitrary text is safe to delay. `class: sync` may
+  set `expiresAt` up to 12 h after `sentAt` and `class: digest` up to 24 h;
+  everything else keeps 1 h. A digest is promoted to WAKE when any of those
+  times falls before the next digest flush time plus 30 minutes (never less
+  than the 2 h 30 min floor), or when it carries attachments, so give a digest
+  a lifetime past the next flush time.
 - **Batching.** Pending SYNC items coalesce per recipient: delta only, and a
   later item with the same `subject` (case and spacing ignored) replaces the
   earlier pending one, as does a WAKE with that subject. Pending data is cut
