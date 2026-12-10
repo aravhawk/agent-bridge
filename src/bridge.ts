@@ -286,7 +286,7 @@ export class Bridge {
         correlationId: original.id, marker: original.marker }, principal, now);
     // The canary ACK targets only the pinned return subscription, one attempt.
     // A quiet ACK is stored and visible in bridge_status but wakes no one.
-    const quiet = !this.canary && !this.probeMessageId && envelope.to === WEBHOOK_PEER && original.kind !== 'handoff_request' &&
+    const quiet = !this.canary && !this.probeMessageId && dailyMessage(original) && envelope.to === WEBHOOK_PEER && original.kind !== 'handoff_request' &&
       this.quietAcks?.() === true;
     const { jobIds } = insert(state, envelope, hash, now, verifiedMessageAuthorization(principal, envelope, now, this.deliveryUntil),
       this.canary ? { subscriptionId: this.canary.subscriptionId, maxAttempts: 1 } : undefined, undefined, quiet);
