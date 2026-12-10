@@ -2570,7 +2570,10 @@ test('quiet ACKs: with the option on, ACKs to friday are stored and reported but
   const toFriday = f.message('jarvis'); await f.send(toFriday);
   const back = await f.handle(f.principal('friday'), toFriday.id);
   assert.equal(ackJobs(f.snapshot(), back.ackMessageId).length, 1);
-  assert.deepEqual(wakeCounts(f.snapshot())['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+  const probe = { id: randomUUID(), testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'friday', to: 'jarvis', kind: 'probe', sentAt: iso(start), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
+  await f.bridge.send(f.principal('friday'), probe);
+  assert.equal((await f.handle(jarvis, probe.id)).jobIds!.length, 1, 'a probe ACK is never quiet');
 });
 test('quiet ACKs: a batch ACK to friday is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
   const quiet = await fixture({ recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
