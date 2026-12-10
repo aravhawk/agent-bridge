@@ -229,10 +229,31 @@ function deliveryDestinations(state: BridgeState, envelope: Envelope, now: Milli
 }
 // Whether appendDeliveryJobs would find a destination now, without creating one.
 export const hasDeliveryDestination = (state: BridgeState, envelope: Envelope, now: Millis): boolean => deliveryDestinations(state, envelope, now).length > 0;
-export interface JobOptions { subscriptionId?: string | undefined; maxAttempts?: number | undefined; syncRecoveryGeneration?: number }
-export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: Millis, { subscriptionId, maxAttempts, syncRecoveryGeneration }: JobOptions = {}): string[] {
+// Why a delivery job (a recipient wake) was created. 'message' is any direct
+// send (task notices included); batch/native come from the scheduled flush.
+export type WakeCause = 'message' | 'handoff' | 'ack' | 'batch' | 'recovery' | 'native';
+export const WAKE_COUNT_DAYS = 8;
+/** state.wakeCounts: America/Chicago date -> recipient -> cause -> wakes. Observation only; never gates delivery. */
+export type WakeCounts = Record<string, Partial<Record<Role, Partial<Record<WakeCause, number>>>>>;
+const wakeDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' });
+export const chicagoDay = (ms: Millis): string => wakeDay.format(new Date(ms));
+function countWake(state: BridgeState, recipient: Role, cause: WakeCause, now: Millis): void {
+  const counts = (state.wakeCounts && typeof state.wakeCounts === 'object' ? state.wakeCounts : {}) as WakeCounts;
+  const day = chicagoDay(now), byCause = (counts[day] ||= {})[recipient] ||= {};
+  byCause[cause] = (byCause[cause] ?? 0) + 1;
+  // Keep a bounded window: the newest WAKE_COUNT_DAYS dates (ISO dates sort lexically).
+  for (const old of Object.keys(counts).sort().slice(0, -WAKE_COUNT_DAYS)) delete counts[old];
+  state.wakeCounts = counts;
+}
+/** A copy of the stored per-day, per-cause wake counts (empty when nothing was counted). */
+export const wakeCounts = (state: BridgeState): WakeCounts =>
+  state.wakeCounts && typeof state.wakeCounts === 'object' ? structuredClone(state.wakeCounts as WakeCounts) : {};
+export interface JobOptions { subscriptionId?: string | undefined; maxAttempts?: number | undefined; syncRecoveryGeneration?: number;
+  cause?: WakeCause }
+export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: Millis, { subscriptionId, maxAttempts, syncRecoveryGeneration, cause }: JobOptions = {}): string[] {
   const destinations = deliveryDestinations(state, envelope, now, subscriptionId);
   const jobIds: string[] = [];
+  let created = false;
   for (const sub of destinations) {
     const eventId = 'evt_' + digest(JSON.stringify(syncRecoveryGeneration === undefined ? [envelope.id, sub.id]
       : [envelope.id, sub.id, 'sync_receipt_recovery', syncRecoveryGeneration]));
@@ -245,8 +266,12 @@ export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: 
         body: JSON.stringify(event), state: 'pending', attempts: 0, dueAt: now, leaseId: null, leaseUntil: null,
         ...(syncRecoveryGeneration !== undefined ? { syncRecoveryGeneration } : {}),
         ...(maxAttempts ? { maxAttempts } : {}) };
+      created = true;
     }
     jobIds.push(id);
   }
+  // One wake per new delivery, however many subscriptions it fans out to.
+  if (created) countWake(state, envelope.to, cause ?? (syncRecoveryGeneration !== undefined ? 'recovery'
+    : envelope.kind === 'ack' ? 'ack' : envelope.kind === 'handoff_request' ? 'handoff' : 'message'), now);
   return jobIds;
 }

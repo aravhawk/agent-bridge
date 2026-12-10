@@ -125,6 +125,13 @@ QStash's console shows each delivery's status and response.
   `outboxDeferred`, attachment counts),
   plus the Chicago boundary time. No token, key, URL or message content is
   returned or logged.
+- **Wake counts.** `wakeCounts` reports the delivery jobs (recipient wakes)
+  created per America/Chicago day, recipient and cause, for the last 8 days:
+  `message` (a direct send, task notices included), `handoff`
+  (`handoff_request`), `ack`, `batch` (a scheduled SYNC flush), `recovery`
+  (a receipt-recovery re-wake) and `native` (rollback re-sends). A message
+  fanned out to several subscriptions counts once. The counts are
+  observation only and never gate delivery; a failed read omits the field.
 
 ## Configuration and rollout
 

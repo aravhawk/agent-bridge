@@ -34,6 +34,7 @@ import type { PublicTransportOptions, Protector, TransportRequest, TransportResp
 import type { WebhookSend } from './webhook-sender.ts';
 import type { CanaryConfig } from './canary.ts';
 import type { FlushResult } from './sync.ts';
+import type { WakeCounts } from './events.ts';
 import type { BlobProvider, ValidAttachmentConfig } from './blob.ts';
 import type { TaskIntegration } from './task-integration.ts';
 import type { TaskCapabilityLimits } from './task-capability.ts';
@@ -440,6 +441,8 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
         catch { outboxFailed = true; }
         outboxFailed ||= outbox.failed > 0;
         const attachments = await cleanup(), attachmentsFailed = cleanupFailed(attachments);
+        // Best effort: a failed read omits the counts and never fails the run.
+        const wakes = await bridge.wakeCounts().catch((): WakeCounts | null => null);
         const failed = dispatchPending || outboxFailed || attachmentsFailed;
         const response = reply({ status: dispatchPending ? (unconfirmed ? 'dispatch_unconfirmed' : 'dispatch_pending')
           : outboxFailed ? 'outbox_pending' : attachmentsFailed ? 'attachment_cleanup_pending' : 'ok',
@@ -448,7 +451,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
           redeliveredNative: results.filter(r => r.outcome === 'native').reduce((n, r) => n + (r.items as number), 0), // Native outcomes always count items.
           dispatched: published.length, dispatchPending, ...(outbox.scheduled ? { outboxRescheduled: outbox.scheduled } : {}),
           ...(outbox.failed ? { outboxFailed: outbox.failed } : {}), ...(outbox.deferred ? { outboxDeferred: outbox.deferred } : {}),
-          ...(attachments ? { attachments } : {}) }, failed ? 503 : 200);
+          ...(attachments ? { attachments } : {}), ...(wakes ? { wakeCounts: wakes } : {}) }, failed ? 503 : 200);
         // Remember a fully handled signed tick (best effort; replays are idempotent anyway).
         if (tick && !failed) await store.transaction(state => recordTick(state, tick.jti, tick.expiresAt, clock())).catch(() => {});
         return response;

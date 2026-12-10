@@ -1,7 +1,7 @@
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, validateEnvelope, SCOPES } from './policy.ts';
-import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys } from './events.ts';
+import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys, wakeCounts } from './events.ts';
 import { verifiedMessageAuthorization, messageAccessAllowed, subscriptionAccessAllowed, testEnvelopeAllowed } from './access.ts';
 import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
   canaryReadCandidate, canaryReadStatus, observeCanaryRead } from './observability.ts';
@@ -11,7 +11,7 @@ import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batc
   reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, attachRoom, MAX_SYNC_BATCH_IDS } from './sync.ts';
 import type { BridgeErrorDetails } from './policy.ts';
 import type { ActiveSubscription } from './access.ts';
-import type { JobOptions } from './events.ts';
+import type { JobOptions, WakeCounts } from './events.ts';
 import type { CanaryConfig } from './canary.ts';
 import type { FlushResult, SyncClassification, SyncItemDisposition } from './sync.ts';
 import type { BridgeState, CanaryReservation, Envelope, FirstTransportOutcome, JobState, MessageAuthorization, Millis, PolicyIds, Principal,
@@ -436,6 +436,8 @@ export class Bridge {
       return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
     });
   }
+  // Per-day, per-cause wake counts (observation only; see appendDeliveryJobs).
+  async wakeCounts(): Promise<WakeCounts> { return this.store.transaction(state => wakeCounts(state)); }
   async markSyncDispatched(ids: readonly string[]): Promise<void> {
     return this.store.transaction(state => { markDispatched(state, ids); });
   }
