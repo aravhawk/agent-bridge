@@ -713,11 +713,13 @@ export function flushDue(state: BridgeState, now: Millis,
       const queuedAt = (m: StoredMessage) => m.sync?.queuedAt ?? m.storedAt;
       const routine = due.filter(m => m.sync?.lane !== 'digest'), digest = due.filter(m => m.sync?.lane === 'digest');
       const oldest = Math.min(...routine.map(queuedAt));
-      reason = boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
-        : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
-          : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
-            // Under pressure the even-hour cadence replaces the digest times (one wake, not two).
-            : !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
+      // A due digest time comes first: it is outside the SYNC cap, so a capped
+      // trigger can never hold digest data (routine items ride along). Under
+      // pressure the even-hour cadence replaces the digest times (one wake, not two).
+      reason = !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
+        : boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
+          : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
+            : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
               // Under store pressure, digest items fall back to the SYNC even-hour cadence.
               : pressure && boundary > (queue.lastFlushBoundary ?? -Infinity) && digest.some(m => queuedAt(m) < boundary) ? 'pressure' : null;
       if (!reason) continue;
