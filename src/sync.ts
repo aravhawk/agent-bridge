@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, dailyMessage, messageScope } from './messages.ts';
+import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, dailyMessage, messageScope } from './messages.ts';
 import { messageAccessAllowed, resourceDenied } from './access.ts';
 import { resourceFor } from './resource.ts';
 import { appendDeliveryJobs } from './events.ts';
@@ -12,7 +12,7 @@ import type { BridgeState, DailyEnvelope, Envelope, MessageAuthorization, Millis
 export type BatchMessage = StoredMessage & { syncBatch: SyncBatch };
 export interface WakeSyncSetting { configured: boolean; valid: boolean; recipients: string[] }
 export interface ChicagoWall { date: string; hour: number; minute: number; key: number }
-export interface SyncClassification { class: 'wake' | 'sync'; promoted?: string }
+export interface SyncClassification { class: 'wake' | 'sync' | 'digest'; promoted?: string }
 export interface SyncRedirect { code: string; details?: { batchMessageId?: string | undefined; supersededBy?: string | undefined } }
 /** Completion evidence for ackBatch (the caller's validated claim and reported host IDs). */
 export interface SyncItemDisposition {
@@ -118,7 +118,7 @@ export const chicagoDate = (ms: number): string => chicagoWall(ms).date;
 // first occurrence.
 export const DIGEST_FLUSH_FLAG = 'BRIDGE_DIGEST_FLUSH_TIMES';
 export const DEFAULT_DIGEST_FLUSH_TIMES = Object.freeze([7 * 60 + 30, 19 * 60 + 30]);
-export const DIGEST_MESSAGE_TTL_MS = 24 * HOUR;
+export { DIGEST_MESSAGE_TTL_MS };
 // Live (non-ACK) messages at which digest items stop waiting for the digest
 // schedule and flush at the next SYNC boundary: the store refuses new sends at
 // 100, and queued items are held until acknowledged.
@@ -169,16 +169,23 @@ export const dailyFlushCap = (date: string): number => Math.max(SYNC_DAILY_FLUSH
 // queued data is always delivered before it takes effect, is due or expires.
 /** The envelope fields classification reads (any envelope, or a partial one). */
 export type ClassifiedFields = Readonly<{ class?: string | undefined; kind?: string | undefined; effectiveAt?: string | undefined;
+  attachmentIds?: readonly string[] | undefined;
   dueAt?: string | undefined; expiresAt?: string | undefined }>;
-export function classify(envelope: ClassifiedFields, now: Millis): SyncClassification {
-  if (envelope.class !== 'sync') return { class: 'wake' };
+// DIGEST (opt-in per message, never a default) follows the same rules with the
+// next digest time plus slack as its deadline, so anything effective, due or
+// expiring before the digest would be delivered is WAKE instead.
+export function classify(envelope: ClassifiedFields, now: Millis, digestTimes: readonly number[] = DEFAULT_DIGEST_FLUSH_TIMES): SyncClassification {
+  if (envelope.class !== 'sync' && envelope.class !== 'digest') return { class: 'wake' };
   if (envelope.kind === 'handoff_request') return { class: 'wake', promoted: 'handoff_requires_wake' };
-  const deadline = now + SYNC_DEADLINE_MS;
+  // Attachment downloads need the source's own authorization, which may end before the digest.
+  if (envelope.class === 'digest' && envelope.attachmentIds?.length) return { class: 'wake', promoted: 'attachments_require_wake' };
+  const deadline = envelope.class === 'digest' ? Math.max(now + SYNC_DEADLINE_MS, nextDigestFlush(digestTimes, now) + SCHEDULER_SLACK_MS)
+    : now + SYNC_DEADLINE_MS;
   for (const [field, reason] of [['effectiveAt', 'effective_before_sync_deadline'], ['dueAt', 'due_before_sync_deadline'],
     ['expiresAt', 'expires_before_sync_deadline']] as ['effectiveAt' | 'dueAt' | 'expiresAt', string][]) {
     if (envelope[field] !== undefined && Date.parse(envelope[field] as string) <= deadline) return { class: 'wake', promoted: reason };
   }
-  return { class: 'sync' };
+  return { class: envelope.class };
 }
 
 // --- Pending SYNC queue ------------------------------------------------------
@@ -207,9 +214,16 @@ export function enqueueSync(state: BridgeState, message: StoredMessage, now: Mil
   }
   const collapsed = supersedePending(state, queue, key, envelope.id, now);
   queue.pending[key] = envelope.id;
-  // A collapsed repeat keeps the earliest queue time, so repeats never postpone a flush.
-  const queuedAt = key.startsWith('t:') ? Math.min(now, ...repeats.map(m => m!.sync!.queuedAt ?? now)) : now;
-  message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}) };
+  const absorbed = key.startsWith('id:') ? [] : repeats;
+  // DIGEST never delays the routine SYNC data it replaces: the newer copy then
+  // stays routine. A collapsed repeat, or a digest replacing routine data, keeps
+  // the earliest queue time, so it never postpones a flush.
+  const digest = envelope.class === 'digest' && absorbed.every(m => m!.sync!.lane === 'digest');
+  const queuedAt = key.startsWith('t:') || (envelope.class === 'digest' && !digest)
+    // A routine result counts only routine copies' time, never time spent waiting in the digest lane.
+    ? Math.min(now, ...absorbed.filter(m => digest || m!.sync!.lane !== 'digest').map(m => m!.sync!.queuedAt ?? now)) : now;
+  message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}),
+    ...(digest ? { lane: 'digest' as const } : {}) };
 }
 // A new admission is the newest update for its subject: every queued item
 // with that subject (in any slot) is superseded. An exact text repeat ('t:'
@@ -306,7 +320,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   const slot = queue.pending[key] ? 'id:' + item.envelope.id : key;
   queue.pending[slot] = item.envelope.id;
   const presented = livePresentation(state, item.envelope.id, Date.parse(item.envelope.expiresAt as string));
-  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: now,
+  // A digest item keeps its original queue time, so the next digest time still delivers it.
+  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.lane ? item.sync!.queuedAt ?? now : now,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
     ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
@@ -377,12 +392,16 @@ export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMess
 // generation, jobs and day-slot state commit together. A failed/lost queue
 // publication is recovered from these same pending jobs by the existing outbox;
 // it never resets accepted jobs or reserves a second generation.
-function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[]): void {
+function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[],
+  recipients: readonly string[]): void {
   const day = chicagoDate(now);
   for (const recipient of PEER_IDS) {
     if (results.some(r => r.recipient === recipient && ['daily_cap', 'no_destination'].includes(r.outcome))) continue;
     const eligible = batches(state, recipient).filter(batch => {
       const b = batch.syncBatch;
+      // An all-digest batch gets no recovery wakes while bridge_inbox_read can
+      // still reach it; after a rollback it is recovered like any batch.
+      if (recipients.includes(recipient) && b.itemIds.every(id => state.messages[id]?.sync?.lane === 'digest')) return false;
       if (!syncReceiptRecoveryAllowed(state, batch, now) || !messageAccessAllowed(state, batch, policyIds, now) ||
           (b.recovery?.generation ?? 0) >= MAX_SYNC_RECEIPT_RECOVERIES) return false;
       // A piggyback's carrier and all previous generations must have settled.
@@ -525,7 +544,7 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
       const previous = b.outcome?.items.find(i => i.messageId === id)?.disposition;
       const complete = state.receipts[id]?.state === 'complete';
       const actionable = !b.outcome && !complete && !expired;
-      return { messageId: e.id, kind: e.kind, class: 'sync', ...(e.subject !== undefined ? { subject: e.subject } : {}),
+      return { messageId: e.id, kind: e.kind, class: sync?.lane === 'digest' ? 'digest' as const : 'sync' as const, ...(e.subject !== undefined ? { subject: e.subject } : {}),
         text: actionable ? e.text : '', threadId: e.threadId, sentAt: e.sentAt, expiresAt: e.expiresAt,
         ...(e.effectiveAt !== undefined ? { effectiveAt: e.effectiveAt } : {}), ...(e.dueAt !== undefined ? { dueAt: e.dueAt } : {}),
         receivedAt: new Date(storedAt).toISOString(), expired,
@@ -690,9 +709,10 @@ export function flushDue(state: BridgeState, now: Millis,
       reason = 'rollback';
     } else {
       const due = [...live, ...strandedItems(state, stranded)];
-      // Digest-lane items never trigger the 2-hour rules; they ride any flush.
+      // Digest-lane items (queued, or in a stranded batch) never trigger the
+      // 2-hour rules or stranded re-delivery; they ride any flush.
       const queuedAt = (m: StoredMessage) => m.sync?.queuedAt ?? m.storedAt;
-      const routine = due.filter(m => m.sync?.lane !== 'digest' || !live.includes(m)), digest = live.filter(m => m.sync?.lane === 'digest');
+      const routine = due.filter(m => m.sync?.lane !== 'digest'), digest = due.filter(m => m.sync?.lane === 'digest');
       const oldest = Math.min(...routine.map(queuedAt));
       // A due digest time comes first: it is outside the SYNC cap, so a capped
       // trigger can never hold digest data (routine items ride along). Under
@@ -736,7 +756,7 @@ export function flushDue(state: BridgeState, now: Millis,
     results.push({ recipient, outcome: 'flushed', reason, items: live.length ? batch.syncBatch.itemIds.length : 0,
       ...(rehomed ? { rehomedBatches: rehomed } : {}) });
   }
-  recoverSyncReceipts(state, now, policyIds, results);
+  recoverSyncReceipts(state, now, policyIds, results, recipients);
   const dispatch = PEER_IDS.flatMap(recipient => {
     const queue = queueOf(state, recipient);
     if (queue?.undispatched) queue.undispatched = queue.undispatched.filter(id => state.messages[id]);

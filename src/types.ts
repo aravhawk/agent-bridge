@@ -80,7 +80,7 @@ export interface DailyEnvelope {
   route: 'inbox';
   text?: string;
   correlationId?: string;
-  class?: 'wake' | 'sync';
+  class?: 'wake' | 'sync' | 'digest';
   subject?: string;
   effectiveAt?: string;
   dueAt?: string;
