@@ -8,7 +8,7 @@ import { MemoryStore, emptyState } from '../src/store.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES, DELIVERY_TRANSPORT_OUTCOME } from '../src/policy.ts';
 import { validateMessage, MESSAGE_PROTOCOL, SYNC_MESSAGE_TTL_MS, CONTENT_RETENTION_MS } from '../src/messages.ts';
 import { createProtector } from '../src/webhook.ts';
-import { NativeEvents, EVENT_NAME } from '../src/events.ts';
+import { NativeEvents, EVENT_NAME, wakeCounts } from '../src/events.ts';
 import { createRuntime } from '../src/runtime.ts';
 import { resourceFor } from '../src/resource.ts';
 import { TOPIC } from '../src/queue.ts';
@@ -2550,4 +2550,58 @@ test('receipt recovery: newly due data takes the last shared wake slot before an
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery, undefined);
   assert.equal(f.snapshot().syncQueues!.friday!.flushCount, SYNC_DAILY_FLUSH_CAP);
   assert.equal(flushed.results.at(-1)!.outcome, 'recovery_daily_cap');
+});
+
+// --- Quiet ACKs to the webhook peer ---------------------------------------------
+const ackJobs = (s: BridgeState, ackMessageId: string | null | undefined) => jobsFor(s, ackMessageId as string);
+test('quiet ACKs: with the option on, ACKs to friday are stored and reported but wake no one; handoff ACKs still wake', async () => {
+  const f = await fixture({ bridgeOptions: { quietAcks: () => true } });
+  const jarvis = f.principal('jarvis');
+  const plain = f.message('friday'); await f.send(plain);
+  const done = await f.handle(jarvis, plain.id);
+  assert.ok(done.ackMessageId); assert.deepEqual(done.jobIds, []);
+  assert.deepEqual(f.snapshot().messages[done.ackMessageId!]!.jobIds, []); assert.deepEqual(ackJobs(f.snapshot(), done.ackMessageId), []);
+  const status = await f.bridge.status(f.principal('friday'), { messageId: plain.id });
+  assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, done.ackMessageId, 'the sender can still see the ACK');
+  const handoff = f.message('friday', { kind: 'handoff_request' }); await f.send(handoff);
+  const handed = await f.handle(jarvis, handoff.id);
+  assert.equal(ackJobs(f.snapshot(), handed.ackMessageId).length, 1, 'ACK of her own handoff_request still wakes friday');
+  // ACKs to the events peer are never quiet.
+  const toFriday = f.message('jarvis'); await f.send(toFriday);
+  const back = await f.handle(f.principal('friday'), toFriday.id);
+  assert.equal(ackJobs(f.snapshot(), back.ackMessageId).length, 1);
+  assert.deepEqual(wakeCounts(f.snapshot())['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+});
+test('quiet ACKs: a batch ACK to friday is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
+  const quiet = await fixture({ recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
+  const item = quiet.sync('friday', { subject: 'S' }); await quiet.send(item);
+  const carrier = quiet.message('friday'); await quiet.send(carrier);
+  const done = await quiet.receive(carrier.id, quiet.principal('jarvis'));
+  assert.equal(done.syncBatchAcks?.length, 1);
+  assert.deepEqual(ackJobs(quiet.snapshot(), done.syncBatchAcks![0]!.ackMessageId), [], 'batch ACK stored without a wake');
+  for (const quietAcks of [undefined, () => false, () => 'true' as unknown as boolean]) {
+    const f = await fixture({ bridgeOptions: quietAcks ? { quietAcks } : {} });
+    const m = f.message('friday'); await f.send(m);
+    const acked = await f.handle(f.principal('jarvis'), m.id);
+    assert.equal(ackJobs(f.snapshot(), acked.ackMessageId).length, 1);
+  }
+});
+test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reported by bridge_health only once set', async () => {
+  const f = await runtimeFixture({ BRIDGE_QUIET_WEBHOOK_ACKS: 'true' });
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, true);
+  const ackJobCount = async (env: string | undefined) => {
+    f.env.BRIDGE_QUIET_WEBHOOK_ACKS = env;
+    const m = { ...f.message({ from: 'friday', to: 'jarvis' }) }; delete m.class;
+    m.expiresAt = iso(Date.parse(m.sentAt as string) + HOUR);
+    await f.call('friday', 'bridge_message_send', m);
+    const claim = (await f.call('jarvis', 'bridge_receipt_claim', { messageId: m.id })).structuredContent;
+    const done = (await f.call('jarvis', 'bridge_receipt_complete', { messageId: m.id, claimId: claim.claimId,
+      hostedEventId: null, hostedTurnId: null })).structuredContent;
+    assert.ok(done.ackMessageId); return f.document().messages[done.ackMessageId]!.jobIds.length;
+  };
+  assert.equal(await ackJobCount('true'), 0);
+  assert.equal(await ackJobCount('1'), 1);
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, false);
+  assert.equal(await ackJobCount(undefined), 1);
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, undefined);
 });
