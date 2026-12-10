@@ -135,6 +135,8 @@ export interface SyncInfo {
   nativeFailed?: boolean;
   /** Earliest live presentation, preserved when an unacknowledged batch is reclaimed. */
   livePresentedAt?: Millis;
+  /** 'digest': due only at the digest schedule, under pressure or when expiring (it still rides any other wake). */
+  lane?: 'digest';
 }
 export interface SyncBatchOutcome {
   batchMessageId: string;
@@ -330,6 +332,8 @@ export interface SyncQueue {
   /** slot (subject key or 'id:<messageId>') -> messageId */
   pending: Record<string, string>;
   lastFlushBoundary?: Millis; flushDay?: string; flushCount?: number;
+  /** Latest digest schedule time whose queued digest items were flushed (sync.ts). */
+  lastDigestFlush?: Millis;
   /** Batch/native message IDs flushed but not yet published to the queue. */
   undispatched?: string[];
 }

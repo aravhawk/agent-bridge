@@ -16,7 +16,8 @@ import { DeliveryWorker, reofferOverdueJobs } from '../src/worker.ts';
 import { ISSUER } from './fixtures/provider.ts';
 import { classify, wakeSyncRecipients, isFlushBoundary, latestFlushBoundary, nextFlushBoundary, chicagoDate,
   chicagoWall, chicagoDayHours, dailyFlushCap, SYNC_DAILY_FLUSH_CAP, WAKE_WINDOW_MS, SYNC_DEADLINE_MS,
-  SYNC_BATCH_TTL_MS, SYNC_RECEIPT_RECOVERY_MS, MAX_SYNC_RECEIPT_RECOVERIES, textKey } from '../src/sync.ts';
+  SYNC_BATCH_TTL_MS, SYNC_RECEIPT_RECOVERY_MS, MAX_SYNC_RECEIPT_RECOVERIES, textKey,
+  digestFlushTimes, latestDigestFlush, nextDigestFlush, SYNC_PRESSURE_MESSAGES } from '../src/sync.ts';
 import type { BatchPresentation, BridgeOptions } from '../src/bridge.ts';
 import type { RuntimePoolConstructor, RuntimeQueueClient } from '../src/runtime.ts';
 import type { QueueClient } from '../src/queue.ts';
@@ -2634,4 +2635,63 @@ test('dedupe: different text or kind, effective/due times, subjects and WAKE sen
   for (const m of kept) assert.equal(s.messages[m.id]!.sync!.collapsedInto, undefined, m.id);
   assert.equal(textKey({ ...wake, kind: 'handoff_request' } as unknown as Envelope), undefined);
   assert.match(textKey(wake as unknown as Envelope)!, /^t:[a-f0-9]{64}$/);
+});
+
+// --- Digest schedule, digest lane and pressure flush -----------------------------
+test('digest schedule: HH:MM parsing, defaults, and America/Chicago instants across DST', () => {
+  assert.deepEqual(digestFlushTimes(undefined), { configured: false, valid: true, minutes: [450, 1170] });
+  assert.deepEqual(digestFlushTimes(' 19:30,07:30, 19:30 '), { configured: true, valid: true, minutes: [450, 1170] });
+  for (const bad of ['7:30', '24:00', '07:60', '07:30,', 'noon']) assert.equal(digestFlushTimes(bad).valid, false, bad);
+  const at = (iso: string) => Date.parse(iso), times = [450, 1170];
+  assert.equal(latestDigestFlush(times, at('2026-10-19T13:00:00Z')), at('2026-10-19T12:30:00Z'), '07:30 CDT');
+  assert.equal(nextDigestFlush(times, at('2026-10-19T13:00:00Z')), at('2026-10-20T00:30:00Z'), '19:30 CDT');
+  assert.equal(nextDigestFlush(times, at('2026-12-10T07:00:00Z')), at('2026-12-10T13:30:00Z'), '07:30 CST');
+  assert.equal(latestDigestFlush(times, at('2026-12-10T13:29:59Z')), at('2026-12-10T01:30:00Z'), 'previous evening');
+  // 02:30 does not exist on 2027-03-14: it fires once, at 03:30 CDT.
+  assert.equal(nextDigestFlush([150], at('2027-03-14T06:00:00Z')), at('2027-03-14T08:30:00Z'));
+  // 01:30 happens twice on 2026-11-01: only the first (CDT) occurrence fires.
+  assert.equal(nextDigestFlush([90], at('2026-11-01T05:00:00Z')), at('2026-11-01T06:30:00Z'));
+  assert.equal(nextDigestFlush([90], at('2026-11-01T06:30:00Z')), at('2026-11-02T07:30:00Z'));
+});
+const toDigest = (f: Awaited<ReturnType<typeof fixture>>, id: string) => { f.store.state.messages[id]!.sync!.lane = 'digest'; };
+test('digest lane: waits past SYNC boundaries and the 2-hour window, flushes once at the digest time', async () => {
+  const f = await fixture();
+  const d = f.sync('jarvis', { text: 'FYI only.', expiresAt: iso(start + 12 * HOUR) }); await f.send(d); toDigest(f, d.id);
+  for (const t of [noon + 5000, start + 3 * HOUR, Date.UTC(2026, 9, 20, 0, 29)]) {
+    f.set(t); assert.deepEqual((await f.bridge.flushSync()).results, [], iso(t));
+  }
+  f.set(Date.UTC(2026, 9, 20, 0, 30, 5)); // 19:30 CDT
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 1 }]);
+  f.set(Date.UTC(2026, 9, 20, 0, 40));
+  assert.deepEqual((await f.bridge.flushSync()).results, []);
+  const custom = await fixture({ bridgeOptions: { digestFlushTimes: () => [12 * 60] } });
+  const c = custom.sync('jarvis', { text: 'FYI.' }); await custom.send(c); toDigest(custom, c.id);
+  custom.set(noon + 5000);
+  assert.deepEqual((await custom.bridge.flushSync()).results.map(r => r.reason), ['digest'], 'configured times are used');
+});
+test('digest lane: rides any SYNC flush, and store pressure moves it to the SYNC even-hour cadence', async () => {
+  const f = await fixture();
+  const d = f.sync('jarvis', { text: 'FYI only.' }); await f.send(d); toDigest(f, d.id);
+  const r = f.sync('jarvis', { text: 'Routine.' }); await f.send(r);
+  f.set(noon + 5000);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 2 }]);
+  const p = await fixture();
+  const q = p.sync('jarvis', { text: 'FYI only.' }); await p.send(q); toDigest(p, q.id);
+  p.set(start + 20 * MINUTE);
+  assert.deepEqual((await p.bridge.flushSync()).results, [], 'pressure waits for the next SYNC boundary');
+  const template = p.store.state.messages[q.id]!;
+  for (let i = 1; i < SYNC_PRESSURE_MESSAGES; i++) {
+    const id = randomUUID(), copy = structuredClone(template);
+    delete copy.sync; p.store.state.messages[id] = { ...copy, envelope: { ...copy.envelope, id } };
+  }
+  p.set(noon + 5000);
+  assert.deepEqual((await p.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'pressure', items: 1 }]);
+});
+test('runtime: BRIDGE_DIGEST_FLUSH_TIMES validity is reported only once set', async () => {
+  const f = await runtimeFixture({ BRIDGE_DIGEST_FLUSH_TIMES: '7:30' });
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, false);
+  f.env.BRIDGE_DIGEST_FLUSH_TIMES = '07:30,19:30';
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, true);
+  f.env.BRIDGE_DIGEST_FLUSH_TIMES = undefined;
+  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, undefined);
 });

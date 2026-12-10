@@ -70,6 +70,7 @@ export interface BridgeOptions {
   canary?: CanaryConfig | undefined;
   wakeSync?: (() => string[] | { valid?: unknown; recipients?: unknown } | null | undefined) | undefined;
   quietAcks?: (() => boolean) | undefined;
+  digestFlushTimes?: (() => readonly number[]) | undefined;
   admitAttachments?: AttachmentAdmission | undefined;
 }
 
@@ -233,7 +234,8 @@ function syncStatus(message: StoredMessage) {
 export class Bridge {
   declare admitAttachments: AttachmentAdmission | undefined; declare prepareMessage: BridgeOptions['prepareMessage'];
   declare prepareReceipt: BridgeOptions['prepareReceipt']; declare canary: CanaryConfig | undefined;
-  declare wakeSync: BridgeOptions['wakeSync']; declare quietAcks: BridgeOptions['quietAcks']; declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
+  declare wakeSync: BridgeOptions['wakeSync']; declare quietAcks: BridgeOptions['quietAcks'];
+  declare digestFlushTimes: BridgeOptions['digestFlushTimes']; declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
   declare probeMessageId: string | null | undefined; declare probeSender: Role; declare messagePolicyIds: PolicyIds | undefined;
   declare deliveryUntil: Millis;
   // canary: trusted fixed configuration (canary.ts). When present this
@@ -246,10 +248,10 @@ export class Bridge {
   // webhook peer without waking it, except the ACK of its own handoff_request.
   // admitAttachments: trusted (state, envelope, principal, now) check for
   // messages carrying attachmentIds; absent means attachments are disabled.
-  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, quietAcks, admitAttachments }: BridgeOptions) {
+  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, quietAcks, digestFlushTimes, admitAttachments }: BridgeOptions) {
     this.admitAttachments = admitAttachments;
     this.prepareMessage = prepareMessage; this.prepareReceipt = prepareReceipt; this.canary = canary; this.wakeSync = wakeSync;
-    this.quietAcks = quietAcks;
+    this.quietAcks = quietAcks; this.digestFlushTimes = digestFlushTimes;
     this.store = store; this.clock = clock; this.dailyEnabled = dailyEnabled; this.probeMessageId = probeMessageId;
     this.probeSender = probeSender;
     this.messagePolicyIds = messagePolicyIds; this.deliveryUntil = deliveryUntil;
@@ -442,7 +444,8 @@ export class Bridge {
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
       const now = this.clock(); retainMessages(state, now);
-      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
+      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients,
+        ...(this.digestFlushTimes ? { digestTimes: this.digestFlushTimes() } : {}) });
     });
   }
   // Per-day, per-cause wake counts (observation only; see appendDeliveryJobs).
