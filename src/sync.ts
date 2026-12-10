@@ -64,15 +64,17 @@ export function wakeSyncRecipients(value: unknown): WakeSyncSetting {
 }
 export const subjectKey = (subject: unknown): string | undefined => typeof subject === 'string'
   ? 's:' + subject.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase() : undefined;
-// Dedupe key for a subjectless queued item: a hash of its kind, normalized text
-// and attachment IDs, so only an exact repeat collapses (text is compared, never
-// interpreted). Items with an effective or due time, and handoff requests, are
-// never collapsed: each keeps its own 'id:' slot.
-export function textKey(e: Envelope): string | undefined {
+// Dedupe key for a subjectless queued item: a hash of its admitting owner,
+// kind, normalized text and ordered attachment IDs, so only an exact repeat
+// from the same principal collapses (text is compared, never interpreted).
+// Items with an effective or due time, and handoff requests, are never
+// collapsed: each keeps its own 'id:' slot. Collapse happens only at
+// admission; a re-queued item keeps its own slot (see requeue).
+export function textKey(e: Envelope, owner: string): string | undefined {
   if (e.subject !== undefined || e.effectiveAt !== undefined || e.dueAt !== undefined || e.kind === 'handoff_request' ||
       typeof e.text !== 'string') return undefined;
-  return 't:' + createHash('sha256').update(JSON.stringify([e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
-    [...(e.attachmentIds || [])].sort()])).digest('hex');
+  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
+    e.attachmentIds || []])).digest('hex');
 }
 
 // --- America/Chicago even-hour flush boundaries ------------------------------
@@ -134,8 +136,10 @@ function digestInstant(date: string, minutes: number): Millis {
   return exact.length ? Math.min(...exact) : local + 6 * HOUR; // Gap: the standard-time reading, one hour later.
 }
 function digestInstants(times: readonly number[], now: Millis): Millis[] {
-  const dates = new Set([-2, -1, 0, 1, 2].map(k => chicagoDate(now + k * 24 * HOUR)));
-  return [...dates].flatMap(date => times.map(t => digestInstant(date, t))).sort((a, b) => a - b);
+  // Calendar arithmetic: stepping by 24 elapsed hours could jump a 23-hour day.
+  const [y, m, d] = chicagoDate(now).split('-').map(Number) as [number, number, number];
+  const dates = [-2, -1, 0, 1, 2].map(k => new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10));
+  return dates.flatMap(date => times.map(t => digestInstant(date, t))).sort((a, b) => a - b);
 }
 export const latestDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).filter(u => u <= now).at(-1)!;
 export const nextDigestFlush = (times: readonly number[], now: Millis): Millis => digestInstants(times, now).find(u => u > now)!;
@@ -165,6 +169,7 @@ export const dailyFlushCap = (date: string): number => Math.max(SYNC_DAILY_FLUSH
 // queued data is always delivered before it takes effect, is due or expires.
 /** The envelope fields classification reads (any envelope, or a partial one). */
 export type ClassifiedFields = Readonly<{ class?: string | undefined; kind?: string | undefined; effectiveAt?: string | undefined;
+  attachmentIds?: readonly string[] | undefined;
   dueAt?: string | undefined; expiresAt?: string | undefined }>;
 // DIGEST (opt-in per message, never a default) follows the same rules with the
 // next digest time plus slack as its deadline, so anything effective, due or
@@ -172,6 +177,8 @@ export type ClassifiedFields = Readonly<{ class?: string | undefined; kind?: str
 export function classify(envelope: ClassifiedFields, now: Millis, digestTimes: readonly number[] = DEFAULT_DIGEST_FLUSH_TIMES): SyncClassification {
   if (envelope.class !== 'sync' && envelope.class !== 'digest') return { class: 'wake' };
   if (envelope.kind === 'handoff_request') return { class: 'wake', promoted: 'handoff_requires_wake' };
+  // Attachment downloads need the source's own authorization, which may end before the digest.
+  if (envelope.class === 'digest' && envelope.attachmentIds?.length) return { class: 'wake', promoted: 'attachments_require_wake' };
   const deadline = envelope.class === 'digest' ? Math.max(now + SYNC_DEADLINE_MS, nextDigestFlush(digestTimes, now) + SCHEDULER_SLACK_MS)
     : now + SYNC_DEADLINE_MS;
   for (const [field, reason] of [['effectiveAt', 'effective_before_sync_deadline'], ['dueAt', 'due_before_sync_deadline'],
@@ -199,11 +206,23 @@ const queueFor = (state: BridgeState, recipient: Role): SyncQueue => (state.sync
 const slotOf = (sync: SyncInfo): string => (sync.slot ?? sync.key) as string;
 export function enqueueSync(state: BridgeState, message: StoredMessage, now: Millis): void {
   const { envelope } = message, queue = queueFor(state, envelope.to);
-  const key = subjectKey(envelope.subject) ?? textKey(envelope) ?? 'id:' + envelope.id;
+  let key = subjectKey(envelope.subject) ?? textKey(envelope, message.authorization.owner) ?? 'id:' + envelope.id;
+  const repeats = Object.values(queue.pending).map(id => state.messages[id]).filter(m => m?.sync?.state === 'pending' && m.sync.key === key);
+  // A repeat never shortens a queued copy's lifetime: it is then kept apart.
+  if (key.startsWith('t:') && repeats.some(m => Date.parse(m!.envelope.expiresAt as string) > Date.parse(envelope.expiresAt as string))) {
+    key = 'id:' + envelope.id;
+  }
   const collapsed = supersedePending(state, queue, key, envelope.id, now);
   queue.pending[key] = envelope.id;
-  message.sync = { state: 'pending', key, queuedAt: now, ...(collapsed > 1 ? { repeatCount: collapsed } : {}),
-    ...(envelope.class === 'digest' ? { lane: 'digest' as const } : {}) };
+  const absorbed = key.startsWith('id:') ? [] : repeats;
+  // DIGEST never delays the routine SYNC data it replaces: the newer copy then
+  // stays routine. A collapsed repeat, or a digest replacing routine data, keeps
+  // the earliest queue time, so it never postpones a flush.
+  const digest = envelope.class === 'digest' && absorbed.every(m => m!.sync!.lane === 'digest');
+  const queuedAt = key.startsWith('t:') || (envelope.class === 'digest' && !digest)
+    ? Math.min(now, ...absorbed.map(m => m!.sync!.queuedAt ?? now)) : now;
+  message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}),
+    ...(digest ? { lane: 'digest' as const } : {}) };
 }
 // A new admission is the newest update for its subject: every queued item
 // with that subject (in any slot) is superseded. An exact text repeat ('t:'
@@ -268,7 +287,7 @@ function admittedAfter(m: StoredMessage, item: StoredMessage): boolean | null {
 function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMessage | null; ambiguous: boolean } {
   const { key } = item.sync!; // Only queued/delivered SYNC items are ordered.
   let newer: StoredMessage | null = null, ambiguous = false;
-  if (!key || key.startsWith('id:')) return { newer, ambiguous };
+  if (!key?.startsWith('s:')) return { newer, ambiguous };
   for (const m of Object.values(state.messages)) {
     if (m === item || m.syncBatch || m.envelope.to !== item.envelope.to || m.envelope.kind === 'ack' ||
         ['superseded', 'withdrawn'].includes(m.sync?.state as string) || (m.sync?.key ?? subjectKey(m.envelope.subject)) !== key) continue;
@@ -285,12 +304,11 @@ function orderAmong(state: BridgeState, item: StoredMessage): { newer: StoredMes
 // are kept and flagged orderUnknown rather than guessing and discarding one.
 function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: Millis, extra: Partial<SyncInfo> = {}): void {
   // A requeued item was queued before, so it has SYNC metadata with a key.
-  const queue = queueFor(state, recipient), { key } = item.sync as SyncInfo & { key: string }, { newer, ambiguous } = orderAmong(state, item);
-  if (newer) {
-    item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now,
-      ...(key.startsWith('t:') ? { collapsedInto: newer.envelope.id } : {}) };
-    return;
-  }
+  // A text-keyed item gets its own slot: its earlier presentation and repeat
+  // count stay with it instead of folding into a newer copy.
+  const queue = queueFor(state, recipient), { newer, ambiguous } = orderAmong(state, item);
+  const key = item.sync!.key!.startsWith('t:') ? 'id:' + item.envelope.id : item.sync!.key!;
+  if (newer) { item.sync = { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now }; return; }
   const represented = supersedePending(state, queue, key, item.envelope.id, now, item) - 1 + (item.sync!.repeatCount ?? 1);
   if (ambiguous) {
     for (const id of Object.values(queue.pending)) {
@@ -301,7 +319,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   const slot = queue.pending[key] ? 'id:' + item.envelope.id : key;
   queue.pending[slot] = item.envelope.id;
   const presented = livePresentation(state, item.envelope.id, Date.parse(item.envelope.expiresAt as string));
-  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: now,
+  // A digest item keeps its original queue time, so the next digest time still delivers it.
+  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.lane ? item.sync!.queuedAt ?? now : now,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
     ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
@@ -372,14 +391,16 @@ export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMess
 // generation, jobs and day-slot state commit together. A failed/lost queue
 // publication is recovered from these same pending jobs by the existing outbox;
 // it never resets accepted jobs or reserves a second generation.
-function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[]): void {
+function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[],
+  recipients: readonly string[]): void {
   const day = chicagoDate(now);
   for (const recipient of PEER_IDS) {
     if (results.some(r => r.recipient === recipient && ['daily_cap', 'no_destination'].includes(r.outcome))) continue;
     const eligible = batches(state, recipient).filter(batch => {
       const b = batch.syncBatch;
-      // An all-digest batch gets no recovery wakes: it stays outstanding for bridge_inbox_read.
-      if (b.itemIds.every(id => state.messages[id]?.sync?.lane === 'digest')) return false;
+      // An all-digest batch gets no recovery wakes while bridge_inbox_read can
+      // still reach it; after a rollback it is recovered like any batch.
+      if (recipients.includes(recipient) && b.itemIds.every(id => state.messages[id]?.sync?.lane === 'digest')) return false;
       if (!syncReceiptRecoveryAllowed(state, batch, now) || !messageAccessAllowed(state, batch, policyIds, now) ||
           (b.recovery?.generation ?? 0) >= MAX_SYNC_RECEIPT_RECOVERIES) return false;
       // A piggyback's carrier and all previous generations must have settled.
@@ -695,12 +716,15 @@ export function flushDue(state: BridgeState, now: Millis,
       reason = boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
         : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
           : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
-            : digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
+            // Under pressure the even-hour cadence replaces the digest times (one wake, not two).
+            : !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
               // Under store pressure, digest items fall back to the SYNC even-hour cadence.
               : pressure && boundary > (queue.lastFlushBoundary ?? -Infinity) && digest.some(m => queuedAt(m) < boundary) ? 'pressure' : null;
       if (!reason) continue;
       if (queue.flushDay !== day) { queue.flushDay = day; queue.flushCount = 0; }
-      if ((queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
+      // Digest flushes (at most one per configured time) never spend SYNC cap slots,
+      // so they cannot push routine SYNC data past its 2-hour maximum.
+      if (reason !== 'digest' && (queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
     }
     let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true }) : null;
     let carried = stranded;
@@ -724,12 +748,12 @@ export function flushDue(state: BridgeState, now: Millis,
     if (batch === stranded[0]) Object.assign(batch.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });
     batch.syncBatch.trigger = reason;
     queue.lastFlushBoundary = boundary; queue.lastDigestFlush = digestAt;
-    if (reason !== 'rollback') queue.flushCount!++; // Set on the non-rollback path above.
+    if (reason !== 'rollback' && reason !== 'digest') queue.flushCount!++; // Set on the non-rollback path above.
     (queue.undispatched ||= []).push(batch.envelope.id);
     results.push({ recipient, outcome: 'flushed', reason, items: live.length ? batch.syncBatch.itemIds.length : 0,
       ...(rehomed ? { rehomedBatches: rehomed } : {}) });
   }
-  recoverSyncReceipts(state, now, policyIds, results);
+  recoverSyncReceipts(state, now, policyIds, results, recipients);
   const dispatch = PEER_IDS.flatMap(recipient => {
     const queue = queueOf(state, recipient);
     if (queue?.undispatched) queue.undispatched = queue.undispatched.filter(id => state.messages[id]);

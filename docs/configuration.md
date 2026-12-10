@@ -261,7 +261,7 @@ The results are server operation evidence only (`wakeVerified: false`).
 |---|---|
 | `BRIDGE_WAKE_SYNC_RECIPIENTS` | Comma-separated recipient peer IDs that get WAKE/SYNC routing, e.g. `bob` for the generic quickstart. Unset or empty: v1 behavior. A valid configuration rolls back queued recipients omitted from the list. Any ID not present in `BRIDGE_PEERS` makes the whole value invalid: ordinary traffic stays on the v1 path, while scheduled flushes fail closed and preserve queued data. Read on every call. |
 | `BRIDGE_QUIET_WEBHOOK_ACKS` | Exactly `true`: ACKs addressed to the webhook peer are stored (visible in `bridge_status` and in the source's receipt) but create no delivery job, so they do not wake it. ACKs of the webhook peer's own `handoff_request` messages still wake it. Replies are ordinary messages and are unaffected. Canary and contract-probe ACKs are never quiet. Unset or any other value: every ACK wakes its recipient (v1). Read on every completion; `bridge_health` reports `quietWebhookAcks` once the variable is set. |
-| `BRIDGE_DIGEST_FLUSH_TIMES` | Comma-separated America/Chicago `HH:MM` times at which queued digest-lane items are flushed (one wake each, within the daily cap). Default `07:30,19:30`, just before the 8 AM and 8 PM reports. A time that does not exist on the spring-forward day fires one hour later; a repeated fall-back time fires once. A malformed value keeps the defaults and `bridge_health` reports `digestFlushTimesValid: false` (the field appears only once the variable is set). Digest items ride any earlier SYNC flush or WAKE at no extra wake, and flush early when expiring. When 80 or more live messages are stored (the store refuses sends at 100), digest items flush at the next SYNC even-hour boundary instead (`pressure`). Read on every flush. |
+| `BRIDGE_DIGEST_FLUSH_TIMES` | Comma-separated America/Chicago `HH:MM` times at which queued digest-lane items are flushed (at most one wake per time; these do not spend the SYNC daily cap, so routine SYNC keeps its 2-hour maximum). Default `07:30,19:30`, just before the 8 AM and 8 PM reports. A time that does not exist on the spring-forward day fires one hour later; a repeated fall-back time fires once. A malformed value keeps the defaults and `bridge_health` reports `digestFlushTimesValid: false` (the field appears only once the variable is set). Digest items ride any earlier SYNC flush or WAKE at no extra wake, and flush early when expiring. When 80 or more live messages are stored (the store refuses sends at 100), digest items flush at the next SYNC even-hour boundary instead (`pressure`, counted in the daily cap) and the digest times are skipped. Read on every flush. |
 | `QSTASH_CURRENT_SIGNING_KEY` / `QSTASH_NEXT_SIGNING_KEY` | QStash signing keys (from the Upstash integration). A delivery carrying `Upstash-Signature` must verify against one of them; see [scheduler](scheduler.md). Never returned or logged. |
 | `BRIDGE_QSTASH_DESTINATION_URL` | The exact public URL the QStash schedule targets, `https://<host>/api/cron` (no port, query or trailing slash). Signed deliveries must name it as their subject; it is never taken from the request. Unset: every signed delivery is refused (`503`). |
 | `CRON_SECRET` | Optional bearer secret (16+ random characters) for any other scheduler: `Authorization: Bearer <secret>` to `/api/cron`. |
@@ -378,14 +378,16 @@ For an enabled recipient:
   each again with `orderUnknown: true`, rather than guessing and discarding
   what may be the newest.
 - **Exact repeats collapse.** A queued SYNC item without a `subject` is keyed
-  by a hash of its kind, whitespace-normalized text and attachment IDs. A
-  newer exact repeat supersedes the queued one, which records
-  `collapsedInto` (shown by `bridge_status`); the newest records
-  `repeatCount`, the number of copies it stands for, also shown on its batch
-  item. Items with `effectiveAt` or `dueAt`, handoff requests and every WAKE
-  are never collapsed by text, and text is only compared, never interpreted
-  (no message is guessed to be a "receipt"). Re-queued repeats follow the
-  same admission-order rule as subjects.
+  by a hash of its admitting owner, kind, whitespace-normalized text and
+  ordered attachment IDs. A newer exact repeat supersedes the queued one,
+  which records `collapsedInto` (shown by `bridge_status`); the newest
+  records `repeatCount`, the number of copies it stands for (also on its
+  batch item), and keeps the earliest queue time. A repeat that would
+  expire before a queued copy is kept apart. Items with `effectiveAt` or
+  `dueAt`, handoff requests and every WAKE are never collapsed by text, and
+  text is only compared, never interpreted (no message is guessed to be a
+  "receipt"). Collapse happens only at admission: a re-queued item keeps
+  its own slot.
 - **One fence per item.** A queued or batch-carried SYNC item is handled only
   through its batch: claiming the item itself is refused with
   `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered` or

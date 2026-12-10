@@ -237,17 +237,31 @@ export const WAKE_COUNT_DAYS = 8;
 export type WakeCounts = Record<string, Partial<Record<Role, Partial<Record<WakeCause, number>>>>>;
 const wakeDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' });
 export const chicagoDay = (ms: Millis): string => wakeDay.format(new Date(ms));
+const WAKE_CAUSES: readonly WakeCause[] = ['message', 'handoff', 'ack', 'batch', 'recovery', 'native'];
+/** Valid counters for the WAKE_COUNT_DAYS Chicago dates ending at now's; anything older or malformed is dropped. */
+export function wakeCounts(state: BridgeState, now: Millis): WakeCounts {
+  const raw = state.wakeCounts as Record<string, unknown> | undefined, out: WakeCounts = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  // ISO dates compare lexically.
+  const oldest = chicagoDay(now - (WAKE_COUNT_DAYS - 1) * 86400000), today = chicagoDay(now);
+  for (const [day, byRole] of Object.entries(raw)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < oldest || day > today || !byRole || typeof byRole !== 'object') continue;
+    for (const role of PEER_IDS) {
+      const byCause = (byRole as Record<string, unknown>)[role] as Record<string, unknown> | undefined;
+      if (!byCause || typeof byCause !== 'object') continue;
+      for (const cause of WAKE_CAUSES) {
+        const n = byCause[cause];
+        if (Number.isSafeInteger(n) && (n as number) > 0) ((out[day] ||= {})[role] ||= {})[cause] = n as number;
+      }
+    }
+  }
+  return out;
+}
 function countWake(state: BridgeState, recipient: Role, cause: WakeCause, now: Millis): void {
-  const counts = (state.wakeCounts && typeof state.wakeCounts === 'object' ? state.wakeCounts : {}) as WakeCounts;
-  const day = chicagoDay(now), byCause = (counts[day] ||= {})[recipient] ||= {};
+  const counts = wakeCounts(state, now), byCause = (counts[chicagoDay(now)] ||= {})[recipient] ||= {};
   byCause[cause] = (byCause[cause] ?? 0) + 1;
-  // Keep a bounded window: the newest WAKE_COUNT_DAYS dates (ISO dates sort lexically).
-  for (const old of Object.keys(counts).sort().slice(0, -WAKE_COUNT_DAYS)) delete counts[old];
   state.wakeCounts = counts;
 }
-/** A copy of the stored per-day, per-cause wake counts (empty when nothing was counted). */
-export const wakeCounts = (state: BridgeState): WakeCounts =>
-  state.wakeCounts && typeof state.wakeCounts === 'object' ? structuredClone(state.wakeCounts as WakeCounts) : {};
 export interface JobOptions { subscriptionId?: string | undefined; maxAttempts?: number | undefined; syncRecoveryGeneration?: number;
   cause?: WakeCause }
 export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: Millis, { subscriptionId, maxAttempts, syncRecoveryGeneration, cause }: JobOptions = {}): string[] {
