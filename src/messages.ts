@@ -10,7 +10,7 @@ import type { BridgeState, DailyEnvelope, DailyKind, Envelope, JsonObject, Milli
  */
 interface MessageInput {
   protocol: string; id: string; from: Role; to: Role; kind: DailyKind; sentAt: string; expiresAt: string; threadId: string;
-  route: 'inbox'; text: string; correlationId: string; class: 'wake' | 'sync'; subject: string; effectiveAt: string; dueAt: string;
+  route: 'inbox'; text: string; correlationId: string; class: 'wake' | 'sync' | 'digest'; subject: string; effectiveAt: string; dueAt: string;
   attachmentIds: string[];
 }
 type In = MessageInput & JsonObject;
@@ -23,6 +23,8 @@ export const MESSAGE_TTL_MS = 3600000;
 // SYNC data waits for the next even-hour flush (up to three real hours), so a
 // message classified 'sync' may live longer. Every other message keeps one hour.
 export const SYNC_MESSAGE_TTL_MS = 12 * 3600000;
+// A digest item may wait about 12 hours for the next digest time (sync.ts).
+export const DIGEST_MESSAGE_TTL_MS = 24 * 3600000;
 export const CONTENT_RETENTION_MS = 86400000;
 export const IDEMPOTENCY_RETENTION_MS = 7 * 86400000;
 const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -52,7 +54,8 @@ export function validateMessage(input: unknown, principal: Principal | null | un
   if (typeof (input as In).sentAt !== 'string' || typeof (input as In).expiresAt !== 'string' ||
       !isoTime.test((input as In).sentAt) || !isoTime.test((input as In).expiresAt) ||
       !Number.isSafeInteger(sentAt) || !Number.isSafeInteger(expiresAt) || Math.abs(now - sentAt) > 300000 ||
-      expiresAt <= sentAt || expiresAt - sentAt > ((input as In).class === 'sync' ? SYNC_MESSAGE_TTL_MS : MESSAGE_TTL_MS)) fail('invalid_message_lifetime');
+      expiresAt <= sentAt || expiresAt - sentAt > ((input as In).class === 'sync' ? SYNC_MESSAGE_TTL_MS : (input as In).class === 'digest' ? DIGEST_MESSAGE_TTL_MS
+        : MESSAGE_TTL_MS)) fail('invalid_message_lifetime');
   if ((input as In).kind === 'ack' ? (input as In).text !== undefined || !uuid.test((input as In).correlationId || '')
     : (input as In).correlationId !== undefined || typeof (input as In).text !== 'string' || !(input as In).text.trim() ||
       Buffer.byteLength((input as In).text, 'utf8') > 4096) fail('invalid_message_content');
@@ -85,7 +88,7 @@ const CLASS_FIELDS = ['class', 'subject', 'effectiveAt', 'dueAt'];
 type Classification = Pick<DailyEnvelope, 'class' | 'subject' | 'effectiveAt' | 'dueAt'>;
 function classification(input: In): Classification {
   if (CLASS_FIELDS.every(k => input[k] === undefined)) return {};
-  if (input.kind === 'ack' || (input.class !== undefined && !['wake', 'sync'].includes(input.class))) fail('invalid_message');
+  if (input.kind === 'ack' || (input.class !== undefined && !['wake', 'sync', 'digest'].includes(input.class))) fail('invalid_message');
   const subject = input.subject;
   if (subject !== undefined && (typeof subject !== 'string' || !subject.trim() || subject.trim().length > 200 ||
       /[\u0000-\u001f\u007f]/.test(subject))) fail('invalid_message_content');

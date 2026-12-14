@@ -368,7 +368,7 @@ are accepted on input in every mode. See
 | `bridge_status` | both | Delivery and receipt evidence for one known message |
 | `bridge_subscription_status` | events peer | Own subscriptions and renewal observations (no secrets) |
 | `bridge_webhook_diagnostic` | events peer (send scope) | One-time, operator-armed transport check of the webhook peer |
-| `bridge_inbox_read` | WAKE/SYNC recipient | Start-of-turn read of unacknowledged SYNC batches |
+| `bridge_inbox_read` | WAKE/SYNC recipient | Recovery read of unacknowledged SYNC/digest batches; also the scheduled report-time read for digest items |
 | `bridge_attachment_begin` / `_finalize` / `_download` | both, when attachments are on | Private direct-to-storage file transfer |
 
 The events peer can also call `events/list`, `events/subscribe` and

@@ -28,7 +28,7 @@ export type BatchPresentation = NonNullable<ReturnType<typeof presentBatch>>;
 /** A send/stage outcome; the optional fields depend on routing and replay. */
 export interface SendResult {
   messageId: string; queued: boolean; duplicate: boolean; jobIds: string[]; expired?: boolean;
-  class?: 'wake' | 'sync'; promoted?: string; delivery?: 'batched' | 'immediate'; piggybackedSyncItems?: number;
+  class?: 'wake' | 'sync' | 'digest'; promoted?: string; delivery?: 'batched' | 'immediate'; piggybackedSyncItems?: number;
 }
 export interface ReadResult {
   envelope: Envelope; authority?: string; expired?: boolean; receivedAt: string; syncBatches?: BatchPresentation[];
@@ -154,7 +154,7 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
         (dailyMessage(envelope) && (probe.threadId !== envelope.threadId || probe.route !== envelope.route)) || probe.from !== envelope.to || probe.to !== envelope.from) fail('invalid_correlation', 409);
   }
   const retainUntil = dailyMessage(envelope) ? reserveMessage(state, envelope, hash, now) : undefined;
-  const queued = routing?.class === 'sync';
+  const queued = routing?.class === 'sync' || routing?.class === 'digest';
   // SYNC data waits for a batch, but still needs a recipient that can be woken.
   const jobIds = queued || quiet ? [] : appendDeliveryJobs(state, envelope, now, jobOptions);
   if (envelope.to === EVENTS_PEER && !(queued ? hasDeliveryDestination(state, envelope, now) : jobIds.length)) {
@@ -167,7 +167,8 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
   if (queued || envelope.subject !== undefined) stampAdmission(state, message);
   if (queued) {
     enqueueSync(state, message, now);
-    return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, delivery: 'batched' };
+    // The effective class: a digest that replaced routine SYNC data stays routine.
+    return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, class: (message as StoredMessage).sync!.lane ?? 'sync', delivery: 'batched' };
   }
   // Piggyback: pending SYNC data rides with this WAKE (no extra wake).
   supersedeBySubject(state, envelope, now);
@@ -220,7 +221,7 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
 // Additive status for wake/sync messages only; v1 messages report nothing new.
 function syncStatus(message: StoredMessage) {
   const s = message.sync, b = message.syncBatch;
-  return { ...(s ? { sync: { class: 'sync', state: s.state, ...(s.deliveredAt ? { via: s.via,
+  return { ...(s ? { sync: { class: s.lane ?? 'sync', state: s.state, ...(s.deliveredAt ? { via: s.via,
     deliveredAt: new Date(s.deliveredAt).toISOString() } : {}), ...(s.batchId ? { batchMessageId: s.batchId } : {}),
     ...(s.redeliveries ? { redeliveries: s.redeliveries } : {}), ...(s.supersededBy ? { supersededBy: s.supersededBy } : {}),
     ...(s.collapsedInto ? { collapsedInto: s.collapsedInto } : {}), ...(s.repeatCount ? { repeatCount: s.repeatCount } : {}) } } : {}),
@@ -299,7 +300,7 @@ export class Bridge {
   }
   routing(envelope: Envelope, now: Millis): Routing | undefined {
     if (envelope.kind === 'ack' || !this.syncEnabled(envelope.to)) return undefined;
-    return { ...classify(envelope, now), policyIds: this.messagePolicyIds };
+    return { ...classify(envelope, now, ...(this.digestFlushTimes ? [this.digestFlushTimes()] : [])), policyIds: this.messagePolicyIds };
   }
   async send(principal: Principal, input: unknown): Promise<SendResult> {
     // ACK is only emitted by the atomic completion operation, never separately.
