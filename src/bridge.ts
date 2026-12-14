@@ -6,7 +6,7 @@ import { verifiedMessageAuthorization, messageAccessAllowed, subscriptionAccessA
 import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
   canaryReadCandidate, canaryReadStatus, observeCanaryRead } from './observability.ts';
 import { canaryEnvelope, reserveCanary, canaryReceipt } from './canary.ts';
-import { EVENTS_PEER, NAMES } from './config.ts';
+import { EVENTS_PEER, NAMES, WEBHOOK_PEER } from './config.ts';
 import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, flushDue, markDispatched,
   reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, attachRoom, MAX_SYNC_BATCH_IDS } from './sync.ts';
 import type { BridgeErrorDetails } from './policy.ts';
@@ -69,6 +69,7 @@ export interface BridgeOptions {
   prepareReceipt?: ((messageId: string) => Promise<unknown>) | undefined;
   canary?: CanaryConfig | undefined;
   wakeSync?: (() => string[] | { valid?: unknown; recipients?: unknown } | null | undefined) | undefined;
+  quietAcks?: (() => boolean) | undefined;
   admitAttachments?: AttachmentAdmission | undefined;
 }
 
@@ -140,8 +141,9 @@ function requireBatchAckPath(state: BridgeState, batch: StoredMessage, policyIds
 // Only a non-empty batch is acknowledged with an ACK message.
 const batchHasItems = (state: BridgeState, batch: StoredMessage): boolean => batch.syncBatch!.itemIds.some(id => state.messages[id]);
 // routing is present only for a wake/sync-enabled recipient: { class, promoted?, policyIds }.
+// quiet: store without any delivery job (a quiet ACK to the webhook peer).
 function insert(state: BridgeState, envelope: Envelope, hash: string, now: Millis, authorization: MessageAuthorization | undefined,
-  jobOptions?: JobOptions, routing?: Routing): SendResult {
+  jobOptions?: JobOptions, routing?: Routing, quiet = false): SendResult {
   const saved = state.messages[envelope.id];
   if (saved && saved.hash !== hash) fail('message_id_conflict', 409);
   if (saved) return { messageId: envelope.id, queued: true, duplicate: true, jobIds: saved.jobIds };
@@ -153,7 +155,7 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
   const retainUntil = dailyMessage(envelope) ? reserveMessage(state, envelope, hash, now) : undefined;
   const queued = routing?.class === 'sync';
   // SYNC data waits for a batch, but still needs a recipient that can be woken.
-  const jobIds = queued ? [] : appendDeliveryJobs(state, envelope, now, jobOptions);
+  const jobIds = queued || quiet ? [] : appendDeliveryJobs(state, envelope, now, jobOptions);
   if (envelope.to === EVENTS_PEER && !(queued ? hasDeliveryDestination(state, envelope, now) : jobIds.length)) {
     fail('recipient_subscription_required', 503);
   }
@@ -230,7 +232,7 @@ function syncStatus(message: StoredMessage) {
 export class Bridge {
   declare admitAttachments: AttachmentAdmission | undefined; declare prepareMessage: BridgeOptions['prepareMessage'];
   declare prepareReceipt: BridgeOptions['prepareReceipt']; declare canary: CanaryConfig | undefined;
-  declare wakeSync: BridgeOptions['wakeSync']; declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
+  declare wakeSync: BridgeOptions['wakeSync']; declare quietAcks: BridgeOptions['quietAcks']; declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
   declare probeMessageId: string | null | undefined; declare probeSender: Role; declare messagePolicyIds: PolicyIds | undefined;
   declare deliveryUntil: Millis;
   // canary: trusted fixed configuration (canary.ts). When present this
@@ -239,11 +241,14 @@ export class Bridge {
   // enabled or the parsed rollout status (BRIDGE_WAKE_SYNC_RECIPIENTS, read per
   // use). Omitted or empty: v1 behavior. Invalid status is v1 for ordinary
   // traffic but fails scheduled flushes closed so it cannot trigger rollback.
+  // quietAcks: trusted function (read per use); true stores ACKs to the
+  // webhook peer without waking it, except the ACK of its own handoff_request.
   // admitAttachments: trusted (state, envelope, principal, now) check for
   // messages carrying attachmentIds; absent means attachments are disabled.
-  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, admitAttachments }: BridgeOptions) {
+  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, quietAcks, admitAttachments }: BridgeOptions) {
     this.admitAttachments = admitAttachments;
     this.prepareMessage = prepareMessage; this.prepareReceipt = prepareReceipt; this.canary = canary; this.wakeSync = wakeSync;
+    this.quietAcks = quietAcks;
     this.store = store; this.clock = clock; this.dailyEnabled = dailyEnabled; this.probeMessageId = probeMessageId;
     this.probeSender = probeSender;
     this.messagePolicyIds = messagePolicyIds; this.deliveryUntil = deliveryUntil;
@@ -280,8 +285,11 @@ export class Bridge {
         from: principal.role, to: original.from, kind: 'ack', sentAt: new Date(now).toISOString(),
         correlationId: original.id, marker: original.marker }, principal, now);
     // The canary ACK targets only the pinned return subscription, one attempt.
+    // A quiet ACK is stored and visible in bridge_status but wakes no one.
+    const quiet = !this.canary && !this.probeMessageId && dailyMessage(original) && envelope.to === WEBHOOK_PEER && original.kind !== 'handoff_request' &&
+      this.quietAcks?.() === true;
     const { jobIds } = insert(state, envelope, hash, now, verifiedMessageAuthorization(principal, envelope, now, this.deliveryUntil),
-      this.canary ? { subscriptionId: this.canary.subscriptionId, maxAttempts: 1 } : undefined);
+      this.canary ? { subscriptionId: this.canary.subscriptionId, maxAttempts: 1 } : undefined, undefined, quiet);
     // reserveCanary created the reservation when the canary source was sent.
     if (this.canary) (state[NAMES.canaryState] as CanaryReservation).ackMessageId = ackMessageId;
     return { ackMessageId, jobIds };

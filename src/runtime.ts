@@ -20,6 +20,7 @@ import { CONFIG, EVENTS_PEER, WEBHOOK_PEER, PEER_IDS, NAMES, peerCode, webhookPe
 import { createTaskCapability, validateTaskCapabilityOptions } from './task-capability.ts';
 import { createTaskAccess } from './task-access.ts';
 import { wakeSyncRecipients, WAKE_SYNC_FLAG } from './sync.ts';
+const QUIET_ACKS_FLAG = 'BRIDGE_QUIET_WEBHOOK_ACKS';
 import { attachmentConfig, createBlobProvider } from './blob.ts';
 import { createAttachments, admitAttachments, validRetentionPolicy } from './attachments.ts';
 import { qstashConfig, verifyQStashTick, boundedBody, tickSeen, recordTick, createQStashFailureDiagnostic } from './qstash.ts';
@@ -133,6 +134,8 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
   // queued data through rollback).
   const wakeSyncStatus = () => wakeSyncRecipients(env[WAKE_SYNC_FLAG]);
   const wakeSync = () => wakeSyncStatus().recipients;
+  // Exactly 'true' enables quiet ACKs to the webhook peer (see Bridge.createAck); read per use.
+  const quietAcks = () => env[QUIET_ACKS_FLAG] === 'true';
   // Assigned by configure() before any use (only pool, transport, protector and the task capability may stay unset).
   let pool: RuntimePool | undefined, store: Store, bridge: Bridge, events: NativeEvents, queue: QueueAdapter,
     diagnostic: ReturnType<typeof createWebhookDiagnostic>, transport: WebhookTransport | undefined, protector: Protector | undefined,
@@ -188,7 +191,9 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       subscriptionSetupEnabled: !!base && env.BRIDGE_SUBSCRIPTIONS_ENABLED === 'true',
       [NAMES.senderConfigured]: senderConfigured, receiverPolicyVerified,
       [NAMES.contractVerified]: webhookContractVerified, [NAMES.diagnosticArmed]: webhookDiagnosticArmed,
-      canaryArmed, deliveryEnabled, ...wakeSyncReadiness(), ...attachmentReadiness() };
+      canaryArmed, deliveryEnabled, ...wakeSyncReadiness(), ...attachmentReadiness(),
+      // Reported only once set, so the v1 health shape is unchanged.
+      ...(env[QUIET_ACKS_FLAG] !== undefined ? { quietWebhookAcks: quietAcks() } : {}) };
   }
   const taskPolicy = { issuer: provider?.issuer, subject: env.BRIDGE_ALLOWED_SUBJECT,
     subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256, scopeClaim: env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope' };
@@ -245,7 +250,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     diagnostic = createWebhookDiagnostic({ store, ...destination(),
       transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
       until: peer.diagnosticUntil, clock });
-    bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus,
+    bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus, quietAcks,
       admitAttachments: (state, envelope, principal, now) => {
         const config = attachmentSettings();
         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);
