@@ -19,7 +19,7 @@ import { VERSION, RECEIVER_ID, QUEUE_REGION } from './release.ts';
 import { CONFIG, EVENTS_PEER, WEBHOOK_PEER, PEER_IDS, NAMES, peerCode, webhookPeerSettings } from './config.ts';
 import { createTaskCapability, validateTaskCapabilityOptions } from './task-capability.ts';
 import { createTaskAccess } from './task-access.ts';
-import { wakeSyncRecipients, WAKE_SYNC_FLAG } from './sync.ts';
+import { wakeSyncRecipients, WAKE_SYNC_FLAG, digestFlushTimes, DIGEST_FLUSH_FLAG } from './sync.ts';
 const QUIET_ACKS_FLAG = 'BRIDGE_QUIET_WEBHOOK_ACKS';
 import { attachmentConfig, createBlobProvider } from './blob.ts';
 import { createAttachments, admitAttachments, validRetentionPolicy } from './attachments.ts';
@@ -193,7 +193,8 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       [NAMES.contractVerified]: webhookContractVerified, [NAMES.diagnosticArmed]: webhookDiagnosticArmed,
       canaryArmed, deliveryEnabled, ...wakeSyncReadiness(), ...attachmentReadiness(),
       // Reported only once set, so the v1 health shape is unchanged.
-      ...(env[QUIET_ACKS_FLAG] !== undefined ? { quietWebhookAcks: quietAcks() } : {}) };
+      ...(env[QUIET_ACKS_FLAG] !== undefined ? { quietWebhookAcks: quietAcks() } : {}),
+      ...(digestFlushTimes(env[DIGEST_FLUSH_FLAG]).configured ? { digestFlushTimesValid: digestFlushTimes(env[DIGEST_FLUSH_FLAG]).valid } : {}) };
   }
   const taskPolicy = { issuer: provider?.issuer, subject: env.BRIDGE_ALLOWED_SUBJECT,
     subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256, scopeClaim: env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope' };
@@ -251,6 +252,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
       until: peer.diagnosticUntil, clock });
     bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus, quietAcks,
+      digestFlushTimes: () => digestFlushTimes(env[DIGEST_FLUSH_FLAG]).minutes,
       admitAttachments: (state, envelope, principal, now) => {
         const config = attachmentSettings();
         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);

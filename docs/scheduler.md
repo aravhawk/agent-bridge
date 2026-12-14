@@ -125,6 +125,10 @@ QStash's console shows each delivery's status and response.
   `outboxDeferred`, attachment counts),
   plus the Chicago boundary time. No token, key, URL or message content is
   returned or logged.
+- **Digest times.** Digest-lane items are due at the `BRIDGE_DIGEST_FLUSH_TIMES`
+  Chicago times (default 07:30 and 19:30), not at even hours; a batch they
+  trigger records `trigger: "digest"` (or `"pressure"` when the store holds
+  80+ live messages). Each digest time fires once, also for late runs.
 - **Wake counts.** `wakeCounts` reports the delivery jobs (recipient wakes)
   created per America/Chicago day, recipient and cause, for the last 8 days:
   `message` (a direct send, task notices included), `handoff`
