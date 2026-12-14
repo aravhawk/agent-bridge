@@ -20,7 +20,7 @@ test('resourceDenied ignores inherited keys', () => {
 });
 
 test('testEnvelopeAllowed only accepts matching probe or ack envelopes', () => {
-  const id = randomUUID();
+  const id = 'abcdef01-2345-4678-9abc-def012345678';
   const sender = EVENTS_PEER as Role, recipient = counterpart(sender);
   const probe = { kind: 'probe', id, from: sender, to: recipient } as unknown as Envelope;
   const ack = { kind: 'ack', correlationId: id, from: recipient, to: sender } as unknown as Envelope;
