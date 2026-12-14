@@ -221,7 +221,8 @@ function syncStatus(message: StoredMessage) {
   const s = message.sync, b = message.syncBatch;
   return { ...(s ? { sync: { class: 'sync', state: s.state, ...(s.deliveredAt ? { via: s.via,
     deliveredAt: new Date(s.deliveredAt).toISOString() } : {}), ...(s.batchId ? { batchMessageId: s.batchId } : {}),
-    ...(s.redeliveries ? { redeliveries: s.redeliveries } : {}), ...(s.supersededBy ? { supersededBy: s.supersededBy } : {}) } } : {}),
+    ...(s.redeliveries ? { redeliveries: s.redeliveries } : {}), ...(s.supersededBy ? { supersededBy: s.supersededBy } : {}),
+    ...(s.collapsedInto ? { collapsedInto: s.collapsedInto } : {}), ...(s.repeatCount ? { repeatCount: s.repeatCount } : {}) } } : {}),
     ...(b ? { syncBatch: { reason: b.reason, ...(b.trigger ? { trigger: b.trigger } : {}), itemCount: b.itemIds.length,
       presented: !!b.presentedAt, acknowledged: !!b.ackedAt, reclaimed: !!b.reclaimedAt,
       ...(b.recovery ? { recovery: { generation: b.recovery.generation, nextAt: new Date(b.recovery.nextAt).toISOString() } } : {}),
