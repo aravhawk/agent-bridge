@@ -242,8 +242,10 @@ const WAKE_CAUSES: readonly WakeCause[] = ['message', 'handoff', 'ack', 'batch',
 export function wakeCounts(state: BridgeState, now: Millis): WakeCounts {
   const raw = state.wakeCounts as Record<string, unknown> | undefined, out: WakeCounts = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  // ISO dates compare lexically.
-  const oldest = chicagoDay(now - (WAKE_COUNT_DAYS - 1) * 86400000), today = chicagoDay(now);
+  // Use UTC calendar arithmetic on the Chicago date so 23- and 25-hour days count once.
+  const today = chicagoDay(now), cutoff = new Date(today);
+  cutoff.setUTCDate(cutoff.getUTCDate() - (WAKE_COUNT_DAYS - 1));
+  const oldest = cutoff.toISOString().slice(0, 10);
   for (const [day, byRole] of Object.entries(raw)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < oldest || day > today || !byRole || typeof byRole !== 'object') continue;
     for (const role of PEER_IDS) {
