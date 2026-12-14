@@ -1141,7 +1141,7 @@ test('repository wiring: no Vercel cron and no GitHub Actions communication work
   assert.equal(config.crons, undefined, 'no Vercel cron (the scheduler is external: QStash or any bearer caller)');
   // Repository CI stays; nothing under .github drives agent communication.
   const workflows = readdirSync(new URL('../.github/workflows/', import.meta.url)).sort();
-  assert.deepEqual(workflows, ['ci.yml', 'codeql.yml']);
+  assert.deepEqual(workflows, ['ci.yml', 'codeql.yml', 'dependabot-auto-merge.yml']);
   for (const name of workflows) {
     const text = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
     for (const word of ['/api/cron', 'CRON_SECRET', 'QSTASH', 'BRIDGE_CRON_URL', 'flush']) assert.equal(text.includes(word), false, `${name}: ${word}`);

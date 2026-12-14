@@ -197,7 +197,8 @@ export async function boundedBody(request: Request, limit = MAX_TICK_BODY_BYTES,
 }
 
 // Accepted tick IDs (jti) are remembered until their token expires, so a
-// captured delivery replayed within its lifetime is a no-op. This is replay
+// captured delivery replayed within its lifetime (plus the verifier's clock
+// tolerance) is a no-op. This is replay
 // suppression only: QStash's own 10-minute publish deduplication and the
 // unsigned message ID are not business identity, and every flush, outbox
 // job and receipt stays idempotent on its own durable IDs.
@@ -216,6 +217,9 @@ export function recordTick(state: BridgeState, jti: string, expiresAt: Millis, n
   for (const [id, until] of Object.entries(ticks)) if (!id.startsWith('j:') || !(Number(until) > now)) delete ticks[id];
   const ids = Object.keys(ticks);
   if (ids.length >= MAX_TICKS) for (const id of ids.sort((a, b) => (ticks[a] as number) - (ticks[b] as number)).slice(0, ids.length - MAX_TICKS + 1)) delete ticks[id];
-  Object.defineProperty(ticks, tickKey(jti), { value: expiresAt, enumerable: true, writable: true, configurable: true });
+  // Remember the jti for as long as verifyQStashTick would still accept the
+  // token: JOSE admits it until exp + CLOCK_TOLERANCE_S, so a record kept only
+  // until exp would let a captured delivery replay in that final window.
+  Object.defineProperty(ticks, tickKey(jti), { value: expiresAt + CLOCK_TOLERANCE_S * 1000, enumerable: true, writable: true, configurable: true });
   state.schedulerTicks = ticks;
 }
