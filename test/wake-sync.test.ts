@@ -1190,10 +1190,17 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}, 
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })); return { status: response.status, body: await response.json() as RtBody };
   };
   const call = async (role: string, name: string, args?: object) => (await rpc(role, 'tools/call', { name, arguments: args })).body.result;
-  const cron = (headers: Record<string, string> = {}, method = 'POST') => rt.cronHandler()(new Request('https://deployment.example.test/api/cron', { method, headers }));
+  // Reports wake counts separately (wakeCounts), so shape assertions stay focused on the flush.
+  const wakes: unknown[] = [];
+  const cron = async (headers: Record<string, string> = {}, method = 'POST') => {
+    const response = await rt.cronHandler()(new Request('https://deployment.example.test/api/cron', { method, headers }));
+    const { wakeCounts, ...body } = await response.json() as Record<string, unknown>;
+    if (wakeCounts) wakes.push(wakeCounts);
+    return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+  };
   await rpc('jarvis', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
-  return { rt, env, rpc, call, cron, sends, posts, faults, document: () => document, set: (ms: number) => { now = ms; },
+  return { rt, env, rpc, call, cron, wakes, sends, posts, faults, document: () => document, set: (ms: number) => { now = ms; },
     async consume(payload: unknown) { rt.queueHandler(); return consumer(payload, { topicName: TOPIC, region: 'iad1', deliveryCount: 1 }); },
     message: (extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(now),
       expiresAt: iso(now + 6 * HOUR), threadId: randomUUID(), route: 'inbox', text: 'Fixture runtime status', class: 'sync', ...extra }) };
@@ -1291,6 +1298,7 @@ test('runtime cron: odd hour is a no-op; even-hour (late) POST flushes one v1-sh
   const itemStatus = (await f.call('jarvis', 'bridge_status', { messageId: a.id })).structuredContent;
   assert.equal(itemStatus.receiptCompleted, true); assert.equal(itemStatus.batchAckMessageId, done.ackMessageId);
   assert.deepEqual((await f.call('friday', 'bridge_inbox_read', {})).structuredContent, { syncBatches: [] });
+  assert.deepEqual(f.wakes.at(-1), { '2026-10-19': { friday: { batch: 1 } } }, 'one counted batch wake, on its Chicago day');
 });
 
 // [UTC run time, expected batches flushed by that run].

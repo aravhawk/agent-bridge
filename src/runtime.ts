@@ -34,6 +34,7 @@ import type { PublicTransportOptions, Protector, TransportRequest, TransportResp
 import type { WebhookSend } from './webhook-sender.ts';
 import type { CanaryConfig } from './canary.ts';
 import type { FlushResult } from './sync.ts';
+import type { WakeCounts } from './events.ts';
 import type { BlobProvider, ValidAttachmentConfig } from './blob.ts';
 import type { TaskIntegration } from './task-integration.ts';
 import type { TaskCapabilityLimits } from './task-capability.ts';
@@ -411,11 +412,11 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
           catch { return reply({ error: 'flush_unavailable' }, 503); }
           if (seen) return reply({ status: 'duplicate_tick' });
         }
-        let flush: FlushResult;
+        let flush: FlushResult & { wakeCounts: WakeCounts };
         // The flush commit failed or could not be confirmed (it may have
         // committed server-side). No publication is attempted by this call; a
         // retry discovers any committed batches through the undispatched list.
-        try { flush = await bridge.flushSync(); } catch { return reply({ error: 'flush_unavailable' }, 503); }
+        try { flush = await bridge.flushSync({ withWakeCounts: true }); } catch { return reply({ error: 'flush_unavailable' }, 503); }
         const { boundary, results, dispatch } = flush;
         const published: string[] = [];
         // Publish after commit. Committed batch IDs stay in the queue's
@@ -448,7 +449,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
           redeliveredNative: results.filter(r => r.outcome === 'native').reduce((n, r) => n + (r.items as number), 0), // Native outcomes always count items.
           dispatched: published.length, dispatchPending, ...(outbox.scheduled ? { outboxRescheduled: outbox.scheduled } : {}),
           ...(outbox.failed ? { outboxFailed: outbox.failed } : {}), ...(outbox.deferred ? { outboxDeferred: outbox.deferred } : {}),
-          ...(attachments ? { attachments } : {}) }, failed ? 503 : 200);
+          ...(attachments ? { attachments } : {}), wakeCounts: flush.wakeCounts }, failed ? 503 : 200);
         // Remember a fully handled signed tick (best effort; replays are idempotent anyway).
         if (tick && !failed) await store.transaction(state => recordTick(state, tick.jti, tick.expiresAt, clock())).catch(() => {});
         return response;

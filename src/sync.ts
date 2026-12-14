@@ -419,7 +419,7 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
     serialized = JSON.stringify(envelope);
     if (Buffer.byteLength(serialized) <= 8192) break;
   }
-  const jobIds = deliver ? appendDeliveryJobs(state, envelope, now) : [];
+  const jobIds = deliver ? appendDeliveryJobs(state, envelope, now, { cause: 'batch' }) : [];
   if (deliver && !jobIds.length) return null;
   const hash = createHash('sha256').update(serialized).digest('hex');
   const source = items.at(-1)!.authorization;
@@ -611,7 +611,7 @@ export function flushDue(state: BridgeState, now: Millis,
       for (const item of live) {
         // Live items are pending SYNC data.
         if (item.sync!.nativeFailed || !messageAccessAllowed(state, item, policyIds, now)) continue;
-        const jobIds = appendDeliveryJobs(state, item.envelope, now);
+        const jobIds = appendDeliveryJobs(state, item.envelope, now, { cause: 'native' });
         if (!jobIds.length) continue;
         item.jobIds = jobIds; native.push(item.envelope.id);
         delete queue.pending[slotOf(item.sync!)];
@@ -638,7 +638,7 @@ export function flushDue(state: BridgeState, now: Millis,
       // Nothing new: the oldest stranded batch is delivered on its own and
       // carries any others.
       // With nothing live, this recipient was flushed because something is stranded.
-      const jobIds = appendDeliveryJobs(state, stranded[0]!.envelope, now);
+      const jobIds = appendDeliveryJobs(state, stranded[0]!.envelope, now, { cause: 'batch' });
       if (jobIds.length) { batch = stranded[0]!; batch.jobIds = jobIds; carried = stranded.slice(1); }
     }
     // No active destination: keep items pending (held past retention) and retry next run.
