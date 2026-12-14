@@ -55,3 +55,17 @@ test('wake counts: malformed stored counters never block a delivery or leak into
   appendDeliveryJobs(state, envelope('ack'), noon);
   assert.deepEqual(wakeCounts(state, noon), { '2026-10-19': { friday: { ack: 1 } } });
 });
+
+test('wake counts: Chicago calendar cutoff survives both daylight-saving transitions', () => {
+  for (const [instant, expired, oldest] of [
+    ['2026-03-09T00:30:00-05:00', '2026-03-01', '2026-03-02'],
+    ['2026-11-02T23:30:00-06:00', '2026-10-25', '2026-10-26'],
+  ] as const) {
+    const state = emptyState(), now = Date.parse(instant);
+    const count = { friday: { message: 1 } };
+    state.wakeCounts = { [expired]: count, [oldest]: count };
+    assert.deepEqual(wakeCounts(state, now), { [oldest]: count });
+    appendDeliveryJobs(state, envelope('status'), now);
+    assert.deepEqual(state.wakeCounts, { [oldest]: count, [chicagoDay(now)]: count });
+  }
+});
