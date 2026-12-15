@@ -231,17 +231,29 @@ test('concurrent inbox readers neither double-cut nor lose items', async () => {
   assert.equal(after.syncBatches.length, 1); assert.equal(after.syncBatches[0]!.items[0]!.subject, 'late');
 });
 
-test('an unacknowledged batch is reclaimed after its replay lifetime and its items are re-sent flagged late', async () => {
+test('an unacknowledged batch is reclaimed after its replay lifetime: live items are re-sent flagged late, expired ones end', async () => {
   const f = await fixture();
-  const a = f.sync(); await f.send(a);
+  const a = f.sync('jarvis', { text: 'Short-lived status.' }); await f.send(a);  // expires at +6h
+  const d = f.sync('jarvis', { class: 'digest', text: 'Day-long digest.', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
   const first = (await f.bridge.inboxRead(friday)).syncBatches[0];
+  assert.deepEqual(first!.items.map(i => i.messageId).sort(), [a.id, d.id].sort());
   f.advance(SYNC_BATCH_TTL_MS);
   const next = (await f.bridge.inboxRead(friday)).syncBatches;
   assert.equal(next.length, 1); assert.notEqual(next[0]!.messageId, first!.messageId);
-  assert.deepEqual(next[0]!.items.map(i => [i.messageId, i.expired, i.late]), [[a.id, true, true]]);
+  assert.deepEqual(next[0]!.items.map(i => [i.messageId, i.expired, i.late, !!i.text]), [[d.id, false, true, true]]);
   const status = await f.bridge.status(jarvis, { messageId: first!.messageId });
   assert.equal(status.syncBatch!.reclaimed, true); assert.equal(status.syncBatch!.acknowledged, false);
-  assert.equal((await f.bridge.status(jarvis, { messageId: a.id })).sync!.redeliveries, 1);
+  assert.equal((await f.bridge.status(jarvis, { messageId: d.id })).sync!.redeliveries, 1);
+  // The expired item is not redelivered: terminal, with its live presentation recorded, and nothing fabricated.
+  const expired = await f.bridge.status(jarvis, { messageId: a.id });
+  assert.deepEqual([expired.sync!.state, expired.sync!.expiredAt, expired.sync!.presentedLive], ['expired', iso(start + SYNC_BATCH_TTL_MS), true]);
+  assert.equal(expired.receiptCompleted, false); assert.equal(expired.ackMessageId, null);
+  await rejectsWith(f.bridge.claim(friday, { messageId: a.id }), 'sync_item_expired');
+  // The live item ends the same way at the next reclaim, after its own expiry.
+  f.advance(SYNC_BATCH_TTL_MS);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.equal(f.snapshot().messages[d.id]!.sync!.state, 'expired');
+  assert.equal(acksIn(f.snapshot()).length, 0);
 });
 
 test('Chicago even-hour boundaries and day lengths across both 2026 DST transitions', () => {
@@ -926,7 +938,7 @@ test('item fence: a parent WAKE claim excludes a batch whose item has a live ind
 
 test('item fence: reclaimed batches redirect item claims to the replacement batch', async () => {
   const f = await fixture();
-  const x = f.sync(); await f.send(x);
+  const x = f.sync('jarvis', { class: 'digest', expiresAt: iso(start + 20 * HOUR) }); await f.send(x);
   const first = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
   f.advance(SYNC_BATCH_TTL_MS);
   const second = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
@@ -935,8 +947,9 @@ test('item fence: reclaimed batches redirect item claims to the replacement batc
   await rejectsWith(f.bridge.claim(friday, { messageId: first }), 'message_authorization_inactive');
   assert.equal(f.snapshot().messages[x.id]!.sync!.livePresentedAt, start, 'presentation evidence survives reclaim');
   // Even after the old batch is pruned, do not infer that its previously live
-  // item was never handled. The current batch still needs a disposition.
+  // item was never handled. Once it expires, the current batch needs a disposition.
   await f.store.transaction(s => { delete s.messages[first]; });
+  f.set(start + 21 * HOUR);
   assert.equal((await f.bridge.read(friday, { messageId: second })).syncBatches![0]!.items[0]!.disposition, 'requires_disposition');
   const claim = await f.bridge.claim(friday, { messageId: second });
   const params = { messageId: second, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [second] };
@@ -947,12 +960,15 @@ test('item fence: reclaimed batches redirect item claims to the replacement batc
   assert.deepEqual(f.snapshot().messages[second]!.syncBatch!.outcome!.items, [{ messageId: x.id, disposition: 'skipped_expired' }]);
 });
 
+// Items still live at a 12h batch reclaim (a 24h digest item): reclaim requeues
+// only live items; expired ones end as 'expired' (see the reclaim tests above).
+const long = (f: Fx, extra: Record<string, unknown> = {}) => f.sync('jarvis', { class: 'digest', expiresAt: iso(f.clock() + 24 * HOUR), ...extra });
 test('reclaim keeps the newest same-subject update when successive batches both expire', async () => {
   const f = await fixture();
-  const v1 = f.sync('jarvis', { subject: 'Deploy', text: 'v1' }); await f.send(v1);
+  const v1 = long(f, { subject: 'Deploy', text: 'v1' }); await f.send(v1);
   const b1 = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
   f.advance(HOUR);
-  const v2 = f.sync('jarvis', { subject: 'Deploy', text: 'v2' }); await f.send(v2);
+  const v2 = long(f, { subject: 'Deploy', text: 'v2' }); await f.send(v2);
   assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[v1.id], [v2.id]]);
   f.advance(13 * HOUR);
   const replay = await f.bridge.inboxRead(friday);
@@ -961,10 +977,10 @@ test('reclaim keeps the newest same-subject update when successive batches both 
   assert.notEqual(replay.syncBatches[0]!.messageId, b1);
   // A newer update already acknowledged also keeps the older one from replaying.
   const g = await fixture();
-  const o1 = g.sync('jarvis', { subject: 'Owner' }); await g.send(o1);
+  const o1 = long(g, { subject: 'Owner' }); await g.send(o1);
   await g.bridge.inboxRead(friday);
   g.advance(HOUR);
-  const o2 = g.sync('jarvis', { subject: 'Owner' }); await g.send(o2);
+  const o2 = long(g, { subject: 'Owner' }); await g.send(o2);
   const both = (await g.bridge.inboxRead(friday)).syncBatches;
   await g.handle(friday, both[1]!.messageId, [both[1]!.messageId]);
   g.advance(13 * HOUR);
@@ -987,9 +1003,9 @@ const reorder = (f: Fx, reverse: boolean) => f.store.transaction(s => {
 test('same-millisecond updates: a newer acknowledged batch keeps the older one from replaying', async () => {
   for (const [legacy, reverse] of [[false, false], [false, true], [true, false], [true, true]] as [boolean, boolean][]) {
     const f = await fixture();
-    const v1 = f.sync('jarvis', { subject: 'same-ms', text: 'v1' }); await f.send(v1);
+    const v1 = long(f, { subject: 'same-ms', text: 'v1' }); await f.send(v1);
     await f.bridge.inboxRead(friday);
-    const v2 = f.sync('jarvis', { subject: 'same-ms', text: 'v2' }); await f.send(v2); // no clock advance
+    const v2 = long(f, { subject: 'same-ms', text: 'v2' }); await f.send(v2); // no clock advance
     const both = (await f.bridge.inboxRead(friday)).syncBatches;
     // Two batches cut in the same millisecond: display order is by ID only.
     assert.deepEqual(ids(both).sort(), [[v1.id], [v2.id]].sort());
@@ -1013,9 +1029,9 @@ test('same-millisecond updates: a newer acknowledged batch keeps the older one f
 test('same-millisecond updates: a newer update in a still-live batch supersedes the reclaimed older one', async () => {
   for (const [legacy, reverse] of [[false, false], [false, true], [true, false]] as [boolean, boolean][]) {
     const f = await fixture();
-    const v1 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v1);
+    const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
     await f.bridge.inboxRead(friday);                    // B1 at t0 carries v1
-    const v2 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v2); // same millisecond, stays pending
+    const v2 = long(f, { subject: 'same-ms' }); await f.send(v2); // same millisecond, stays pending
     if (legacy) await unstamp(f);
     f.advance(HOUR);
     const b2 = (await f.bridge.inboxRead(friday)).syncBatches.find(b => b!.items.some(i => i.messageId === v2.id))!.messageId;
@@ -1035,7 +1051,7 @@ test('same-millisecond updates: a newer update in a still-live batch supersedes 
 
 test('same-millisecond updates: a WAKE with the same subject is the newer update', async () => {
   const f = await fixture();
-  const v1 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v1);
+  const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
   await f.bridge.inboxRead(friday);
   const wake = f.message('jarvis', { subject: 'same-ms', text: 'decided' }); await f.send(wake);
   await f.handle(friday, wake.id);
@@ -1045,7 +1061,7 @@ test('same-millisecond updates: a WAKE with the same subject is the newer update
   // A sequenced WAKE admitted before a same-millisecond SYNC update does not hide it.
   const g = await fixture();
   const first = g.message('jarvis', { subject: 'same-ms' }); await g.send(first);
-  const later = g.sync('jarvis', { subject: 'same-ms' }); await g.send(later);
+  const later = long(g, { subject: 'same-ms' }); await g.send(later);
   await g.bridge.inboxRead(friday);
   g.advance(13 * HOUR);
   assert.deepEqual(ids((await g.bridge.inboxRead(friday)).syncBatches), [[later.id]]);
@@ -1072,9 +1088,9 @@ test('same-millisecond updates: native recovery keeps only the newest of tied re
 test('same-millisecond legacy ties with no recorded order keep both updates, whatever the key order', async () => {
   for (const reverse of [false, true]) {
     const f = await fixture();
-    const v1 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v1);
+    const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
     await f.bridge.inboxRead(friday);
-    const v2 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v2);
+    const v2 = long(f, { subject: 'same-ms' }); await f.send(v2);
     await f.bridge.inboxRead(friday);
     await unstamp(f); await reorder(f, reverse);
     f.advance(13 * HOUR);
@@ -1089,9 +1105,9 @@ test('same-millisecond legacy ties with no recorded order keep both updates, wha
 test('sequenced same-millisecond updates resolve identically under any key order, both batches expired', async () => {
   for (const reverse of [false, true]) {
     const f = await fixture();
-    const v1 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v1);
+    const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
     await f.bridge.inboxRead(friday);
-    const v2 = f.sync('jarvis', { subject: 'same-ms' }); await f.send(v2);
+    const v2 = long(f, { subject: 'same-ms' }); await f.send(v2);
     await f.bridge.inboxRead(friday);
     await reorder(f, reverse);
     f.advance(13 * HOUR);
@@ -2779,4 +2795,90 @@ test('digest class: a recipient without wake/sync gets it as an ordinary WAKE', 
   const f = await fixture({ recipients: [] });
   const sent = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }));
   assert.equal(sent.jobIds.length, 1); assert.equal(sent.delivery, undefined);
+});
+
+// An unacknowledged batch whose items expired is never re-sent: before this,
+// reclaim requeued them every 12h (one 'expiring' flush plus four recovery
+// wakes each time) although their text is withheld and nothing could act on them.
+async function tickFor(f: Fx, worker: DeliveryWorker, ms: number) {
+  const outcomes: string[] = [];
+  for (const until = f.clock() + ms; f.clock() < until; f.advance(15 * MINUTE)) {
+    const r = await f.bridge.flushSync();
+    outcomes.push(...r.results.map(x => x.outcome));
+    for (const id of r.dispatch) for (const job of f.snapshot().messages[id]?.jobIds ?? []) await worker.run(job);
+    if (r.dispatch.length) await f.bridge.markSyncDispatched(r.dispatch);
+  }
+  return outcomes;
+}
+for (const from of ['jarvis', 'friday']) test(`expired unacknowledged SYNC (${from}): one delivery and its recoveries, then terminal 'expired'; nothing fabricated`, async () => {
+  const { f, item, batch, worker } = await recoveryFixture(from);
+  const to = from === 'jarvis' ? friday : jarvis;
+  const outcomes = await tickFor(f, worker, 3 * 24 * HOUR);
+  assert.deepEqual(outcomes, Array(MAX_SYNC_RECEIPT_RECOVERIES).fill('receipt_recovery'), 'no re-flush after the batch lapses');
+  const s = f.snapshot();
+  assert.equal(s.messages[item.id], undefined, 'pruned at its ordinary retention');
+  assert.equal(s.messages[batch], undefined);
+  assert.equal(acksIn(s).length, 0); assert.deepEqual(s.receipts, {});
+  assert.deepEqual(s.syncQueues![to.role]!.pending, {});
+  assert.deepEqual((await f.bridge.inboxRead(to)).syncBatches, []);
+});
+
+test('expired item: terminal status is visible, its claim is refused, and its old batch stays unclaimable', async () => {
+  const { f, item, batch } = await recoveryFixture();
+  f.set(noon + SYNC_BATCH_TTL_MS);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
+  const status = await f.bridge.status(jarvis, { messageId: item.id });
+  assert.deepEqual([status.sync!.state, status.sync!.presentedLive, status.receiptCompleted], ['expired', false, false]);
+  assert.equal(status.sync!.expiredAt, iso(noon + SYNC_BATCH_TTL_MS));
+  await rejectsWith(f.bridge.claim(friday, { messageId: item.id }), 'sync_item_expired');
+  await rejectsWith(f.bridge.claim(friday, { messageId: batch }), 'message_authorization_inactive');
+  assert.equal((await f.bridge.status(jarvis, { messageId: batch })).syncBatch!.reclaimed, true);
+});
+
+test('existing state: an expired item already requeued by older code gets one last batch, then ends', async () => {
+  const f = await fixture();
+  const x = f.sync(); await f.send(x);
+  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  f.advance(SYNC_BATCH_TTL_MS);
+  // What the previous release wrote at reclaim: the expired item pending again.
+  await f.store.transaction(s => {
+    s.messages[old]!.syncBatch!.reclaimedAt = f.clock();
+    const key = s.messages[x.id]!.sync!.key!;
+    s.messages[x.id]!.sync = { state: 'pending', key, queuedAt: f.clock(), redeliveries: 3, livePresentedAt: start };
+    s.syncQueues!.friday!.pending[key] = x.id;
+  });
+  const flushed = await f.bridge.flushSync();
+  assert.deepEqual(flushed.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'expiring', items: 1 }]);
+  f.advance(SYNC_BATCH_TTL_MS);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'expired');
+  assert.equal(f.snapshot().messages[x.id]!.sync!.livePresentedAt, start);
+});
+
+test('rollback: an expired leftover is flushed once in a batch, then ends', async () => {
+  const f = await fixture();
+  const x = f.sync(); await f.send(x);
+  f.set(start + 7 * HOUR); f.enabled.recipients = [];                  // x expired at +6h, still queued
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'rollback', items: 1 }]);
+  f.advance(SYNC_BATCH_TTL_MS);
+  const later = await f.bridge.flushSync();
+  assert.equal(later.results.some(r => r.outcome === 'flushed'), false);
+  assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'expired');
+});
+
+test('an acknowledged batch and an unclassified v1 message are unchanged by reclaim', async () => {
+  const f = await fixture();
+  const x = f.sync(); await f.send(x);
+  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  await f.receive(batch);
+  const v1 = f.message(); await f.send(v1);
+  const before = f.snapshot();
+  f.advance(13 * HOUR);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  const after = f.snapshot();
+  assert.deepEqual(after.messages[x.id]!.sync, before.messages[x.id]!.sync);
+  assert.deepEqual(after.receipts[x.id], before.receipts[x.id]);
+  assert.equal(after.messages[batch]!.syncBatch!.reclaimedAt, undefined);
+  assert.equal(ackOf(after, batch).length, 1);
+  assert.equal(after.messages[v1.id]?.sync, undefined);
 });

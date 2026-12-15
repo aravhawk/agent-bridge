@@ -362,14 +362,19 @@ For an enabled recipient:
   collecting new pending data into a message once its open attached batches
   reach that limit, and a claim holds at most that many, reporting any older
   excess as `syncBatchesDeferred`.
-- **Nothing is silently dropped.** Items whose own `expiresAt` passes while
-  queued or re-queued are still delivered, flagged `expired` and `late`.
+- **Expired data is delivered once, never re-sent.** Items whose own
+  `expiresAt` passes while queued are still delivered once, flagged `expired`
+  and `late` (text and attachments withheld). When an unacknowledged batch
+  lapses (12 hours), only its still-live items are re-queued; an expired item
+  ends there with `bridge_status` showing `sync.state: "expired"`, `expiredAt`
+  and `presentedLive` (whether it was ever shown live). No ACK, receipt or
+  disposition is recorded for it.
   Pending items, items in unacknowledged batches and items re-sent natively
   after a rollback but not yet completed are held past the 24-hour content
   retention (up to 6 days, within the 100-message capacity). Only a policy
   change or a durable access denial withdraws queued data (`bridge_status`
-  then shows `sync.state: "withdrawn"`). When items are re-queued (an expired,
-  unacknowledged batch, or a failed native re-send), the newest update per
+  then shows `sync.state: "withdrawn"`). When items are re-queued (live items
+  of an expired, unacknowledged batch, or a failed native re-send), the newest update per
   `subject` wins, by admission order: acceptance time, then a durable admission
   sequence stored on each message in the same transaction (so two updates
   accepted in the same millisecond, including a WAKE with that subject, still
@@ -393,8 +398,8 @@ For an enabled recipient:
   its own slot.
 - **One fence per item.** A queued or batch-carried SYNC item is handled only
   through its batch: claiming the item itself is refused with
-  `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered` or
-  `sync_item_superseded`, so an item can never be held by a claim the batch does
+  `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered`,
+  `sync_item_superseded` or `sync_item_expired`, so an item can never be held by a claim the batch does
   not see. A batch whose item still has a live claim from before this rule is
   refused (`sync_batch_item_busy`, with `itemIds`) for both claim and
   completion, stays outstanding, and is acknowledged only once every item is
@@ -427,7 +432,7 @@ one batch when:
 2. **max_wait** - waiting until the next top of the hour would push the oldest pending
    item past 2 hours of elapsed time since it was queued; or
 3. **expiring** - an item expires before the next run (plus slack), or already
-   has (re-queued data).
+   has (held, or re-queued after a failed native re-send).
 
 Otherwise the run is a `200` no-op (`flushed: 0`) and empty queues send
 nothing. These rules meet the 2-hour requirement only while scheduled runs

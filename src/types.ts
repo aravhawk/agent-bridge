@@ -111,7 +111,7 @@ export interface ProbeEnvelope {
 export type Envelope = DailyEnvelope | ProbeEnvelope;
 
 // --- Stored messages -----------------------------------------------------------
-export type SyncState = 'pending' | 'delivered' | 'superseded' | 'withdrawn';
+export type SyncState = 'pending' | 'delivered' | 'superseded' | 'withdrawn' | 'expired';
 export interface SyncInfo {
   state: SyncState;
   key?: string;
@@ -128,6 +128,7 @@ export interface SyncInfo {
   /** Identical subjectless items this one represents (itself included), when more than one. */
   repeatCount?: number;
   withdrawnAt?: Millis;
+  expiredAt?: Millis;
   reason?: string;
   /** Same-millisecond legacy item whose order against a same-subject peer is unknown. */
   orderUnknown?: boolean;

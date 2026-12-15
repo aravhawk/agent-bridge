@@ -195,8 +195,10 @@ export function classify(envelope: ClassifiedFields, now: Millis, digestTimes: r
 // Item lifecycle (message.sync.state): pending -> delivered (in a batch, until
 // that batch is acknowledged; or natively after a rollback, until completed) |
 // superseded (newer same-subject update) | withdrawn (policy change or durable
-// denial). Nothing is dropped for time: expired items are still delivered,
-// flagged late. A queued or batch-carried item is handled only through its
+// denial) | expired (its own expiry passed while in a batch that was never
+// acknowledged: terminal, no ACK or receipt, livePresentedAt kept). An item that
+// expires while still queued is delivered once, flagged late; it is not
+// redelivered after that batch lapses. A queued or batch-carried item is handled only through its
 // batch: its own claim is refused with a redirect (see syncItemClaimRedirect).
 const queueOf = (state: BridgeState, recipient: Role): SyncQueue | undefined => state.syncQueues?.[recipient];
 const queueFor = (state: BridgeState, recipient: Role): SyncQueue => (state.syncQueues ||= {})[recipient] ||= { pending: {} };
@@ -327,8 +329,10 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
     ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
     ...(item.sync!.lane ? { lane: item.sync!.lane } : {}), ...extra };
 }
-// Unacknowledged batches whose replay lifetime is over: their unhandled items
-// go back to the queue (a newer same-subject update supersedes them).
+// Unacknowledged batches whose replay lifetime is over: their still-live
+// unhandled items go back to the queue (a newer same-subject update supersedes
+// them). Expired ones end as 'expired': their text is withheld anyway, so a
+// redelivery would wake the recipient with nothing it may act on.
 function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void {
   for (const batch of batches(state, recipient)) {
     const b = batch.syncBatch;
@@ -337,7 +341,11 @@ function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void 
     for (const id of b.itemIds) {
       const item = state.messages[id];
       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
-      requeue(state, recipient, item, now);
+      const expires = Date.parse(item.envelope.expiresAt as string);
+      if (expires > now) { requeue(state, recipient, item, now); continue; }
+      const { newer } = orderAmong(state, item), presented = livePresentation(state, id, expires);
+      item.sync = newer ? { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now }
+        : { ...item.sync, state: 'expired', expiredAt: now, ...(presented !== undefined ? { livePresentedAt: presented } : {}) };
     }
   }
 }
@@ -367,6 +375,7 @@ export function syncItemClaimRedirect(state: BridgeState, message: StoredMessage
   if (!s || (s.state === 'delivered' && s.via === 'native')) return null;
   if (s.state === 'delivered' && s.batchId) return { code: 'sync_item_in_batch', details: { batchMessageId: s.batchId } };
   if (s.state === 'superseded') return { code: 'sync_item_superseded', details: { supersededBy: s.supersededBy } };
+  if (s.state === 'expired') return { code: 'sync_item_expired' };
   return { code: 'sync_item_not_delivered' };
 }
 // Items of a batch whose receipt is a live claim other than claimId (only
