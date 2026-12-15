@@ -340,8 +340,8 @@ For an enabled recipient:
   read), and with `sync_batch_not_held` for a named batch the claim does not
   hold. Unnamed held batches are released at completion and stay outstanding.
   Only an acknowledged batch marks its items handled.
-  A batch still unacknowledged after 12 hours is retired and its unhandled
-  items are queued again.
+  A batch still unacknowledged after 12 hours is retired; its unhandled
+  still-live items are queued again and expired ones end (see below).
 - **Carrier fallback.** A batch piggybacked on a WAKE has no delivery of its
   own. If that carrier can no longer get it read before the batch is
   presented (the carrier's authority lapsed or was withdrawn, all its delivery
@@ -367,8 +367,8 @@ For an enabled recipient:
   and `late` (text and attachments withheld). When an unacknowledged batch
   lapses (12 hours), only its still-live items are re-queued; an expired item
   ends there with `bridge_status` showing `sync.state: "expired"`, `expiredAt`
-  and `presentedLive` (whether it was ever shown live). No ACK, receipt or
-  disposition is recorded for it.
+  and `presentedLive` (whether it was ever shown live) while the lapsed batch
+  is still stored. No ACK, receipt or disposition is recorded for it.
   Pending items, items in unacknowledged batches and items re-sent natively
   after a rollback but not yet completed are held past the 24-hour content
   retention (up to 6 days, within the 100-message capacity). Only a policy

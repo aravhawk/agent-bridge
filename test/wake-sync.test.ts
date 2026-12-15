@@ -2661,13 +2661,15 @@ test('dedupe: different text or kind, effective/due times, subjects and WAKE sen
 });
 test('dedupe: a reclaimed, previously presented copy keeps its own slot instead of folding into a pending repeat', async () => {
   const f = await fixture();
-  const a = f.sync('jarvis', { text: 'Build green.', expiresAt: iso(start + 12 * HOUR) }); await f.send(a);
+  // Digest items stay live past the 12h reclaim, so the presented copy is requeued (not ended as expired).
+  const a = f.sync('jarvis', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(a);
   await f.bridge.inboxRead(friday); // Presented live, never acknowledged.
   f.advance(MINUTE);
-  const b = f.sync('jarvis', { text: 'Build green.', expiresAt: iso(start + 12 * HOUR) }); await f.send(b);
+  const b = f.sync('jarvis', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(b);
   f.set(start + 12 * HOUR + 2 * MINUTE); await f.bridge.inboxRead(friday); // Reclaim runs.
   const s = f.snapshot();
   assert.notEqual(s.messages[a.id]!.sync!.state, 'superseded'); assert.equal(s.messages[a.id]!.sync!.collapsedInto, undefined);
+  assert.notEqual(s.messages[a.id]!.sync!.state, 'expired'); assert.equal(s.messages[a.id]!.sync!.redeliveries, 1);
 });
 
 // --- Digest schedule, digest lane and pressure flush -----------------------------
@@ -2881,4 +2883,24 @@ test('an acknowledged batch and an unclassified v1 message are unchanged by recl
   assert.equal(after.messages[batch]!.syncBatch!.reclaimedAt, undefined);
   assert.equal(ackOf(after, batch).length, 1);
   assert.equal(after.messages[v1.id]?.sync, undefined);
+});
+
+test('an expired item is kept while its lapsed batch is stored, so a carrier presenting that batch still reads', async () => {
+  const f = await fixture();
+  const x = f.sync(); await f.send(x);                                   // retained to +24h, expires +6h
+  f.set(start + HOUR);
+  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId; // retained to +25h, lapses +13h
+  f.set(start + 13 * HOUR); await f.bridge.flushSync();
+  assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'expired');
+  f.set(start + 24 * HOUR + MINUTE);                                     // past x's own retention
+  const carrier = f.message(); await f.send(carrier);
+  await f.store.transaction(s => { s.messages[carrier.id]!.syncBatchIds = [old]; }); // e.g. a re-homed batch
+  const read = await f.bridge.read(friday, { messageId: carrier.id });
+  assert.deepEqual(read.syncBatches!.map(b => [b.messageId, b.items.map(i => [i.messageId, i.expired, i.text])]), [[old, [[x.id, true, '']]]]);
+  assert.equal((await f.bridge.status(jarvis, { messageId: x.id })).sync!.state, 'expired');
+  f.set(start + 25 * HOUR + MINUTE);                                     // the batch's retention ends: both go
+  const later = f.message(); await f.send(later);
+  await f.store.transaction(s => { s.messages[later.id]!.syncBatchIds = [old]; });
+  assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: later.id }), false);
+  assert.equal(f.snapshot().messages[x.id], undefined);
 });
