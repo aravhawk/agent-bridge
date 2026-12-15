@@ -16,7 +16,7 @@ export interface WebhookSenderOptions {
   secret?: string | undefined; auth?: string | undefined; transport?: SenderTransport | undefined; clock?: () => Millis;
 }
 /** The subset of a delivery job the sender reads. */
-export type SenderJob = Pick<Job, 'id' | 'eventId' | 'messageId' | 'recipient' | 'attempts' | 'body' | 'syncRecoveryGeneration'>;
+export type SenderJob = Pick<Job, 'id' | 'eventId' | 'messageId' | 'recipient' | 'attempts' | 'body' | 'syncRecoveryGeneration' | 'urgentRecovery'>;
 export interface SendResult { status: number }
 export type WebhookSend = (job: SenderJob) => Promise<SendResult>;
 
@@ -42,6 +42,10 @@ export function webhookSenderConfigured(options: WebhookDestination): boolean {
 // first wake). Anything else is refused.
 function canonicalEventId(job: SenderJob): string {
   const generation = job.syncRecoveryGeneration;
+  if (job.urgentRecovery) {
+    if (job.urgentRecovery !== true || !Number.isSafeInteger(generation) || generation! < 1) throw Error();
+    return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER, 'urgent_receipt_recovery', generation]));
+  }
   if (generation === undefined) return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER]));
   if (!Number.isSafeInteger(generation) || generation < 1 || generation > MAX_SYNC_RECEIPT_RECOVERIES) throw Error();
   return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER, 'sync_receipt_recovery', generation]));

@@ -1,3 +1,4 @@
+import { settleOutbox } from './outbox.ts';
 import { createHash } from 'node:crypto';
 import { BridgeError, SCOPES } from './policy.ts';
 import { CONFIG, PEER_IDS } from './config.ts';
@@ -23,7 +24,7 @@ export const MESSAGE_TTL_MS = 3600000;
 // SYNC data waits for the next even-hour flush (up to three real hours), so a
 // message classified 'sync' may live longer. Every other message keeps one hour.
 export const SYNC_MESSAGE_TTL_MS = 12 * 3600000;
-// A digest item may wait about 12 hours for the next digest time (sync.ts).
+// Digest retains its longer lifetime, on the same two-hour schedule.
 export const DIGEST_MESSAGE_TTL_MS = 24 * 3600000;
 export const CONTENT_RETENTION_MS = 86400000;
 export const IDEMPOTENCY_RETENTION_MS = 7 * 86400000;
@@ -125,6 +126,7 @@ export function retainAtLeast(m: StoredMessage, until: Millis): void {
   m.retainUntil = Math.max(m.retainUntil as Millis, Math.min(until, m.storedAt + SYNC_HOLD_MS));
 }
 export function retainMessages(state: BridgeState, now: Millis): void {
+  settleOutbox(state); // Includes ACKs committed by a previous Worker.
   // A stored batch does not outlive its items, whatever state they end in
   // (within the hold); batches cut by an earlier version are healed here.
   for (const batch of Object.values(state.messages)) for (const id of batch.syncBatch?.itemIds ?? []) {
@@ -143,7 +145,8 @@ export function retainMessages(state: BridgeState, now: Millis): void {
   }
 }
 export function checkMessageCapacity(state: BridgeState): void {
-  if (Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
+  if (Object.keys(state.senderOutbox ?? {}).length >= 100 ||
+      Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
       Object.values(state.messageIds || {}).filter(m => m.kind !== 'ack').length >= 1000) fail('message_capacity_reached', 429);
 }
 export function reserveMessage(state: BridgeState, envelope: Envelope, hash: string, now: Millis): Millis | undefined {

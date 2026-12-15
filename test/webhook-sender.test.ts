@@ -117,3 +117,14 @@ test('invalid destination or header material cannot construct a sender and inval
   const send = createWebhookSender({ ...config, transport: async () => ({ status: '202' }) });
   await assert.rejects(send(job), code('friday_transport_invalid'));
 });
+
+test('urgent retries have their own identity beyond the four batch attempts', async () => {
+  let calls = 0;
+  const send = createWebhookSender({ ...config, transport: async () => { calls++; return { status: 200 }; } });
+  const eventId = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'urgent_receipt_recovery', 7]));
+  const retry = { ...job, id: 'job_' + eventId.slice(4), eventId, urgentRecovery: true as const, syncRecoveryGeneration: 7 };
+  await send(retry);
+  for (const generation of [0, 6, 7.5]) await assert.rejects(send({ ...retry, syncRecoveryGeneration: generation }), code('invalid_friday_job'));
+  await assert.rejects(send({ ...retry, eventId: job.eventId }), code('invalid_friday_job'));
+  assert.equal(calls, 1);
+});

@@ -246,13 +246,12 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     authorize = async (input, canary) => (await nativeAccess(input, canary)) && (!accessAllowed || await accessAllowed(input));
     const worker = new DeliveryWorker({ store, protector, transport, policyId: policyIds[EVENTS_PEER],
       messagePolicyIds: policyIds, clock, accessAllowed: authorize, webhookSender: nativeSender, enabled: delivery });
-    queue = createQueueAdapter({ client, store, worker, clock, enabled: delivery, maintenanceEnabled: true });
+    queue = createQueueAdapter({ client, store, worker, policyIds, clock, enabled: delivery, maintenanceEnabled: true });
     const peer = peerSettings();
     diagnostic = createWebhookDiagnostic({ store, ...destination(),
       transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
       until: peer.diagnosticUntil, clock });
     bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus, quietAcks,
-      digestFlushTimes: () => digestFlushTimes(env[DIGEST_FLUSH_FLAG]).minutes,
       admitAttachments: (state, envelope, principal, now) => {
         const config = attachmentSettings();
         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);

@@ -264,15 +264,15 @@ function countWake(state: BridgeState, recipient: Role, cause: WakeCause, now: M
   byCause[cause] = (byCause[cause] ?? 0) + 1;
   state.wakeCounts = counts;
 }
-export interface JobOptions { subscriptionId?: string | undefined; maxAttempts?: number | undefined; syncRecoveryGeneration?: number;
+export interface JobOptions { subscriptionId?: string | undefined; maxAttempts?: number | undefined; syncRecoveryGeneration?: number; urgentRecovery?: true;
   cause?: WakeCause }
-export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: Millis, { subscriptionId, maxAttempts, syncRecoveryGeneration, cause }: JobOptions = {}): string[] {
+export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: Millis, { subscriptionId, maxAttempts, syncRecoveryGeneration, urgentRecovery, cause }: JobOptions = {}): string[] {
   const destinations = deliveryDestinations(state, envelope, now, subscriptionId);
   const jobIds: string[] = [];
   let created = false;
   for (const sub of destinations) {
     const eventId = 'evt_' + digest(JSON.stringify(syncRecoveryGeneration === undefined ? [envelope.id, sub.id]
-      : [envelope.id, sub.id, 'sync_receipt_recovery', syncRecoveryGeneration]));
+      : [envelope.id, sub.id, urgentRecovery ? 'urgent_receipt_recovery' : 'sync_receipt_recovery', syncRecoveryGeneration]));
     const id = 'job_' + eventId.slice(4);
     if (!state.jobs[id]) {
       const event = envelope.to === EVENTS_PEER ? { eventId, name: EVENT_NAME, timestamp: new Date(now).toISOString(),
@@ -281,6 +281,7 @@ export function appendDeliveryJobs(state: BridgeState, envelope: Envelope, now: 
         subscriptionId: envelope.to === EVENTS_PEER ? sub.id : null, eventId,
         body: JSON.stringify(event), state: 'pending', attempts: 0, dueAt: now, leaseId: null, leaseUntil: null,
         ...(syncRecoveryGeneration !== undefined ? { syncRecoveryGeneration } : {}),
+        ...(urgentRecovery ? { urgentRecovery } : {}),
         ...(maxAttempts ? { maxAttempts } : {}) };
       created = true;
     }

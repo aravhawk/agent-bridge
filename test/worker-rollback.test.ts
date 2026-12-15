@@ -26,7 +26,10 @@ import { createEffectHandler } from '../cloudflare/effects.ts';
 import { QSTASH_TICK_BODY } from '../src/qstash.ts';
 import { TOPIC } from '../src/queue.ts';
 import { SQLiteStore, keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { TaskKernel } from '../src/tasks.ts';
 import { emptyState } from '../src/store.ts';
+import { LegacyCarriers } from './fixtures/legacy-carriers.ts';
+import { nextFlushBoundary } from '../src/sync.ts';
 import { MESSAGE_PROTOCOL } from '../src/messages.ts';
 import type { TransactionStorage } from '../cloudflare/sqlite-store.ts';
 import type { QueuePayload, QueueMetadata } from '../src/queue.ts';
@@ -48,8 +51,8 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const iso = (ms: number) => new Date(ms).toISOString();
 const peer = (role: string) => role === 'jarvis' ? 'friday' : 'jarvis';
 
-function sqlite() {
-  const db = new DatabaseSync(':memory:');
+function sqlite(file = ':memory:') {
+  const db = new DatabaseSync(file);
   const storage: TransactionStorage = { sql: { exec(sql, ...values) {
     const statement = db.prepare(sql);
     if (/^\s*(SELECT|PRAGMA)/i.test(sql)) return { toArray: () => statement.all(...values) };
@@ -123,7 +126,7 @@ test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Ob
 
   // ---- Synthetic Vercel side: effects adapter, queue and receivers ----
   const publications: QueuePayload[] = [], notified: { to: string; messageId: string }[] = [], effectErrors: string[] = []; let unexpected = 0;
-  const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_topic, payload) => { publications.push(payload); } },
+  const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_topic, payload, opts) => { if (!opts.idempotencyKey.startsWith('urgent:')) publications.push(payload); } },
     transport: async (url, r) => { const body = JSON.parse(r.body);
       if (url === 'https://callback.example.test/events') { new Webhook(secret).verify(r.body, r.headers); notified.push({ to: 'jarvis', messageId: body.data?.messageId }); }
       else { assert.equal(new Headers(r.headers).get('authorization'), 'Bearer fixture-webhook-key'); notified.push({ to: 'friday', messageId: body.data?.messageId || body.messageId }); }
@@ -276,7 +279,7 @@ test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Ob
 const CC_START = Date.UTC(2026, 9, 19, 15, 30); // 10:30 CDT
 const ccPolicy = 'c'.repeat(64);
 type Ver = 'old' | 'new';
-async function crossVersionWorld() {
+async function crossVersionWorld(legacyCarriers = false) {
   const New = { Bridge: (await import('../src/bridge.ts')).Bridge, policy: await import('../src/policy.ts'), events: await import('../src/events.ts'), webhook: await import('../src/webhook.ts') };
   const Old = { Bridge: (await import(join(baseline!, 'src/bridge.ts'))).Bridge, policy: await import(join(baseline!, 'src/policy.ts')) };
   const { MemoryStore } = await import('../src/store.ts'); const { DeliveryWorker } = await import('../src/worker.ts');
@@ -286,7 +289,7 @@ async function crossVersionWorld() {
   const missing = () => { const ms = store.state.messages; return Object.values(ms).flatMap(m => (m.syncBatch?.itemIds ?? []).filter(i => !ms[i]).map(i => m.envelope.id + '/' + i)); };
   const checked = { transaction: async <T>(fn: (s: BridgeState) => T) => { const r = await store.transaction(fn); if (armed) assert.deepEqual(missing(), [], 'a stored batch lost an item'); return r; } };
   const opts = { store: checked as never, clock, dailyEnabled: true, messagePolicyIds: { jarvis: ccPolicy, friday: ccPolicy }, wakeSync: () => ['jarvis', 'friday'] };
-  const bridges: Record<Ver, any> = { old: new Old.Bridge(opts), new: new New.Bridge(opts) };
+  const bridges: Record<Ver, any> = { old: new Old.Bridge(opts), new: new (legacyCarriers ? LegacyCarriers : New.Bridge)(opts) };
   const who = (v: Ver, role: string) => { const P = v === 'old' ? Old.policy : New.policy;
     return Object.defineProperty({ role, scopes: Object.values(P.SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) }, P.VERIFIED_AUTHORIZATION,
       { value: { policyId: ccPolicy, expiresAt: CC_START + 30 * 24 * HOUR } }); };
@@ -313,7 +316,7 @@ async function crossVersionWorld() {
 test('Worker release, controlled clock: items ended by the candidate stay presentable after rollback, whichever version cut their batch',
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
   for (const from of ['jarvis', 'friday']) for (const [cut, reader] of [['old', 'old'], ['new', 'old'], ['old', 'new'], ['new', 'new']] as Ver[][]) {
-    const w = await crossVersionWorld(), to = peer(from);
+    const w = await crossVersionWorld(true), to = peer(from);
     const x = w.sync(from); await w.send(cut!, x);                                     // expires T+6h
     w.at(HOUR); await w.send(cut!, w.draft(from, { kind: 'message' }));                // carrier B1, never read
     w.at(10.5 * HOUR); await w.send(cut!, w.sync(from, { expiresAt: iso(w.clock() + 5.5 * HOUR) }));
@@ -327,7 +330,7 @@ test('Worker release, controlled clock: items ended by the candidate stay presen
 test('Worker release, controlled clock: a live digest requeued from a lapsed batch and handled elsewhere stays presentable to both versions',
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
   for (const reader of ['old', 'new'] as Ver[]) {
-    const w = await crossVersionWorld(); w.arm();
+    const w = await crossVersionWorld(true); w.arm();
     const x = w.draft('jarvis', { class: 'digest', expiresAt: iso(w.clock() + 24 * HOUR) }); await w.send('new', x);
     w.at(HOUR); await w.send('new', w.draft('jarvis', { kind: 'message' }));
     w.at(10.5 * HOUR); await w.send('new', w.sync('jarvis', { expiresAt: iso(w.clock() + 5.5 * HOUR) }));
@@ -344,7 +347,7 @@ test('Worker release, controlled clock: a live digest requeued from a lapsed bat
 test('Worker release, controlled clock: after rollback the baseline completes a live carrier holding candidate-ended items (skipped and live-presented) with one ACK and no item receipt',
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
   for (const presentLive of [false, true]) {
-    const w = await crossVersionWorld(); w.arm(); const friday = w.who('new', 'friday');
+    const w = await crossVersionWorld(true); w.arm(); const friday = w.who('new', 'friday');
     let carrier: string, x: Out;
     if (presentLive) {
       // A 24h digest shown live in B0, requeued live when B0 lapses, re-sent
@@ -384,7 +387,7 @@ test('Worker release, controlled clock: after rollback the baseline completes a 
   }
 });
 
-test('Worker release, controlled clock: receipt recovery is bounded on the candidate, and a rollback is never worse than the baseline alone',
+test('Worker release, controlled clock: receipt recovery is bounded on the candidate, and single-item rollback schedules stay within baseline counts',
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
   for (const from of ['jarvis', 'friday']) {
     const run = async (version: (t: number) => Ver) => {
@@ -412,7 +415,7 @@ test('Worker release, controlled clock: receipt recovery is bounded on the candi
     assert.deepEqual([candidate.flushes, candidate.recoveries <= 4, candidate.quiet, candidate.damaged], [1, true, true, 0]);
     for (const r of [rolledBack, lateRollback, oneLateTick, alternating]) {
       assert.ok(r.flushes <= baselineOnly.flushes && r.recoveries <= baselineOnly.recoveries && r.damaged <= baselineOnly.damaged &&
-        (r.quiet || !baselineOnly.quiet), 'a version change is never worse than the baseline alone');
+        (r.quiet || !baselineOnly.quiet), 'single-item schedule exceeds baseline counts');
     }
     for (const r of [candidate, baselineOnly, rolledBack, lateRollback, oneLateTick, alternating]) assert.ok(r.gone, 'content never outlives the hold');
   }
@@ -454,8 +457,10 @@ test('Worker release, controlled clock: a live carrier whose attached batch the 
     w.at(12.5 * HOUR); await w.tick('old'); w.at(13 * HOUR); await w.tick('old');           // B2 rehomes B1; X superseded
     w.at(24 * HOUR + MINUTE); await w.tick('old');                                           // baseline prunes X
     assert.ok((await w.liveReads('old', to)).includes('sync_batch_item_missing'), 'pre-existing baseline damage');
-    assert.deepEqual((await w.liveReads('new', to)).filter(r => r !== 'ok'), [], from);
     const b2 = Object.values(w.store.state.messages).find(m => m.syncBatch && m.envelope.to === to && m.syncBatchIds?.length)!.envelope.id;
+    assert.deepEqual((await w.liveReads('new', to)).filter(r => r !== 'ok'), [], from);
+    assert.equal(w.store.state.messages[b2]!.syncBatchIds, undefined, 'repair detached the damaged batch for both versions');
+    assert.deepEqual((await w.liveReads('old', to)).filter(r => r !== 'ok'), [], from);
     const as = w.who('new', to), read = await w.bridges.new.read(as, { messageId: b2 }), claim = await w.bridges.new.claim(as, { messageId: b2 });
     assert.deepEqual(read.syncBatches.map((b: Out) => b.messageId), [b2], 'the damaged batch is not presented');
     const done = await w.bridges.new.complete(as, { messageId: b2, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [b2] });
@@ -475,16 +480,74 @@ test('Worker release, controlled clock: a batch the candidate cuts late keeps it
   assert.deepEqual((await w.liveReads('old', 'friday')).filter(r => r !== 'ok'), []);
 });
 
+test('Worker release: removing an expired item preserves the due flush across multi-item rollback (B1)',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const from of ['jarvis', 'friday']) {
+    const run = async (version: Ver) => {
+      const w = await crossVersionWorld();
+      const send = async (minute: number, carrier: boolean) => {
+        w.at(minute * MINUTE); await w.send('old', w.sync(from));
+        if (carrier) await w.send('old', w.draft(from, { kind: 'message' }));
+      };
+      await send(0, true);
+      let flushes = 0, recoveries = 0, damaged = 0;
+      for (let minute = 90; minute <= 192 * 60; minute += 15) {
+        if (minute === 720) await send(719, false);
+        if (minute === 1440) await send(1440, true);
+        w.at(minute * MINUTE);
+        const r = (await w.tick(minute === 720 ? version : 'old')).results.filter((x: Out) => x.recipient === peer(from));
+        flushes += r.filter((x: Out) => x.outcome === 'flushed').length;
+        recoveries += r.filter((x: Out) => x.outcome === 'receipt_recovery').length;
+        const ms = w.store.state.messages;
+        if (Object.values(ms).some(m => Date.parse(m.envelope.expiresAt as string) > w.clock() &&
+          [m.envelope.id, ...(m.syncBatchIds ?? [])].some(id => ms[id]?.syncBatch?.itemIds.some(i => !ms[i])))) damaged++;
+      }
+      return { flushes, recoveries, damaged };
+    };
+    const reference = await run('old'), mix = await run('new');
+    console.log('multi-item rollback', from, { reference, mix });
+    assert.equal(reference.damaged, 0);
+    assert.ok(mix.flushes <= reference.flushes && mix.recoveries <= reference.recoveries);
+    assert.equal(mix.damaged, 0);
+  }
+});
+
+test('Worker release: an expiring six-day hold cannot cancel the last useful flush for a three-hour item',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const from of ['jarvis', 'friday']) {
+    const w = await crossVersionWorld(), as = w.who('old', peer(from)), x = w.sync(from);
+    await w.send('old', x);
+    w.at(132 * HOUR - MINUTE);
+    const y = w.sync(from, { expiresAt: iso(w.clock() + 3 * HOUR) });
+    await w.send('old', y);
+    w.at(132 * HOUR); const { dispatch } = await w.tick('new');
+    assert.equal(dispatch.length, 1);
+    const messageId = dispatch[0];
+    assert.deepEqual(w.store.state.messages[messageId]!.syncBatch!.itemIds, [y.id]);
+    await w.bridges.old.read(as, { messageId });
+    const { claimId } = await w.bridges.old.claim(as, { messageId });
+    await w.bridges.old.complete(as, { messageId, claimId, hostedEventId: null, hostedTurnId: null });
+    w.at(135 * HOUR); await w.tick('old');
+    assert.equal(w.store.state.receipts[y.id]?.state, 'complete');
+    assert.equal(w.store.state.receipts[x.id], undefined);
+  }
+});
+
 // Acceptance (Jarvis, round 3): live bundle alone vs candidate then rollback to
 // the live bundle, in real workerd on copies of ONE baseline-written document.
-// Per recipient: a damaged outstanding batch (its live item stuck on both), a
+// Per recipient: a damaged outstanding batch (one live survivor), a
 // healthy four-item batch (one late, expired item) whose carrier woke the
 // recipient 2h20m ago and was never read, and a fresh queued item. The
 // recipient's inbox read response is lost once; afterwards it acts only on
 // wakes (read, claim, complete). Delivered = live items with a completed receipt.
-test('Worker release acceptance: with one lost inbox response, candidate then rollback delivers at least what the live bundle alone delivers',
-  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)',
-    todo: 'acceptance gate, open at this head: a read the live bundle refuses now commits presentation (see the PR)' }, async () => {
+test('Worker release acceptance: ten completed receipts in both directions, including rollback after a lost read',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
+  const main = process.env.BRIDGE_MAIN_DIR;
+  const recovery = process.env.BRIDGE_RECOVERY_DIR;
+  const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
+  if (recoveryScript) assert.equal(sha256(recoveryScript), 'bf2a7766da46d55e2570bcc59be451deb058f1af426da255e517a5c1e7dbcc02');
+  const mainScript = main && await readFile(join(main, 'dist-cloudflare/worker.js'), 'utf8');
+  if (mainScript) assert.equal(sha256(mainScript), 'f6bffb8be1fb4349e78e61be1524338b2dcc5abe34deafc8844b9544b28be802');
   const oldScript = await readFile(join(baseline!, 'dist-cloudflare/worker.js'), 'utf8'), newScript = await candidateBundle();
   assert.equal(sha256(oldScript), BASELINE_SHA256);
   const at = (f: string) => import(join(baseline!, 'src', f + '.ts'));
@@ -506,6 +569,10 @@ test('Worker release acceptance: with one lost inbox response, candidate then ro
   await new Old.events.NativeEvents({ store: source.store, protector: Old.webhook.createProtector(storageKey), policyId: policies.jarvis, clock: () => clock, enabled: true,
     transport: async (_u: string, r: { body: string }) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(r.body).challenge }) }) })
     .subscribe(who('jarvis'), { name: Old.events.EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null, delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret } });
+  const clean = sqlite();
+  clean.store.seedForTest(JSON.parse(source.store.inspect(source.store.status().revision!).document), 1, keyIdentity(storageKey));
+  const cleanTransfer = clean.store.freeze(clean.store.status().revision!, 'test:cloudflare');
+  clean.db.close();
   const seed = new Old.bridge.Bridge({ store: source.store, clock: () => clock, messagePolicyIds: policies, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'] });
   const live: Record<string, string[]> = { jarvis: [], friday: [] };
   const send = async (from: string, t: number, hours: number, extra: Out = {}) => { clock = t;
@@ -523,9 +590,22 @@ test('Worker release acceptance: with one lost inbox response, candidate then ro
   for (const [id, job] of Object.entries(JSON.parse(source.store.inspect(source.store.status().revision!).document).jobs as Out)) if (job.state === 'pending') await accepted.run(id);
   for (const from of ['jarvis', 'friday']) await send(from, N - 10 * MINUTE, 6);                       // F, still queued
   // ---- Synthetic Vercel side ----
+  const delayed = new Map<string, QueuePayload>();
+  let simulated = 0;
+  const now = () => simulated || Date.now();
   const publications: QueuePayload[] = [], notified: { to: string; messageId: string }[] = []; let unexpected = 0;
-  const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_t, payload) => { publications.push(payload); } },
-    transport: async (url, r) => { const body = JSON.parse(r.body); if (url === 'https://callback.example.test/events') new Webhook(secret).verify(r.body, r.headers);
+  const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_t, payload, options) => {
+      if (options.idempotencyKey.startsWith('urgent:')) delayed.set(options.idempotencyKey, payload);
+      else publications.push(payload);
+    } },
+    transport: async (url, r) => { const body = JSON.parse(r.body); if (url === 'https://callback.example.test/events') {
+        const realNow = Date.now;
+        try { if (simulated) Date.now = () => simulated; new Webhook(secret).verify(r.body, r.headers); }
+        finally { Date.now = realNow; }
+      } else {
+        assert.equal(url, environment.FRIDAY_WEBHOOK_URL);
+        assert.equal(new Headers(r.headers).get('authorization'), 'Bearer ' + environment.FRIDAY_WEBHOOK_KEY);
+      }
       notified.push({ to: url === 'https://callback.example.test/events' ? 'jarvis' : 'friday', messageId: body.data?.messageId }); return { status: 200, body: '' }; } });
   const outbound: Fetcher = async request => { const u = new URL(request.url);
     if (u.origin === issuer) return Response.json({ keys: [jwk] }); if (u.origin === 'https://effects.example.test') return effects(request);
@@ -540,33 +620,229 @@ test('Worker release acceptance: with one lost inbox response, candidate then ro
   const call = async (role: string, name: string, args: unknown): Promise<Out> => { const r = await frontend().fetch(new Request(resourceFor(role), { method: 'POST',
     headers: { authorization: 'Bearer ' + tokens[role], 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }));
     const body = await r.json() as Out; return body.result.isError ? { error: body.result.structuredContent.error } : body.result.structuredContent; };
-  const drain = async () => { while (publications.length) { const payload = publications.shift()!; if (Object.hasOwn(payload, 'cleanupMessageId')) continue;
-    const md: QueueMetadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1, messageId: 'q_' + randomUUID(), createdAt: new Date(), expiresAt: new Date(Date.now() + HOUR) };
+  const drain = async () => { let count = 0; while (publications.length) { assert.ok(++count < 300); const payload = publications.shift()!; if (Object.hasOwn(payload, 'cleanupMessageId')) continue;
+    const md: QueueMetadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1, messageId: 'q_' + randomUUID(), createdAt: new Date(now()), expiresAt: new Date(now() + HOUR) };
     await frontend().consume(payload, md); await frontend().consume(payload, md); } };
-  const tick = async (jti: string) => { const secs = Math.floor(Date.now() / 1000);
+  const tick = async (jti: string) => { const secs = Math.floor(now() / 1000);
     const signature = await new SignJWT({ iss: 'Upstash', sub: environment.BRIDGE_QSTASH_DESTINATION_URL, iat: secs, nbf: -1, exp: secs + 300, jti,
       body: createHash('sha256').update(QSTASH_TICK_BODY).digest('base64url') }).setProtectedHeader({ alg: 'HS256' }).sign(new TextEncoder().encode(environment.QSTASH_CURRENT_SIGNING_KEY));
     assert.equal((await frontend().fetch(new Request(environment.BRIDGE_QSTASH_DESTINATION_URL, { method: 'POST', headers: { 'upstash-signature': signature }, body: QSTASH_TICK_BODY }))).status, 200);
     await drain(); };
-  // The receiver acts on each new wake once: read, claim, complete the batches its claim holds.
-  const seen = new Set<string>(), handleWakes = async () => { for (const n of notified.slice()) if (!seen.has(n.to + n.messageId)) { seen.add(n.to + n.messageId);
-    const read = await call(n.to, 'bridge_read', { messageId: n.messageId }); if (read.error || read.envelope?.kind === 'ack') continue;
-    const claim = await call(n.to, 'bridge_receipt_claim', { messageId: n.messageId }); if (claim.error) continue;
-    const syncBatchIds = ((read.syncBatches || []) as Out[]).map(b => b.messageId).filter(b => b === n.messageId || claim.syncBatchIds?.includes(b));
-    await call(n.to, 'bridge_receipt_complete', { messageId: n.messageId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, ...(syncBatchIds.length ? { syncBatchIds } : {}) });
-    await drain(); } };
-  const run = async (versions: [string, string]) => {
-    notified.length = 0; seen.clear(); const dir = await mkdtemp(join(tmpdir(), 'bridge-acceptance-'));
+  // Receiver evidence is independent of the bridge's receipt records. Consume
+  // every notification, including repeated bearer bodies after a lost response.
+  const handled = new Set<string>(), observed = new Set<string>();
+  let cursor = 0, duplicateEffects = 0, replays = 0, receiver = '';
+  // Use a real transactional DATA handler for the crash cases. The work here
+  // is creating a task, with its command receipt in the same SQLite commit.
+  // Reopen on every invocation. No in-memory set gates execution. External
+  // receivers must provide equivalent atomicity for their own effects.
+  const work = async (id: string, to: string) => {
+    if (receiver) {
+      const { db, store } = sqlite(receiver);
+      try {
+        const handler = new TaskKernel({ store, clock: now, leaseMs: MINUTE,
+          authorize: () => ({ dataAllowed: true, ownerKey: keys[to]!, role: to, coordinate: true }) });
+        const result = await store.transaction(s => handler.stage(s, { role: to, scopes: [], principalKey: keys[to]! }, {
+          operation: 'create', taskId: id, commandId: id, sequence: 1, assignee: peer(to),
+          description: 'Synthetic receipt work', deadline: N + 22 * HOUR }));
+        assert.ifError(result.failure);
+        if (result.duplicate) { replays++; return; }
+      } finally { db.close(); }
+    }
+    if (handled.has(id)) duplicateEffects++;
+    handled.add(id);
+  };
+  const reset = () => {
+    assert.equal(publications.length, 0);
+    notified.length = cursor = duplicateEffects = simulated = 0;
+    receiver = ''; replays = 0; handled.clear(); observed.clear(); delayed.clear();
+  };
+  const handleOne = async (to: string, messageId: string, fault: string) => {
+      if (fault === 'lost transit') return;
+      const read = await call(to, 'bridge_read', { messageId });
+      assert.ifError(read.error);
+      if (read.envelope.kind === 'ack' || fault === 'lost read') return;
+      const claim = await call(to, 'bridge_receipt_claim', { messageId });
+      if (claim.completed) { assert.equal(claim.duplicate, true); return; }
+      assert.ok(claim.claimId, claim.error);
+      if (fault === 'duplicate claim') assert.equal((await call(to, 'bridge_receipt_claim', { messageId })).error, 'receipt_busy');
+      const batches = ((read.syncBatches || []) as Out[]).filter(b => b.messageId === messageId || claim.syncBatchIds?.includes(b.messageId));
+      const syncBatchIds = batches.map(b => b.messageId);
+      if (fault === 'crash' || fault.startsWith('claim rollback')) return; // Lease committed, no work or ACK committed.
+      const items = batches.flatMap(b => b.items.filter((item: Out) => !item.expired && item.text).map((item: Out) => item.messageId));
+      if (!syncBatchIds.includes(messageId)) items.push(messageId);
+      for (const id of items) await work(id, to);
+      if (fault === 'after work' || fault === 'rebatched work') return;
+      for (const id of [messageId, ...syncBatchIds]) observed.add(id);
+      const args = { messageId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, ...(syncBatchIds.length ? { syncBatchIds } : {}) };
+      const done = await call(to, 'bridge_receipt_complete', args);
+      assert.ok(done.ackMessageId, done.error);
+      if (fault === 'duplicate claim' || fault === 'lost complete') {
+        const retry = await call(to, 'bridge_receipt_complete', args);
+        assert.equal(retry.duplicate, true); assert.equal(retry.ackMessageId, done.ackMessageId);
+      }
+      await drain();
+  };
+  const handleWakes = async (fault = '') => {
+    while (cursor < notified.length) {
+      const { to, messageId } = notified[cursor++]!;
+      await handleOne(to, messageId, fault);
+    }
+  };
+  const measure = async (name: string, ids: string[], required: boolean) => {
+    const s = await state();
+    assert.equal(new Set(ids).size, 10);
+    if (receiver) {
+      const { db, store } = sqlite(receiver);
+      try {
+        const tasks = await store.transaction(s => s.collaboration?.tasks ?? {});
+        assert.deepEqual(Object.keys(tasks).sort(), [...ids].sort());
+        assert.ok(Object.values(tasks).every(t => t.revision === 1));
+      } finally { db.close(); }
+    }
+    const delivered = ids.filter(id => s.receipts[id]?.state === 'complete' && handled.has(id));
+    const acks = Object.values(s.messages).filter(m => m.envelope.kind === 'ack');
+    const duplicateAcks = acks.length - new Set(acks.map(m => m.envelope.correlationId)).size;
+    const falseAcks = acks.filter(m => {
+      const id = m.envelope.correlationId as string, b = s.messages[id]?.syncBatch;
+      return !observed.has(id) || s.receipts[id]?.ackMessageId !== m.envelope.id ||
+        (b && (!b.outcome || b.itemIds.some(i => !s.messages[i] ||
+          b.outcome!.items.find(x => x.messageId === i)?.disposition !== (handled.has(i) ? 'handled' : 'skipped_expired'))));
+    }).length;
+    const accepted = Object.values(s.jobs).filter(j => j.state === 'accepted');
+    // Friday's bearer notification has no event ID in the body. Match
+    // actual posts to distinct accepted jobs, including recovery generations.
+    for (const id of new Set(notified.map(n => n.messageId))) {
+      const jobs = accepted.filter(j => j.messageId === id);
+      assert.equal(notified.filter(n => n.messageId === id).length, new Set(jobs.map(j => j.eventId)).size, 'one POST per event');
+    }
+    assert.ok(!Object.values(s.jobs).some(j => j.state === 'pending' || j.state === 'leased'));
+    assert.equal(acks.every(m => notified.some(n => n.messageId === m.envelope.id)), true, 'all ACKs delivered');
+    console.log('delivery', name, JSON.stringify({ delivered: delivered.length, acks: acks.length, duplicateAcks, duplicateEffects, falseAcks, replays }));
+    assert.deepEqual([duplicateAcks, duplicateEffects, falseAcks, unexpected], [0, 0, 0, 0]);
+    if (required) assert.equal(delivered.length, 10, name);
+    return delivered.length;
+  };
+  const run = async (name: string, versions: [string, string], required: boolean) => {
+    reset(); const dir = await mkdtemp(join(tmpdir(), 'bridge-acceptance-'));
     await mf.dispose(); await cp(template, dir, { recursive: true }); mf = worker(versions[0], dir, outbound);
-    const lost = await Promise.all(['jarvis', 'friday'].map(role => call(role, 'bridge_inbox_read', {}))); // responses never reach the receiver
+    const lost = await Promise.all(['jarvis', 'friday'].map(role => call(role, 'bridge_inbox_read', {})));
+    if (required) {
+      for (const reply of lost) assert.ok(reply.syncBatches.length >= 2);
+      const s = await state();
+      for (const m of Object.values(s.messages)) if (m.syncBatch?.offeredAt) assert.equal(m.syncBatch.presentedAt, undefined);
+    }
     await tick('a_' + randomUUID()); await handleWakes();
     await mf.dispose(); mf = worker(versions[1], dir, outbound);
     await tick('b_' + randomUUID()); await handleWakes(); await tick('c_' + randomUUID()); await handleWakes();
-    const s = await state(), delivered = Object.values(live).flat().filter(id => s.receipts[id]?.state === 'complete');
-    const acks = Object.values(s.messages).filter(m => m.envelope.kind === 'ack'), byCorrelation = new Set(acks.map(m => m.envelope.correlationId));
-    const falseAcks = acks.filter(m => { const t = s.messages[m.envelope.correlationId as string]; return t?.syncBatch && !t.syncBatch.itemIds.every(i => s.messages[i]); });
-    return { delivered, lostRead: lost.map(r => r.error ?? 'ok'), acks: acks.length, duplicateAcks: acks.length - byCorrelation.size, falseAcks: falseAcks.length,
-      duplicateWakes: notified.length - new Set(notified.map(n => n.to + n.messageId)).size };
+    return measure(name, Object.values(live).flat(), required);
+  };
+  const scenario = async (script: string, version: string, fault: string, rollback?: string) => {
+    reset();
+    const dir = await mkdtemp(join(tmpdir(), 'bridge-scenario-'));
+    // Only the test clock changes between restarts. Each step uses the
+    // same SQLite directory and the same unmodified bundle after the prelude.
+    const atTime = async (ms: number) => {
+      await mf.dispose(); simulated = ms;
+      mf = worker('Date.now = () => ' + ms + ';\n' + script, dir, outbound);
+    };
+    const boundary = nextFlushBoundary(N + 15 * MINUTE);
+    await atTime(boundary - 10 * MINUTE);
+    await admin({ operation: 'import', transfer: cleanTransfer });
+    await admin({ operation: 'activate', handoff: cleanTransfer.handoff, revision: cleanTransfer.revision });
+    const urgent = fault === 'instant', ids: string[] = [], rebatched = fault === 'rebatched work';
+    if (rebatched || fault === 'after work') {
+      receiver = join(dir, 'receiver.sqlite');
+      const handler = sqlite(receiver);
+      handler.store.seedForTest(emptyState(), 1, keyIdentity(storageKey));
+      handler.db.close();
+    }
+    const checkSender = async (expected: string) => {
+      if (version !== 'head') return;
+      for (const [i, messageId] of ids.entries()) {
+        const r = await call(i < 5 ? 'jarvis' : 'friday', 'bridge_status', { messageId });
+        assert.equal(r.deliveryState, expected, r.error);
+        assert.equal(r.unacknowledged, expected !== 'receiver_confirmed');
+        assert.equal(r.receiptCompleted, !r.unacknowledged);
+        if (expected === 'expired_unacknowledged') assert.equal(r.needsAttention, true);
+      }
+    };
+    for (const from of ['jarvis', 'friday']) for (let i = 0; i < 5; i++) {
+      const id = randomUUID(); ids.push(id);
+      const sent = await call(from, 'bridge_message_send', { protocol: MESSAGE_PROTOCOL, id, from, to: peer(from),
+        kind: 'message', route: 'inbox', threadId: randomUUID(), text: 'Synthetic ' + id, sentAt: iso(now()),
+        expiresAt: iso(now() + (urgent ? 1 : rebatched ? 16 : 6) * HOUR), class: urgent ? 'wake' : rebatched ? 'digest' : 'sync' });
+      assert.equal(sent.delivery, urgent ? 'immediate' : 'batched', sent.error);
+      await drain();
+      assert.equal(notified.length, urgent ? ids.length : 0);
+      if (urgent) assert.equal(notified.at(-1)!.messageId, id);
+    }
+    if (fault === 'sender state') await checkSender('queued');
+    if (rebatched) {
+      const pull = async (fault: string) => {
+        const batches: string[] = [];
+        for (const to of ['jarvis', 'friday']) {
+          const result = await call(to, 'bridge_inbox_read', {});
+          assert.equal(result.syncBatches.length, 1);
+          const id = result.syncBatches[0].messageId;
+          batches.push(id);
+          await handleOne(to, id, fault);
+        }
+        return batches;
+      };
+      const original = await pull(fault);
+      await atTime(now() + 13 * HOUR);
+      for (const id of await pull('')) assert.ok(!original.includes(id));
+      await handleWakes();
+      assert.equal(replays, 10);
+      return measure(version + ' ' + fault, ids, version === 'head');
+    }
+    if (!urgent) {
+      await atTime(boundary - 1); await tick(randomUUID()); assert.equal(notified.length, 0);
+      await atTime(boundary); await tick(randomUUID()); assert.equal(notified.length, 2);
+      if (fault === 'lost read') for (const role of ['jarvis', 'friday']) {
+        assert.equal((await call(role, 'bridge_inbox_read', {})).syncBatches.length, 1);
+      }
+    }
+    if (urgent) {
+      // Lose only the first response. Handle the other nine immediately.
+      const first = notified[cursor++]!;
+      assert.equal((await call(first.to, 'bridge_read', { messageId: first.messageId })).envelope.id, first.messageId);
+    }
+    if (fault === 'sender state') await checkSender('queued'); // Transport accepted.
+    await handleWakes(fault === 'sender state' ? 'crash' : fault);
+    if (fault === 'sender state' && version === 'head') {
+      await checkSender('queued'); // Claim committed.
+      // Fork the identical outstanding state to test expiry without
+      // advancing the successful delivery history past authorization.
+      await mf.dispose();
+      const expired = await mkdtemp(join(tmpdir(), 'bridge-expired-'));
+      await cp(dir, expired, { recursive: true });
+      mf = worker('Date.now = () => ' + (now() + 7 * HOUR) + ';\n' + script, expired, outbound);
+      await checkSender('expired_unacknowledged');
+    }
+    if (rollback) {
+      script = rollback;
+      await atTime(now()); // No intervening tick or work after losing the claim reply.
+      assert.equal(Object.values((await state()).messages).filter(m => m.syncBatch?.presentedAt).length, 2);
+    }
+    if (urgent && version === 'head') {
+      assert.equal(delayed.size, 10);
+      await atTime(now() + MINUTE);
+      const status = await call('jarvis', 'bridge_status', { messageId: ids[0] });
+      assert.deepEqual([status.deliveryState, status.needsAttention, status.unacknowledged], ['queued', true, true]);
+      publications.push(...delayed.values()); delayed.clear();
+      await drain();
+      assert.equal(notified.length, 20, '10 original wakes, 9 ACKs and one fast retry without a scheduler tick');
+      await handleWakes();
+    }
+    await atTime(now() + 6 * MINUTE);
+    await tick(randomUUID()); await handleWakes(fault === 'lost read' ? 'lost complete' : '');
+    await tick(randomUUID()); await handleWakes();
+    if (fault === 'sender state') await checkSender('receiver_confirmed');
+    if (receiver && version === 'head') assert.equal(replays, 10);
+    const count = await measure(version + ' ' + fault, ids, version === 'head' && rollback !== oldScript);
+    if (rollback === oldScript) assert.equal(count, 5, 'unsafe rollback loses Friday recoveries');
   };
   const template = await mkdtemp(join(tmpdir(), 'bridge-acceptance-template-'));
   try {
@@ -575,10 +851,17 @@ test('Worker release acceptance: with one lost inbox response, candidate then ro
     await admin({ operation: 'import', transfer }); await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
     const s0 = await state(); for (const role of ['jarvis', 'friday']) assert.equal(live[role]!.length, 5, 'L_D, three B_H items and F are live');
     assert.ok(Object.values(s0.messages).some(m => m.syncBatch && !m.syncBatch.itemIds.every(i => s0.messages[i])), 'a damaged batch is outstanding');
-    const liveOnly = await run([oldScript, oldScript]), mix = await run([newScript, oldScript]);
-    console.log('acceptance', JSON.stringify({ liveOnly: { ...liveOnly, delivered: liveOnly.delivered.length }, rollbackMix: { ...mix, delivered: mix.delivered.length } }));
-    for (const r of [liveOnly, mix]) assert.deepEqual([r.duplicateAcks, r.falseAcks, r.duplicateWakes], [0, 0, 0], 'no duplicate effect or false ACK');
-    assert.deepEqual(liveOnly.delivered.filter(id => !mix.delivered.includes(id)), [], 'the rollback mix delivers everything the live bundle alone delivers');
+    assert.equal(await run('live-only reference', [oldScript, oldScript], false), 8);
+    for (const [label, script] of [['main', mainScript], ['head', newScript]] as const) {
+      if (!script) continue;
+      await run(label + ' only', [script, script], label === 'head');
+      await run(label + ' then live', [script, oldScript], label === 'head');
+      for (const fault of ['lost read', 'crash', 'duplicate claim', 'boundary', 'instant', 'lost transit', 'after work', 'rebatched work', 'sender state']) {
+        await scenario(script, label, fault);
+      }
+      await scenario(script, label, 'claim rollback live', oldScript);
+      if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
+    }
     assert.equal(unexpected, 0);
   } finally { await mf.dispose(); source.db.close(); }
 });

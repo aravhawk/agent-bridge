@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": { "deploymentEnabled": { "t3/worker-rollback-safe-sync": false } },
   "installCommand": "npx --yes pnpm@11.29.0 install --frozen-lockfile",
   "regions": ["iad1"],
   "functions": {

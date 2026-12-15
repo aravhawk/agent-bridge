@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { generateKeyPair, SignJWT } from 'jose';
+import { LegacyCarriers } from './fixtures/legacy-carriers.ts';
 import { Bridge } from '../src/bridge.ts';
 import { MemoryStore, emptyState } from '../src/store.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES, DELIVERY_TRANSPORT_OUTCOME } from '../src/policy.ts';
@@ -30,7 +31,7 @@ import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 type Draft = { id: string; from: string; to: string; kind: string; class?: string; subject?: string; text?: string; expiresAt: string;
   sentAt: string; threadId: string; [field: string]: unknown };
 interface FixtureOptions {
-  recipients?: string[]; at?: number; wakeSync?: boolean; bridgeOptions?: Partial<BridgeOptions>; wrapStore?: (store: Store) => Store;
+  legacyCarriers?: boolean; recipients?: string[]; at?: number; wakeSync?: boolean; bridgeOptions?: Partial<BridgeOptions>; wrapStore?: (store: Store) => Store;
 }
 type Fx = Awaited<ReturnType<typeof fixture>>;
 /** Runtime tool outputs as these tests read them (a localized test view). */
@@ -57,11 +58,11 @@ function who(role: string, until = start + 7 * 86400000) {
 const jarvis = who('jarvis'), friday = who('friday');
 // bridgeOptions: extra Bridge options (e.g. a prepareReceipt spy); wrapStore:
 // wraps the store the bridge (only) uses, for commit-fault injection.
-async function fixture({ recipients = ['friday'], at = start, wakeSync = true, bridgeOptions = {}, wrapStore }: FixtureOptions = {}) {
+async function fixture({ legacyCarriers = false, recipients = ['friday'], at = start, wakeSync = true, bridgeOptions = {}, wrapStore }: FixtureOptions = {}) {
   let now = at;
   const enabled: { recipients: string[] | null } = { recipients };
   const store = new MemoryStore(), clock = () => now;
-  const bridge = new Bridge({ store: wrapStore ? wrapStore(store) : store, clock, dailyEnabled: true,
+  const bridge = new (legacyCarriers ? LegacyCarriers : Bridge)({ store: wrapStore ? wrapStore(store) : store, clock, dailyEnabled: true,
     messagePolicyIds: { jarvis: policy, friday: policy }, ...(wakeSync ? { wakeSync: () => enabled.recipients } : {}), ...bridgeOptions });
   const events = new NativeEvents({ store, protector: createProtector(randomBytes(32)), clock, policyId: policy, enabled: true,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
@@ -163,14 +164,15 @@ test('validation: optional class fields are bounded; only sync may outlive one h
   }
 });
 
-test('SYNC is queued without a wake; promotion delivers immediately with the pending items piggybacked', async () => {
+test('SYNC is queued without a wake; promotion delivers immediately without collecting the pending window', async () => {
   const f = await fixture();
   const queued = f.sync(), sent = await f.send(queued);
   assert.deepEqual(sent, { messageId: queued.id, queued: true, duplicate: false, jobIds: [], class: 'sync', delivery: 'batched' });
   assert.equal(Object.keys(f.snapshot().jobs).length, 0);
   const due = f.sync('jarvis', { dueAt: iso(start + WAKE_WINDOW_MS) }), promoted = await f.send(due);
   assert.equal(promoted.class, 'wake'); assert.equal(promoted.promoted, 'due_before_sync_deadline'); assert.equal(promoted.jobIds.length, 1);
-  assert.equal(promoted.piggybackedSyncItems, 1);
+  assert.equal((await f.bridge.read(friday, { messageId: due.id })).syncBatches, undefined);
+  assert.equal(f.snapshot().messages[queued.id]!.sync!.state, 'pending');
   assert.equal((await f.send(f.sync('jarvis', { effectiveAt: iso(start + SYNC_DEADLINE_MS + 1) }))).class, 'sync');
 });
 
@@ -479,12 +481,12 @@ test('undeliverable SYNC data is held past content retention instead of being pu
 });
 
 test('piggyback on WAKE: completing the read WAKE with its batch IDs acknowledges exactly those batches', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const a = f.sync('jarvis', { subject: 'A' }), stale = f.sync('jarvis', { subject: 'Budget' });
   await f.send(a); await f.send(stale);
   const wake = f.message('jarvis', { subject: 'budget', text: 'Budget decision needed now.' });
   const sent = await f.send(wake);
-  assert.equal(sent.delivery, 'immediate'); assert.equal(sent.piggybackedSyncItems, 1);
+  assert.equal(sent.delivery, 'immediate'); assert.equal(f.snapshot().messages[sent.messageId]!.syncBatchIds!.length, 1);
   assert.equal(Object.keys(f.snapshot().jobs).length, 1, 'only the WAKE webhook');
   assert.equal((await f.bridge.status(jarvis, { messageId: stale.id })).sync!.supersededBy, wake.id);
   const read = await f.bridge.read(friday, { messageId: wake.id });
@@ -500,7 +502,7 @@ test('piggyback on WAKE: completing the read WAKE with its batch IDs acknowledge
 });
 
 test('completing a WAKE acknowledges no batch it does not name, and rejects names it was never shown', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const a = f.sync(); await f.send(a);
   const wake = f.message(); await f.send(wake);
   const attached = f.snapshot().messages[wake.id]!.syncBatchIds![0];
@@ -521,7 +523,7 @@ test('completing a WAKE acknowledges no batch it does not name, and rejects name
 });
 
 test('race: a batch shown to reader B during reader A\'s claim is not acknowledged by A\'s completion', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const p = f.sync('jarvis', { subject: 'P' }); await f.send(p);
   const wake = f.message(); await f.send(wake); // P rides the WAKE
   // Reader A reads W, then claims it (the fence) and starts handling.
@@ -583,7 +585,7 @@ test('direct batch: read B, claim B, complete B with syncBatchIds [B] acknowledg
 // A WAKE W with batch B attached and presented: one reader holds W, another
 // gets B from bridge_inbox_read. B has one claim record shared by both paths.
 async function heldBatchFixture() {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const a = f.sync('jarvis', { subject: 'A' }), x = f.sync('jarvis', { subject: 'X' });
   await f.send(a); await f.send(x);
   const wake = f.message(); await f.send(wake);
@@ -685,8 +687,8 @@ test('shared batch fence (c): a completion never overwrites a receipt owned by a
   }
 });
 
-test('bridge_read drains pending SYNC into a batch attached to an open message only', async () => {
-  const f = await fixture();
+test('legacy state: bridge_read drained pending SYNC into a batch attached to an open message only', async () => {
+  const f = await fixture({ legacyCarriers: true });
   const wake = f.message(); await f.send(wake);
   const a = f.sync(); await f.send(a);
   const read = await f.bridge.read(friday, { messageId: wake.id });
@@ -720,7 +722,7 @@ test('bridge_read cannot strand pending SYNC on a carrier whose authorization ha
 });
 
 test('bridge_read cannot present and strand an attached batch on an expired carrier', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const pending = f.sync(); await f.send(pending);
   const wake = f.message(); await f.send(wake);
   const batchId = f.snapshot().messages[wake.id]!.syncBatchIds![0];
@@ -741,7 +743,7 @@ test('bridge_read cannot present and strand an attached batch on an expired carr
 });
 
 test('bridge_read cannot present an attached batch while its carrier policy is withdrawn', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const pending = f.sync(); await f.send(pending);
   const wake = f.message(); await f.send(wake);
   const batchId = f.snapshot().messages[wake.id]!.syncBatchIds![0];
@@ -856,7 +858,7 @@ function legacyItemClaim(f: Fx, id: string, leaseUntil: number) {
 }
 
 test('item fence: a batch-owned or pending SYNC item cannot be claimed on its own; the error names its batch', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
   await rejectsWith(f.bridge.claim(friday, { messageId: x.id }), 'sync_item_not_delivered');
   const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
@@ -869,7 +871,7 @@ test('item fence: a batch-owned or pending SYNC item cannot be claimed on its ow
   // Reading the item by ID is still allowed (data only).
   assert.equal((await f.bridge.read(friday, { messageId: x.id })).envelope.id, x.id);
   // Held through a parent WAKE: same refusal.
-  const g = await fixture();
+  const g = await fixture({ legacyCarriers: true });
   const y = g.sync(); await g.send(y);
   const wake = g.message(); await g.send(wake);
   await g.bridge.read(friday, { messageId: wake.id });
@@ -925,7 +927,7 @@ test('item fence: a live pre-existing item claim blocks batch claim and completi
 });
 
 test('item fence: a parent WAKE claim excludes a batch whose item has a live independent claim', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
   const wake = f.message(); await f.send(wake);
   const batch = (await f.bridge.read(friday, { messageId: wake.id })).syncBatches![0]!.messageId;
@@ -1502,7 +1504,7 @@ test('runtime cron: a lost COMMIT response while recording publication is a 503 
 
 // --- Unread piggyback batches whose carrier cannot deliver them -------------
 test('carrier loss (repro): an unread piggyback batch whose WAKE cannot be delivered goes out at the next due flush', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const x = f.sync('jarvis', { subject: 'carrier-loss' }); await f.send(x);
   const w = f.message(); await f.send(w, who('jarvis', start + 30000));
   const batch = f.snapshot().messages[w.id]!.syncBatchIds![0];
@@ -1524,7 +1526,7 @@ test('carrier loss (repro): an unread piggyback batch whose WAKE cannot be deliv
 // Carrier W (sent 11:30 CDT, valid until 12:30) whose webhook jobs all died,
 // with an unread batch B on it. The next due flush is 12:00.
 async function deadCarrier(extra = {}) {
-  const f = await fixture(extra);
+  const f = await fixture({ ...extra, legacyCarriers: true });
   f.set(start + HOUR);
   const x = f.sync('jarvis', { subject: 'X' }); await f.send(x);
   const w = f.message(); await f.send(w);
@@ -1568,7 +1570,7 @@ test('carrier loss: the original carrier and the new one share the batch fence',
 });
 
 test('carrier loss: an accepted unread carrier recovers the same batch before carrier expiry; original evidence is unchanged', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   f.set(start + 30 * MINUTE);
   await f.send(f.sync());
   f.set(start + HOUR);
@@ -1589,13 +1591,17 @@ test('carrier loss: an accepted unread carrier recovers the same batch before ca
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery!.generation, 1);
 });
 
-test('carrier loss: a carrier read in time keeps its batch piggybacked (no extra wake)', async () => {
-  const f = await fixture();
+test('carrier loss: a lost carrier read is offered again until a claim holds it', async () => {
+  const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
   const w = f.message(); await f.send(w, who('jarvis', start + 30000));
-  await f.bridge.read(friday, { messageId: w.id }); // presented before the carrier lapsed
+  const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
+  assert.equal(f.snapshot().messages[batch]!.syncBatch!.presentedAt, undefined);
   f.set(noon + 5000);
-  assert.deepEqual(await f.bridge.flushSync(), { boundary: noon, results: [], dispatch: [] });
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
+  await f.bridge.markSyncDispatched([batch]);
+  await f.receive(batch);
+  assert.equal(f.snapshot().messages[batch]!.syncBatch!.presentedAt, f.clock());
   f.set(noon + 3 * HOUR + 5000);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
 });
@@ -1616,7 +1622,7 @@ test('carrier loss: daily cap and missing destination keep the stranded batch wa
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [], 'not rehomed twice');
   assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
   // Events-peer recipient without an active subscription: nothing changes until one exists.
-  const g = await fixture({ recipients: ['jarvis'] });
+  const g = await fixture({ legacyCarriers: true, recipients: ['jarvis'] });
   const y = g.sync('friday'); await g.send(y);
   const wy = g.message('friday'); await g.send(wy, who('friday', start + 30000));
   const gb = g.snapshot().messages[wy.id]!.syncBatchIds![0];
@@ -1638,7 +1644,7 @@ test('carrier loss: repeated flushes in the same hour re-offer the same batch wi
 });
 
 test('carrier loss: two stranded batches plus new data due together cost one wake and one cap slot', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   f.set(start + HOUR); // 11:30 CDT
   const strand = async (subject: string) => {
     const x = f.sync('jarvis', { subject }); await f.send(x);
@@ -1719,7 +1725,7 @@ async function strandMany(f: Fx, n: number) {
   return out;
 }
 test('completion capacity (repro): 33 stranded batches re-homed at one run stay completable with the documented flow', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   await strandMany(f, 33);
   assert.equal(Object.keys(f.snapshot().messages).length, 99);
   f.set(noon + 5000);
@@ -1734,7 +1740,7 @@ test('completion capacity (repro): 33 stranded batches re-homed at one run stay 
 // stay stranded with unchanged IDs and go out at the next due run, oldest first.
 for (const [n, withNew] of [[31, false], [32, false], [33, false], [31, true], [32, true]] as [number, boolean][]) {
   test(`completion capacity: ${n} stranded batches${withNew ? ' plus new data' : ''} -> carrier fits 32, overflow follows`, async () => {
-    const f = await fixture();
+    const f = await fixture({ legacyCarriers: true });
     const stranded = await strandMany(f, n);
     if (withNew) await f.send(f.sync('jarvis', { subject: 'new' }));
     f.set(noon + 5000);
@@ -1767,7 +1773,7 @@ for (const [n, withNew] of [[31, false], [32, false], [33, false], [31, true], [
 }
 
 test('completion capacity: data arriving between flush and read is not collected into a full carrier', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   await strandMany(f, 32);
   f.set(noon + 5000);
   const carrier = (await f.bridge.flushSync()).dispatch[0];
@@ -1780,7 +1786,7 @@ test('completion capacity: data arriving between flush and read is not collected
 });
 
 test('completion capacity: repeated reads of one message stop collecting at 32 batches', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const w = f.message(); await f.send(w);
   for (let i = 0; i < 34; i++) {
     await f.send(f.sync('jarvis', { subject: `r${i}` }));
@@ -1794,7 +1800,7 @@ test('completion capacity: repeated reads of one message stop collecting at 32 b
 });
 
 test('completion capacity: concurrent and retried flushes leave the overflow for exactly one later run', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const stranded = await strandMany(f, 33);
   f.set(noon + 5000);
   const runs = [...await Promise.all([f.bridge.flushSync(), f.bridge.flushSync()]), await f.bridge.flushSync()];
@@ -1813,7 +1819,7 @@ test('completion capacity: concurrent and retried flushes leave the overflow for
 });
 
 test('completion capacity: an oversized existing carrier holds 32 and defers the rest, which stay claimable directly', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const stranded = await strandMany(f, 33);
   f.set(noon + 5000);
   const carrier = (await f.bridge.flushSync()).dispatch[0];
@@ -1855,11 +1861,11 @@ function prepareSpy(get: () => BridgeState | undefined) {
 
 test('ACK (direct/urgent): a promoted WAKE is ACKed at completion only; an omitted piggyback batch gets no ACK until handled', async () => {
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
-  f = await fixture({ bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
+  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
   const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
   const urgent = f.sync('jarvis', { subject: 'Now', dueAt: iso(start + HOUR) });
   const sent = await f.send(urgent);
-  assert.equal(sent.class, 'wake'); assert.equal(sent.piggybackedSyncItems, 1);
+  assert.equal(sent.class, 'wake'); assert.equal(f.snapshot().messages[sent.messageId]!.syncBatchIds!.length, 1);
   assert.deepEqual(acksIn(f.snapshot()), [], 'no ACK at send time');
   const read = await f.bridge.read(friday, { messageId: urgent.id });
   const batch = read.syncBatches![0]!.messageId;
@@ -1881,7 +1887,7 @@ test('ACK (direct/urgent): a promoted WAKE is ACKed at completion only; an omitt
 
 test('ACK (piggyback): the carrier ACK plus one separate ACK per handled attached batch; items share their batch ACK', async () => {
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
-  f = await fixture({ bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
+  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
   const a = f.sync('jarvis', { subject: 'A' }), a2 = f.sync('jarvis', { subject: 'A2' }); await f.send(a); await f.send(a2);
   const w = f.message(); await f.send(w); // piggybacks batch 1 (a, a2)
   const b = f.sync('jarvis', { subject: 'B' }); await f.send(b);
@@ -1926,7 +1932,7 @@ test('ACK dedup: a lost completion response, retries and re-claims never duplica
     if (lose && (out as Done)?.completed === true && (out as NonNullable<Done>).duplicate === false) { lose = false; throw Error('FIXTURE_COMMIT_RESPONSE_LOST'); }
     return out;
   } });
-  const f = await fixture({ wrapStore });
+  const f = await fixture({ legacyCarriers: true, wrapStore });
   const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
   const read = await f.bridge.read(friday, { messageId: w.id }), batch = read.syncBatches![0]!.messageId;
@@ -1962,7 +1968,7 @@ test('ACK lost commit: a failed completion commit leaves the pre-armed dispatch 
     return out;
   }) });
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
-  f = await fixture({ wrapStore, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
+  f = await fixture({ legacyCarriers: true, wrapStore, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
   const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
   const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
@@ -2050,7 +2056,7 @@ test('ACK return path (repro): a batch ACK needs only a usable return window, no
 });
 
 test('ACK return path: an attached batch without a usable return path is deferred at claim and cannot be ACKed by the carrier', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
   const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
@@ -2111,7 +2117,7 @@ test('ACK (stranded fallback): a re-homed batch on a flush carrier gets its own 
 
 test('ACK capacity: a 32-ID completion creates and pre-arms 32 distinct batch ACKs in one commit', async () => {
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
-  f = await fixture({ bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
+  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
   await strandMany(f, 32);
   f.set(noon + 5000);
   const carrier = (await f.bridge.flushSync()).dispatch[0];
@@ -2156,7 +2162,7 @@ const whoWith = (role: string, { policyId = policy, key }: { policyId?: string; 
 // attaches the old batch (normal carrier-loss fallback).
 async function freshCarrierOldBatch(sender: string) {
   const recipient = sender === 'jarvis' ? 'friday' : 'jarvis';
-  const f = await fixture({ recipients: [recipient] });
+  const f = await fixture({ legacyCarriers: true, recipients: [recipient] });
   const old = f.sync(sender, { subject: 'old' }); await f.send(old);
   const w = f.message(sender); await f.send(w);
   const oldBatch = f.snapshot().messages[w.id]!.syncBatchIds![0];
@@ -2196,7 +2202,7 @@ for (const sender of ['friday', 'jarvis']) {
 test('ACK target authority mid-await (friday -> jarvis): a batch denied between pre-arm and commit refuses the whole completion', async () => {
   let f!: Fx, deny = false;
   const itemOwner = 'f'.repeat(64);
-  f = await fixture({ recipients: ['jarvis'], bridgeOptions: { prepareReceipt: async () => {
+  f = await fixture({ legacyCarriers: true, recipients: ['jarvis'], bridgeOptions: { prepareReceipt: async () => {
     if (deny) await f.store.transaction(s => { s.resourceDenials = { [itemOwner]: {} as ResourceDenial }; });
   } } });
   // Items admitted by one principal, the carrier by another (same role and policy).
@@ -2220,7 +2226,7 @@ test('ACK target authority mid-await (friday -> jarvis): a batch denied between 
 
 test('ACK target authority mid-await (jarvis -> friday): a policy rotation between pre-arm and commit creates no ACK at all', async () => {
   let f!: Fx, rotate = false;
-  f = await fixture({ bridgeOptions: { prepareReceipt: async () => { if (rotate) (f.bridge.messagePolicyIds as Record<string, string>).jarvis = OTHER_POLICY; } } });
+  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: async () => { if (rotate) (f.bridge.messagePolicyIds as Record<string, string>).jarvis = OTHER_POLICY; } } });
   await f.send(f.sync('jarvis', { subject: 'I' }));
   const w = f.message(); await f.send(w);
   const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
@@ -2263,7 +2269,7 @@ for (const direction of ['jarvis', 'friday']) test(`batch dispositions (${direct
 });
 
 test('batch dispositions: expiry crossing during a claim is skipped at commit, attached batches are exact and atomic', async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   const x = f.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
   f.set(start + 3 * HOUR - 20);
   const wake = f.message(); await f.send(wake);
@@ -2361,7 +2367,7 @@ test('legacy body-bearing batch read is redacted without changing immutable hash
 });
 
 for (const scenario of ['accepted_without_read','omitted_attached_batch','crash_after_claim']) test(`event-only recovery: ${scenario} receives the same canonical batch through a fresh notification`, async () => {
-  const f = await fixture();
+  const f = await fixture({ legacyCarriers: true });
   await f.send(f.sync());
   let batch: string;
   if (scenario === 'accepted_without_read') {
@@ -2517,7 +2523,7 @@ for (const afterCommit of [false, true]) test(`receipt recovery: ${afterCommit ?
   assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 2);
 });
 
-test('receipt recovery: shared day cap defers without broadening; rollback drains only preexisting batches; v1 remains unchanged', async () => {
+test('receipt recovery: shared day cap defers without broadening; urgent retries are independent of batching', async () => {
   const { f, batch } = await recoveryFixture(); f.set(noon + SYNC_RECEIPT_RECOVERY_MS);
   await f.store.transaction(s => { s.syncQueues!.friday!.flushCount = SYNC_DAILY_FLUSH_CAP; });
   assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient:'friday', outcome:'recovery_daily_cap' }]);
@@ -2531,8 +2537,8 @@ test('receipt recovery: shared day cap defers without broadening; rollback drain
   const legacy = await fixture({ wakeSync:false }); const m = legacy.message(); await legacy.send(m);
   await legacy.store.transaction(s => { for(const job of Object.values(s.jobs)) job.state='accepted'; });
   const before = legacy.snapshot(); legacy.advance(SYNC_RECEIPT_RECOVERY_MS);
-  assert.deepEqual((await legacy.bridge.flushSync()).dispatch, []);
-  assert.deepEqual(legacy.snapshot().jobs, before.jobs, 'ordinary unclassified/flag-OFF v1 has no new recovery path');
+  assert.deepEqual((await legacy.bridge.flushSync()).dispatch, [m.id]);
+  assert.equal(Object.keys(legacy.snapshot().jobs).length, Object.keys(before.jobs).length + 1);
 });
 
 test('receipt recovery: each generation has one transport attempt; receipt hold appearing during authorization prevents the send', async () => {
@@ -2571,13 +2577,12 @@ test('receipt recovery: newly due data takes the last shared wake slot before an
 
 // --- Quiet ACKs to the webhook peer ---------------------------------------------
 const ackJobs = (s: BridgeState, ackMessageId: string | null | undefined) => jobsFor(s, ackMessageId as string);
-test('quiet ACKs: with the option on, ACKs to friday are stored and reported but wake no one; handoff ACKs still wake', async () => {
+test('quiet ACKs: urgent and handoff ACKs still wake Friday', async () => {
   const f = await fixture({ bridgeOptions: { quietAcks: () => true } });
   const jarvis = f.principal('jarvis');
   const plain = f.message('friday'); await f.send(plain);
   const done = await f.handle(jarvis, plain.id);
-  assert.ok(done.ackMessageId); assert.deepEqual(done.jobIds, []);
-  assert.deepEqual(f.snapshot().messages[done.ackMessageId!]!.jobIds, []); assert.deepEqual(ackJobs(f.snapshot(), done.ackMessageId), []);
+  assert.ok(done.ackMessageId); assert.equal(ackJobs(f.snapshot(), done.ackMessageId).length, 1);
   const status = await f.bridge.status(f.principal('friday'), { messageId: plain.id });
   assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, done.ackMessageId, 'the sender can still see the ACK');
   const handoff = f.message('friday', { kind: 'handoff_request' }); await f.send(handoff);
@@ -2587,26 +2592,26 @@ test('quiet ACKs: with the option on, ACKs to friday are stored and reported but
   const toFriday = f.message('jarvis'); await f.send(toFriday);
   const back = await f.handle(f.principal('friday'), toFriday.id);
   assert.equal(ackJobs(f.snapshot(), back.ackMessageId).length, 1);
-  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.friday, { message: 1, ack: 1 }, 'only the handoff ACK counts as a friday ACK wake');
+  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.friday, { message: 1, ack: 2 }, 'urgent and handoff ACKs both wake Friday');
   const probe = { id: randomUUID(), testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'friday', to: 'jarvis', kind: 'probe', sentAt: iso(start), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
   await f.bridge.send(f.principal('friday'), probe);
   assert.equal((await f.handle(jarvis, probe.id)).jobIds!.length, 1, 'a probe ACK is never quiet');
 });
 test('quiet ACKs: a batch ACK to friday is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
-  const quiet = await fixture({ recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
+  const quiet = await fixture({ legacyCarriers: true, recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
   const item = quiet.sync('friday', { subject: 'S' }); await quiet.send(item);
   const carrier = quiet.message('friday'); await quiet.send(carrier);
   const done = await quiet.receive(carrier.id, quiet.principal('jarvis'));
   assert.equal(done.syncBatchAcks?.length, 1);
   assert.deepEqual(ackJobs(quiet.snapshot(), done.syncBatchAcks![0]!.ackMessageId), [], 'batch ACK stored without a wake');
   for (const quietAcks of [undefined, () => false, () => 'true' as unknown as boolean]) {
-    const f = await fixture({ bridgeOptions: quietAcks ? { quietAcks } : {} });
+    const f = await fixture({ legacyCarriers: true, bridgeOptions: quietAcks ? { quietAcks } : {} });
     const m = f.message('friday'); await f.send(m);
     const acked = await f.handle(f.principal('jarvis'), m.id);
     assert.equal(ackJobs(f.snapshot(), acked.ackMessageId).length, 1);
   }
 });
-test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reported by bridge_health only once set', async () => {
+test('runtime: urgent ACKs always wake and bridge_health reports quiet ACK configuration only once set', async () => {
   const f = await runtimeFixture({ BRIDGE_QUIET_WEBHOOK_ACKS: 'true' });
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, true);
   const ackJobCount = async (env: string | undefined) => {
@@ -2619,7 +2624,7 @@ test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reporte
       hostedEventId: null, hostedTurnId: null })).structuredContent;
     assert.ok(done.ackMessageId); return f.document().messages[done.ackMessageId]!.jobIds.length;
   };
-  assert.equal(await ackJobCount('true'), 0);
+  assert.equal(await ackJobCount('true'), 1);
   assert.equal(await ackJobCount('1'), 1);
   assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, false);
   assert.equal(await ackJobCount(undefined), 1);
@@ -2652,9 +2657,10 @@ test('dedupe: different text or kind, effective/due times, subjects and WAKE sen
     f.sync('jarvis', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, subject: 'S' }),
     f.sync('jarvis', { ...base, expiresAt: iso(start + 2 * HOUR + 31 * MINUTE) })]; // A shorter-lived repeat never replaces a copy.
   for (const m of kept) assert.equal((await f.send(m)).delivery, 'batched');
-  // An identical subjectless WAKE does not supersede the queued SYNC copy (it carries it instead).
+  // An identical subjectless WAKE does not supersede the queued SYNC copy.
   const wake = f.message('jarvis', base); const sent = await f.send(wake);
-  assert.equal(sent.piggybackedSyncItems, kept.length);
+  assert.equal(sent.delivery, 'immediate');
+  assert.equal(Object.keys(f.snapshot().syncQueues!.friday!.pending).length, kept.length);
   const s = f.snapshot();
   for (const m of kept) assert.equal(s.messages[m.id]!.sync!.collapsedInto, undefined, m.id);
   const owner = 'a'.repeat(64);
@@ -2694,23 +2700,16 @@ test('digest schedule: HH:MM parsing, defaults, and America/Chicago instants acr
   assert.equal(nextDigestFlush([90], at('2026-11-01T06:30:00Z')), at('2026-11-02T07:30:00Z'));
 });
 const toDigest = (f: Awaited<ReturnType<typeof fixture>>, id: string) => { f.store.state.messages[id]!.sync!.lane = 'digest'; };
-test('digest lane: waits past SYNC boundaries and the 2-hour window, flushes once at the digest time', async () => {
+test('digest and SYNC use the same fixed boundary', async () => {
   const f = await fixture();
-  const d = f.sync('jarvis', { text: 'FYI only.', expiresAt: iso(start + 12 * HOUR) }); await f.send(d); toDigest(f, d.id);
-  for (const t of [noon + 5000, start + 3 * HOUR, Date.UTC(2026, 9, 20, 0, 29)]) {
-    f.set(t); assert.deepEqual((await f.bridge.flushSync()).results, [], iso(t));
-  }
-  f.set(Date.UTC(2026, 9, 20, 0, 30, 5)); // 19:30 CDT
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 1 }]);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount ?? 0, 0, 'digest flushes spend no SYNC cap slot');
-  f.set(Date.UTC(2026, 9, 20, 0, 40));
+  const d = f.sync('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  f.set(noon - MINUTE); assert.deepEqual((await f.bridge.flushSync()).results, []);
+  f.set(noon);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
+  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
   assert.deepEqual((await f.bridge.flushSync()).results, []);
-  const custom = await fixture({ bridgeOptions: { digestFlushTimes: () => [12 * 60] } });
-  const c = custom.sync('jarvis', { text: 'FYI.' }); await custom.send(c); toDigest(custom, c.id);
-  custom.set(noon + 5000);
-  assert.deepEqual((await custom.bridge.flushSync()).results.map(r => r.reason), ['digest'], 'configured times are used');
 });
-test('digest lane: rides any SYNC flush, and store pressure moves it to the SYNC even-hour cadence', async () => {
+test('digest lane: rides any SYNC flush, including under store pressure', async () => {
   const f = await fixture();
   const d = f.sync('jarvis', { text: 'FYI only.' }); await f.send(d); toDigest(f, d.id);
   const r = f.sync('jarvis', { text: 'Routine.' }); await f.send(r);
@@ -2726,7 +2725,7 @@ test('digest lane: rides any SYNC flush, and store pressure moves it to the SYNC
     delete copy.sync; p.store.state.messages[id] = { ...copy, envelope: { ...copy.envelope, id } };
   }
   p.set(noon + 5000);
-  assert.deepEqual((await p.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'pressure', items: 1 }]);
+  assert.deepEqual((await p.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
 });
 test('runtime: BRIDGE_DIGEST_FLUSH_TIMES validity is reported only once set', async () => {
   const f = await runtimeFixture({ BRIDGE_DIGEST_FLUSH_TIMES: '7:30' });
@@ -2738,56 +2737,39 @@ test('runtime: BRIDGE_DIGEST_FLUSH_TIMES validity is reported only once set', as
 });
 
 // --- DIGEST class (opt-in per message) -------------------------------------------
-test('digest class: validated with a 24h lifetime; classification is opt-in and promotes anything due before the next digest', () => {
+test('digest class: validated with a 24h lifetime; uses the same urgency deadline as SYNC', () => {
   const draft = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(start),
     threadId: randomUUID(), route: 'inbox', text: 'FYI.', class: 'digest' };
   assert.equal(validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR) }, jarvis, start).envelope.class, 'digest');
   assert.throws(() => validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR + 1000) }, jarvis, start), /invalid_message_lifetime/);
-  // start is 10:30 CDT: the next digest time is 19:30 CDT (00:30Z), so the deadline is 20:00 CDT.
-  const deadline = Date.UTC(2026, 9, 20, 1, 0);
+  const deadline = start + SYNC_DEADLINE_MS;
   assert.deepEqual(classify({ class: 'digest', expiresAt: iso(start + 24 * HOUR) }, start), { class: 'digest' });
   assert.deepEqual(classify({ class: 'digest', dueAt: iso(deadline) }, start), { class: 'wake', promoted: 'due_before_sync_deadline' });
   assert.deepEqual(classify({ class: 'digest', dueAt: iso(deadline + 1000) }, start), { class: 'digest' });
   assert.deepEqual(classify({ class: 'digest', expiresAt: iso(deadline) }, start), { class: 'wake', promoted: 'expires_before_sync_deadline' });
   assert.deepEqual(classify({ class: 'digest', kind: 'handoff_request' }, start), { class: 'wake', promoted: 'handoff_requires_wake' });
   assert.deepEqual(classify({}, start), { class: 'wake' }, 'unlabeled stays WAKE');
-  assert.deepEqual(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start, [12 * 60]), { class: 'digest' },
-    'configured times move the deadline (12:00 -> the 2h30m floor)');
   assert.deepEqual(classify({ class: 'digest', attachmentIds: [randomUUID()] }, start), { class: 'wake', promoted: 'attachments_require_wake' });
-  assert.equal(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start).class, 'wake');
+  assert.equal(classify({ class: 'digest', dueAt: iso(start + 6 * HOUR) }, start).class, 'digest');
 });
-test('digest class: queued without a wake, read by bridge_inbox_read, and an all-digest batch gets no recovery wakes', async () => {
+test('digest-only batches recover after a lost read and stop on completion', async () => {
   const f = await fixture();
   const d = f.message('jarvis', { class: 'digest', text: 'Logged decision.', expiresAt: iso(start + 24 * HOUR) });
   const sent = await f.send(d);
   assert.deepEqual([sent.class, sent.delivery, sent.jobIds], ['digest', 'batched', []]);
-  assert.equal((await f.bridge.status(jarvis, { messageId: d.id })).sync!.class, 'digest');
-  f.set(noon + 5000);
-  assert.deepEqual((await f.bridge.flushSync()).results, [], 'no SYNC-boundary wake');
+  f.set(noon);
+  const batch = (await f.bridge.flushSync()).dispatch[0]!;
+  await f.bridge.markSyncDispatched([batch]);
+  const worker = recoveryWorker(f, []);
+  await worker.run(f.snapshot().messages[batch]!.jobIds[0]!);
   const read = await f.bridge.inboxRead(friday);
   assert.deepEqual(read.syncBatches.map(b => b!.items.map(i => [i.messageId, i.class])), [[[d.id, 'digest']]]);
-  const batch = read.syncBatches[0]!.messageId;
-  assert.ok((await f.handle(friday, batch)).ackMessageId);
-  assert.equal(wakeCounts(f.snapshot(), noon)['2026-10-19']?.friday, undefined, 'friday was never woken');
-  // Carried by a WAKE that was accepted but never read: SYNC data would be recovered, digest data is not.
-  const g = await fixture();
-  await g.send(g.message('jarvis', { class: 'digest', text: 'FYI.', expiresAt: iso(start + 24 * HOUR) }));
-  const w = g.message(); await g.send(w);
-  await g.store.transaction(s => { for (const id of s.messages[w.id]!.jobIds) s.jobs[id]!.state = 'accepted'; });
-  g.set(noon + 5000);
-  assert.deepEqual((await g.bridge.flushSync()).results, []);
-  g.set(start + 3 * HOUR); // Unread carrier past the 2-hour wait: a SYNC batch would be re-homed now.
-  assert.deepEqual((await g.bridge.flushSync()).results, []);
-  const carried = g.snapshot().messages[w.id]!.syncBatchIds![0]!;
-  assert.equal(g.snapshot().messages[carried]!.syncBatch!.recovery, undefined);
-  const h = structuredClone(g.store.state);
-  assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches.map(b => b!.messageId), [carried], 'still outstanding for the report read');
-  g.enabled.recipients = []; // After a rollback the presented batch is no longer readable there: it is recovered.
-  assert.ok((await g.bridge.flushSync()).results.some(r => r.outcome === 'receipt_recovery'));
-  g.enabled.recipients = ['friday'];
-  // Had the report read not run, the 19:30 CDT fallback re-delivers it once.
-  g.store.state = h; g.set(Date.UTC(2026, 9, 20, 0, 30, 5));
-  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'digest', items: 0, rehomedBatches: 1 }]);
+  f.advance(SYNC_RECEIPT_RECOVERY_MS);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
+  await f.bridge.markSyncDispatched([batch]);
+  await f.receive(batch);
+  assert.equal((await worker.run(f.snapshot().messages[batch]!.jobIds.at(-1)!)).attempted, false);
+  assert.equal(f.snapshot().receipts[d.id]?.state, 'complete');
 });
 test('digest class: replacing routine SYNC data keeps it routine, with the earlier queue time', async () => {
   const f = await fixture();
@@ -2806,7 +2788,7 @@ test('digest class: a recipient without wake/sync gets it as an ordinary WAKE, w
 // retention of the batches it carries; it keeps the 12h bound of a promoted SYNC.
 test('digest class: promoted to WAKE, over 12h is refused before any preparation; within 12h it is a WAKE and replays', async () => {
   const f = await fixture();
-  for (const extra of [{ kind: 'handoff_request' }, { attachmentIds: [randomUUID()] }, { dueAt: iso(start + 3 * HOUR) }, { effectiveAt: iso(start + 3 * HOUR) }]) {
+  for (const extra of [{ kind: 'handoff_request' }, { attachmentIds: [randomUUID()] }, { dueAt: iso(start + 2 * HOUR) }, { effectiveAt: iso(start + 2 * HOUR) }]) {
     const long = f.message('jarvis', { class: 'digest', expiresAt: iso(start + 12 * HOUR + MINUTE), ...extra });
     const before = f.snapshot();
     await assert.rejects(f.send(long), { message: 'invalid_message_lifetime' });
@@ -2823,10 +2805,10 @@ test('digest class: promoted to WAKE, over 12h is refused before any preparation
 });
 
 test('digest class: a promotion the preparation window crosses is refused before publication, never after it', async () => {
-  // 500 ms before the 19:30 CDT digest time; publication takes a second, so final insertion falls after it.
+  // The deadline enters the urgent window during send preparation.
   const boundary = Date.parse('2026-10-20T00:30:00Z'), published: string[] = [];
   const f: Fx = await fixture({ at: boundary - 500, bridgeOptions: { prepareMessage: async (id: string) => { published.push(id); f.advance(1000); } } });
-  const d = f.message('jarvis', { class: 'digest', expiresAt: iso(boundary - 500 + 12 * HOUR + 15 * MINUTE) });
+  const d = f.message('jarvis', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(boundary + 13 * HOUR) });
   await assert.rejects(f.send(d), { message: 'invalid_message_lifetime' });
   assert.deepEqual(published, []); assert.equal(f.snapshot().messages[d.id], undefined);
   // Final insertion keeps the bound on its own (staged past the window, or without a preparation).
@@ -2842,7 +2824,7 @@ test('digest class: one clock read decides the preparation window, so a publishe
     prepareMessage: async (id: string) => { published = true; step = 0; t = f.snapshot().messagePreparations![id]!.until - 1; } } });
   for (let offset = 60020; offset >= 59980; offset--) {
     t = boundary - offset; step = 1; published = false; f.set(t); await f.store.transaction(s => { s.probeAdmissions = {}; });
-    const outcome = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(t + 12 * HOUR + 15 * MINUTE) })).then(() => 'sent', (e: BridgeError) => e.code);
+    const outcome = await f.send(f.message('jarvis', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(t + 13 * HOUR) })).then(() => 'sent', (e: BridgeError) => e.code);
     assert.ok(outcome === 'sent' || (outcome === 'invalid_message_lifetime' && !published), `${offset} ms before the boundary: ${outcome} after publication`);
   }
 });
@@ -2854,7 +2836,7 @@ test("hold: an item whose hold would end within a batch's life is never batched;
     f.set(start + at); const y = f.sync('jarvis', { expiresAt: iso(start + at + 12 * HOUR) }); await f.send(y);
     const flushed = (await f.bridge.flushSync()).results.some(r => r.outcome === 'flushed'); await f.bridge.inboxRead(friday);
     // Ended X is already past its content retention, so it is pruned at once (its replay tombstone stays).
-    assert.deepEqual([flushed, f.snapshot().messages[x.id]?.sync!.state ?? 'pruned', !!f.snapshot().messageIds![x.id]], [withX, withX ? 'delivered' : 'pruned', true]);
+    assert.deepEqual([flushed, f.snapshot().messages[x.id]?.sync!.state ?? 'pruned', !!f.snapshot().messageIds![x.id]], [true, withX ? 'delivered' : 'pruned', true]);
     const batch = batchesIn(f.snapshot())[0]!.envelope.id, want = withX ? [[x.id, y.id]] : [[y.id]];
     for (const t of [at + MINUTE, SYNC_HOLD_MS + 1, at + SYNC_BATCH_TTL_MS - 1]) {
       if (t >= at + SYNC_BATCH_TTL_MS) continue; f.set(start + t);
@@ -2864,22 +2846,27 @@ test("hold: an item whose hold would end within a batch's life is never batched;
     assert.equal(f.snapshot().receipts[y.id]?.state, 'complete'); assert.equal(f.snapshot().receipts[x.id], undefined);
   }
 });
-test('inbox: a batch already missing an item (left by an earlier version) blocks no other read, is named inactive, and is never acknowledged', async () => {
-  const f = await fixture(), old = f.sync(); await f.send(old);
+test('inbox repair retires a damaged batch and returns its surviving items once, without acknowledging missing data', async () => {
+  const f = await fixture(), old = f.sync(), survivor = f.sync();
+  await f.send(old); await f.send(survivor);
   const damaged = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const stale = await f.bridge.claim(friday, { messageId: damaged });
   await f.store.transaction(s => { delete s.messages[old.id]; });
   f.advance(MINUTE); const other = f.sync(); await f.send(other);
   const read = await f.bridge.inboxRead(friday);
-  assert.deepEqual([ids(read.syncBatches), read.syncBatchesInactive], [[[other.id]], [damaged]]);
-  await assert.rejects(f.bridge.read(friday, { messageId: damaged }), { message: 'sync_batch_item_missing' });
-  const { claimId } = await f.bridge.claim(friday, { messageId: damaged });
-  await assert.rejects(f.bridge.complete(friday, { messageId: damaged, claimId, hostedEventId: null, hostedTurnId: null }), { message: 'sync_batch_item_missing' });
+  assert.deepEqual(ids(read.syncBatches), [[survivor.id, other.id]]);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, read.syncBatches);
+  assert.ok(f.snapshot().messages[damaged]!.syncBatch!.reclaimedAt);
+  await assert.rejects(f.bridge.claim(friday, { messageId: damaged }), /sync_batch_item_missing/);
+  await assert.rejects(f.bridge.complete(friday, { messageId: damaged, claimId: stale.claimId, hostedEventId: null, hostedTurnId: null }), /receipt_claim_required/);
   assert.equal(f.snapshot().messages[damaged]!.syncBatch!.ackedAt, undefined);
   assert.ok((await f.receive(read.syncBatches[0]!.messageId)).ackMessageId);
-  assert.equal((await f.bridge.inboxRead(friday)).syncBatchesInactive?.[0], damaged);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.equal(f.snapshot().receipts[survivor.id]?.state, 'complete');
+  assert.equal(f.snapshot().receipts[old.id], undefined);
 });
 test('carrier claim: a presented attached batch later missing an item is inactive and never held; its intact sibling completes', async () => {
-  const f = await fixture(), a = f.sync(); await f.send(a);
+  const f = await fixture({ legacyCarriers: true }), a = f.sync(); await f.send(a);
   const carrier = f.message('jarvis', { kind: 'message' }); await f.send(carrier);
   const b1 = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches![0]!.messageId;
   f.advance(MINUTE); const d = f.sync(); await f.send(d);
@@ -3045,4 +3032,68 @@ test('a superseded item is kept while its batch is stored, so a carrier presenti
   const carrier = f.message(); await f.send(carrier);
   await f.store.transaction(s => { s.messages[carrier.id]!.syncBatchIds = [old]; });
   assert.deepEqual((await f.bridge.read(friday, { messageId: carrier.id })).syncBatches!.map(b => b.messageId), [old]);
+});
+
+test('a failed source commit leaves neither sender success, delivery job nor outbox entry', async () => {
+  let fail = true;
+  const f = await fixture({ wrapStore: inner => ({ transaction: fn => inner.transaction(s => {
+    const result = fn(s);
+    if (fail && Object.keys(s.senderOutbox ?? {}).length) throw Error('commit failed');
+    return result;
+  }) }) });
+  const m = f.message();
+  await assert.rejects(f.send(m), /commit failed/);
+  const s = f.snapshot();
+  assert.ok(!s.senderOutbox?.[m.id] && !s.messages[m.id] && !jobsFor(s, m.id).length);
+  fail = false;
+  assert.equal((await f.send(m)).duplicate, false);
+  assert.equal(f.snapshot().senderOutbox![m.id]!.hash, f.snapshot().messages[m.id]!.hash);
+});
+
+for (const from of ['jarvis', 'friday']) test('urgent receipt retry survives repeated missing ACKs and stops after completion from ' + from, async () => {
+  const f = await fixture(), m = f.message(from, { class: 'wake' }), { jobIds } = await f.send(m);
+  const observed: { eventId: string; messageId: string }[] = [], worker = recoveryWorker(f, observed);
+  const status = () => f.bridge.status(f.principal(from), { messageId: m.id });
+  await worker.run(jobIds[0]!);
+  assert.equal((await status()).deliveryState, 'queued');
+  for (let i = 1; i <= 7; i++) {
+    f.advance(MINUTE);
+    assert.equal((await status()).needsAttention, true);
+    await Promise.all([f.bridge.flushSync(), f.bridge.flushSync()]);
+    assert.equal((await status()).retryCount, i);
+    const jobs = jobsFor(f.snapshot(), m.id);
+    assert.equal(jobs.length, 2);
+    const retry = jobs.find(j => j.urgentRecovery)!;
+    await worker.run(retry.id); await worker.run(retry.id);
+    await f.bridge.markSyncDispatched([m.id]);
+    assert.ok((await status()).unacknowledged);
+    assert.equal(observed.length, i + 1);
+  }
+  assert.equal(new Set(observed.map(r => r.eventId)).size, 8);
+  f.advance(MINUTE - 1);
+  const receiver = f.principal(m.to), claim = await f.bridge.claim(receiver, { messageId: m.id });
+  f.advance(1);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
+  assert.equal((await status()).deliveryState, 'queued');
+  await f.bridge.complete(receiver, { messageId: m.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+  f.advance(10 * MINUTE);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
+  assert.equal((await status()).deliveryState, 'receiver_confirmed');
+  assert.equal(f.snapshot().senderOutbox?.[m.id], undefined);
+});
+
+test('a late tick keeps post-boundary submissions in the following window', async () => {
+  const f = await fixture();
+  const first = f.sync(); await f.send(first);
+  f.set(noon);
+  const second = f.sync('jarvis', { text: 'Next window.' }); await f.send(second);
+  f.advance(5 * MINUTE);
+  const batch = (await f.bridge.flushSync()).dispatch[0]!;
+  assert.deepEqual(f.snapshot().messages[batch]!.syncBatch!.itemIds, [first.id]);
+  assert.equal(f.snapshot().messages[second.id]!.sync!.state, 'pending');
+  await f.receive(batch);
+  await f.bridge.markSyncDispatched([batch]);
+  f.set(noon + 2 * HOUR);
+  const later = (await f.bridge.flushSync()).dispatch[0]!;
+  assert.deepEqual(f.snapshot().messages[later]!.syncBatch!.itemIds, [second.id]);
 });

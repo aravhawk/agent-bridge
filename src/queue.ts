@@ -1,8 +1,10 @@
+import { retryUrgent } from './outbox.ts';
+import { messageAccessAllowed } from './access.ts';
 import { QUEUE_TOPIC, QUEUE_REGION } from './release.ts';
 import { dailyMessage, retainMessages, CONTENT_RETENTION_MS } from './messages.ts';
 import { BridgeError } from './policy.ts';
 import { digest } from './events.ts';
-import type { Job, JsonObject, Millis, Store } from './types.ts';
+import type { Job, JsonObject, Millis, PolicyIds, Store } from './types.ts';
 
 /** The publish side of the Vercel Queue client this adapter uses. */
 export interface QueueSendOptions { region: string; delaySeconds: number; retentionSeconds: number; idempotencyKey: string }
@@ -14,7 +16,7 @@ export interface QueueMetadata {
 }
 export interface JobRunner { run(jobId: string): Promise<unknown> }
 export interface QueueAdapterOptions {
-  client: QueueClient; store: Store; worker: JobRunner; enabled?: boolean; maintenanceEnabled?: boolean; clock?: () => Millis;
+  policyIds?: PolicyIds; client: QueueClient; store: Store; worker: JobRunner; enabled?: boolean; maintenanceEnabled?: boolean; clock?: () => Millis;
 }
 /** A queue payload: one work key (and optionally recoveryUntil); untrusted until checked. */
 export type QueuePayload = Record<string, unknown> & { recoveryUntil?: unknown; jobId?: string | undefined };
@@ -29,7 +31,7 @@ class RetryJob extends Error {
   constructor(afterSeconds: number, recoverable = true) { super('bridge_job_pending'); this.afterSeconds = afterSeconds; this.recoverable = recoverable; }
 }
 const recoveryBudgetMs = 3600000, handoffAt = 18;
-export function createQueueAdapter({ client, store, worker, enabled = false, maintenanceEnabled = false, clock = Date.now }: QueueAdapterOptions) {
+export function createQueueAdapter({ client, policyIds, store, worker, enabled = false, maintenanceEnabled = false, clock = Date.now }: QueueAdapterOptions) {
   const gate = () => { if (!enabled) throw new BridgeError('queue_not_enabled', 503); };
   async function publish(payload: JsonObject, key: string, delaySeconds = 1): Promise<void> {
     await client.send(TOPIC, payload, { region: QUEUE_REGION, delaySeconds,
@@ -111,6 +113,7 @@ export function createQueueAdapter({ client, store, worker, enabled = false, mai
           const ids = await store.transaction(state => {
             const id = workKey === 'dispatchMessageId' ? message[workKey] as string : state.receipts[message[workKey as string] as string]?.ackMessageId;
             const saved = state.messages[id as string];
+            if (policyIds && saved && workKey === 'dispatchMessageId') retryUrgent(state, saved.envelope.id, clock(), policyIds);
             return dailyMessage(saved?.envelope) ? saved!.jobIds : null;
           });
           if (!ids) throw new RetryJob(5, false); // An absent commit must not spawn continuations.
@@ -120,6 +123,18 @@ export function createQueueAdapter({ client, store, worker, enabled = false, mai
           const pending = await store.transaction(state => ids.map(id => state.jobs[id]).filter(job => job && !['accepted', 'dead'].includes(job.state)));
           if (pending.length) throw new RetryJob(Math.max(1, Math.min(300,
             Math.ceil((Math.min(...pending.map(job => Math.max(job!.dueAt, job!.leaseUntil || 0))) - clock()) / 1000)))); // filtered to present jobs
+          if (policyIds && workKey === 'dispatchMessageId') {
+            const id = message[workKey] as string;
+            const next = await store.transaction(state => {
+              const now = clock(), m = state.messages[id], retry = state.senderOutbox?.[id]?.urgent, r = state.receipts[id];
+              if (!retry || r?.state === 'complete' || !messageAccessAllowed(state, m, policyIds, now)) return;
+              // If there is no destination yet, keep checking on the next
+              // minute. An active claim gets its entire lease.
+              const when = Math.max(retry.nextAt > now ? retry.nextAt : now + 60000, r?.leaseUntil ?? 0);
+              return when < m.authorization.expiresAt ? when : undefined;
+            });
+            if (next) await publish({ dispatchMessageId: id }, `urgent:${id}:${next}`, Math.max(1, Math.ceil((next - clock()) / 1000)));
+          }
           return;
         }
         // Only an identifier and optional deadline come through the queue.

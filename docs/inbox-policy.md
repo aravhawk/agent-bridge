@@ -66,28 +66,21 @@ one ACK covering all its items. An ACK says the receiver handled the received
 data; it does not mean any requested task is done. See
 [configuration](configuration.md#wakesync-delivery-classes-default-off).
 
-**DIGEST (opt-in per message).** A sender may label a pure FYI that can wait
-for the recipient's next scheduled report `class: "digest"` (up to 24 h
-lifetime). It is never a default: an unlabeled message is WAKE, and a sender
-that is unsure must choose WAKE. A digest item never wakes the recipient on
-its own. It is queued like SYNC data and reaches the recipient by whichever
-comes first: the recipient's own `bridge_inbox_read` at its scheduled report
-runs, a batch or WAKE that is delivered anyway, the digest flush at the
-`BRIDGE_DIGEST_FLUSH_TIMES` Chicago times (default 07:30 and 19:30), an
-expiring flush, or the even-hour flush once the store holds 80+ live messages.
-The server promotes digest to WAKE when `effectiveAt`, `dueAt` or `expiresAt`
-falls before the next digest time plus 30 minutes, and a `handoff_request` is
-always WAKE. A batch holding only digest items gets no receipt-recovery
-wakes: it stays outstanding for `bridge_inbox_read` (and the 12-hour reclaim
-path).
+**DIGEST (opt-in per message).** Digest data (up to 24 hours) shares the
+fixed two-hour Chicago schedule with SYNC. The same 2 h 30 min promotion
+rule applies. Attachments on digest items require WAKE. Immediate messages
+leave new routine data queued until the next boundary.
 
 ### Flagged receiver contract
 
-Batch-aware receivers handle **native events**: no polling or mandatory
-start-of-turn inbox reads. The one scheduled read is for digest data: a
-receiver that accepts `digest` items calls `bridge_inbox_read` at the start of
-its own scheduled report runs (for example 8 AM and 8 PM) and handles what it
-returns; that is a bounded, twice-daily read, not a poll. Existing signed scheduler ticks reconcile receipts
+Use native events. Each original message ID needs a durable work record
+that survives a crash between processing and ACK. Commit that record and the
+effect in one transaction or use the original ID as an idempotency key at a
+destination that durably enforces it. Reuse the saved result on redelivery,
+including when the batch ID changes. If the effect is uncertain, reconcile
+it before completing the receipt. A claim alone cannot prevent duplicate work.
+
+Existing signed scheduler ticks reconcile receipts
 server-side as well as the durable outbox. A live, nonempty, unacknowledged
 batch can receive up to four recovery generations after 5, 10, 20 and 40
 minutes, subject to tick availability, authorization, settled delivery jobs,
@@ -203,10 +196,8 @@ handled through that batch, and a queued one is re-sent on the next run
    is refused at completion (`sync_batch_authorization_inactive`, nothing
    committed). An ACK is terminal: handle it quietly; it never carries SYNC
    data and completing it creates nothing.
-5. **Recovery and scheduled digest reads.** `bridge_inbox_read` is an
-   operator-directed recovery tool and, for receivers that accept `digest`
-   items, the read at the start of their own scheduled report runs. It is never
-   a polling loop or a per-turn requirement. It returns
+5. **Recovery.** Use `bridge_inbox_read` for explicit recovery. It can
+   collect queued data early. Never poll or read on every turn. It returns
    outstanding batches, including ones whose earlier response was lost. Apply
    the same read/claim/handle/complete order to each batch's `messageId`; stop
    quietly if already completed or held elsewhere. A direct completion may

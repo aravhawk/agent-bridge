@@ -64,7 +64,7 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
   const options: RuntimeOptions = { env, Pool: Pool as unknown as RuntimePoolConstructor, taskData: taskData as TaskRuntimeOptions | undefined, clock, keyResolver: publicKey,
     queueClient: { async send(topic: string, payload: JsonObject, options: QueueSendOptions) {
       assert.equal(topic, TOPIC);
-      if (payload.dispatchMessageId) assert.equal(document.messages[payload.dispatchMessageId as string], undefined, 'native prearm precedes content');
+      if (payload.dispatchMessageId && !options.idempotencyKey.startsWith('urgent:')) assert.equal(document.messages[payload.dispatchMessageId as string], undefined, 'native prearm precedes content');
       sends.push({ payload, options });
     }, handleCallback: (handler: unknown) => handler } as unknown as RuntimeQueueClient, // Returns the consumer itself.
     transportFactory: () => async (url: string, request: TransportRequest): Promise<TransportResponse> => {

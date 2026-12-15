@@ -33,6 +33,14 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/baseline" 0e2dfb060bbea8c3df25cef2e0ff5d4e85d4e02d
           (cd "$RUNNER_TEMP/baseline" && npm ci --ignore-scripts --no-audit --no-fund && node scripts/build-cloudflare.ts)
+          git worktree add --detach "$RUNNER_TEMP/main-reference" d913e93bf7c991cd6dabc3cc4df3177f77e5c87c
+          (cd "$RUNNER_TEMP/main-reference" && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:cloudflare)
+          # Same Worker dependencies as the baseline. Verify all three bundle
+          # hashes in the test before running any comparisons.
+          git worktree add --detach "$RUNNER_TEMP/recovery" a35763b92566173cf67b6e6b150cd68e581f88de
+          cp -R "$RUNNER_TEMP/baseline/node_modules" "$RUNNER_TEMP/recovery/"
+          (cd "$RUNNER_TEMP/recovery" && node scripts/build-cloudflare.ts)
+          export BRIDGE_MAIN_DIR="$RUNNER_TEMP/main-reference" BRIDGE_RECOVERY_DIR="$RUNNER_TEMP/recovery"
           BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" node --test test/worker-rollback.test.ts test/worker-recovery-identity.test.ts
       - run: pnpm audit --audit-level moderate
       - run: python3 scripts/audit_repo.py

@@ -115,7 +115,7 @@ test('daily receipt commits exactly one correlated ACK, and ACK completion is te
   await assert.rejects(f.bridge.sendMessage(friday, ack), /use_receipt_complete_for_ack/);
 });
 
-test('retention deletes daily content/jobs/receipts but keeps replay tombstones and legacy/subscription/denial state', async () => {
+test('retention clears recipient access but preserves the unacknowledged sender copy across cleanup and restart', async () => {
   const f = await readyFixture(), m = f.message(); await f.bridge.sendMessage(jarvis, m);
   await f.store.transaction(s => { s.messages.legacy = { envelope: { kind: 'probe' } } as StoredMessage; s.subscriptions.keep = { sealed: 'ciphertext' } as Subscription; s.resourceDenials = { keep: { status: 'denied' } as ResourceDenial }; }); // Minimal unrelated records.
   f.advance(CONTENT_RETENTION_MS);
@@ -126,7 +126,12 @@ test('retention deletes daily content/jobs/receipts but keeps replay tombstones 
   f.advance(IDEMPOTENCY_RETENTION_MS);
   await f.store.transaction(s => retainMessages(s, f.clock()));
   assert.equal(f.store.snapshot().messageIds![m.id], undefined);
-  await assert.rejects(f.bridge.sendMessage(jarvis, m), /invalid_message_lifetime/);
+  assert.equal(f.store.snapshot().senderOutbox![m.id]!.envelope.text, m.text);
+  const restarted = new Bridge({ store: new MemoryStore(f.store.snapshot()), dailyEnabled: true, clock: f.clock });
+  assert.equal((await restarted.status(jarvis, { messageId: m.id })).deliveryState, 'expired_unacknowledged');
+  await assert.rejects(restarted.read(friday, { messageId: m.id }), /message_not_found/);
+  assert.equal((await restarted.sendMessage(jarvis, m)).duplicate, true);
+  await assert.rejects(restarted.sendMessage(jarvis, { ...m, text: 'changed' }), /message_id_conflict/);
 });
 
 test('daily live-capacity backpressure preserves pending messages and reserves room for atomic ACKs', async () => {

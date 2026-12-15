@@ -200,7 +200,7 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   text:'Synthetic dependency-free FYI',sentAt:new Date(start).toISOString(),expiresAt:new Date(start+6*3600000).toISOString()});
  const publications:{payload:QueuePayload;options:unknown}[]=[];const notifications:{messageId:string;headers:Record<string,string>}[]=[];
  const fakeBlob=createFakeBlob({storeId:environment.BLOB_STORE_ID,clock:Date.now});
- const effects=createEffectHandler({blob:config=>createBlobProvider({config,sdk:fakeBlob.sdk as unknown as BlobSdk}),key:effectKey,env:environment,queue:{send:async(_topic,payload,options)=>{publications.push({payload,options});}},
+ const effects=createEffectHandler({blob:config=>createBlobProvider({config,sdk:fakeBlob.sdk as unknown as BlobSdk}),key:effectKey,env:environment,queue:{send:async(_topic,payload,options)=>{if(!options.idempotencyKey.startsWith('urgent:'))publications.push({payload,options});}},
   transport:async(url,r)=>{if(url==='https://callback.example.test/events')new Webhook(secret).verify(r.body,r.headers);else assert.equal(new Headers(r.headers).get('authorization'),'Bearer fixture-webhook-key');const body=JSON.parse(r.body);notifications.push({messageId:body.data?.messageId||body.messageId,headers:r.headers});return {status:200,body:''};}});
  let unexpected=0;const effectErrors:{status:number;code:unknown}[]=[];
  const outbound:Fetcher=async request=>{
