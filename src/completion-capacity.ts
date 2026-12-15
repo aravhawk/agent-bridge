@@ -27,8 +27,15 @@ const PRESENT = 256; // per item, presentation, retention and reconciliation
 // with five minutes of sender skew can cross two 12h expiries. A native
 // attempt returning to the queue did not consume a batch lifetime.
 const cuts = (remaining: number) => 2 ** (remaining + 1) - 1;
-const lapsesOf = (s: SyncInfo) => Math.max(0, (s.redeliveries ?? 0) - Number(!!s.nativeFailed));
 const REQUEUE = 1024; // queue key, redelivery count and batch links
+// A full cut need not empty ANY window. It pays for its carrier plus
+// both possible survivor groups after expiry (one or zero lapses left).
+// Every original spends one equal share, regardless of its age. Carry
+// the unused shares with survivors, including while they are batched.
+const fullCutCarriers = 1 + cuts(1) + cuts(0);
+const queueBudget = (carrier: number, remaining: number) =>
+  (remaining + 1) * (REQUEUE + Math.ceil(fullCutCarriers * carrier / MAX_SYNC_ITEMS));
+const lapsesOf = (s: SyncInfo) => Math.max(0, (s.redeliveries ?? 0) - Number(!!s.nativeFailed));
 
 // Recompute under the existing writer lock, including work admitted by older
 // versions. No counters to migrate, double-release on retry, or lose on restart.
@@ -96,7 +103,7 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
           // Requeue preserves nativeFailed. Like the pending queue below,
           // never charge a second native dispatch for these originals.
           if (!original.sync.nativeFailed) reserve += native;
-          reserve += (remaining + 1) * REQUEUE + 384 + Math.ceil(budget / MAX_SYNC_ITEMS);
+          reserve += queueBudget(carrier, remaining) + 384;
         }
       }
       reserve += completion + BATCH + (unclaimed ? CLAIM : 0) +
@@ -125,7 +132,7 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
         const remaining = Math.max(0, 2 - lapses);
         const budget = carrier * cuts(remaining);
         if (!windows.has(key)) { windows.add(key); reserve += budget; }
-        reserve += ITEM + PRESENT + (remaining + 1) * REQUEUE + Math.ceil(budget / MAX_SYNC_ITEMS);
+        reserve += ITEM + PRESENT + queueBudget(carrier, remaining);
       }
       if (!viaNative && !sync.nativeFailed) reserve += native;
     }

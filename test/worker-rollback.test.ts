@@ -536,7 +536,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), '081e285c99bb3382c06bfb29d8ea636ffcd569ea0f5bd82b60e93db1e7be4e7c');
+  if (guarded) assert.equal(sha256(guarded), 'e5ecbc2fe48b05d39e13c75894fdf0e0e28114cbadbc099cc885a86479fd1743');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -981,7 +981,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   // All swaps reopen one persisted Durable Object. Never import a clean
   // snapshot across a release/rollback boundary.
-  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention') => {
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed') => {
     reset();
     let dir = await mkdtemp(join(tmpdir(), 'bridge-capacity-'));
     const swap = async (script: string, ms: number) => {
@@ -992,7 +992,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     const pressure = mode === 'pressure' || mode === 'legacy';
     const urgent = mode === 'urgent' || pressure;
     const ids: string[] = [], drafts: Out[] = [];
-    const count = pressure ? 6 : urgent ? 105 : mode === 'retention' ? 100 : 101;
+    const count = mode === 'mixed' ? 102 : pressure ? 6 : urgent ? 105 : mode === 'retention' ? 100 : 101;
     const install = async (initial: BridgeState, free: number) => {
       initial.padding = '';
       initial.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(JSON.stringify(initial)));
@@ -1060,8 +1060,9 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const id = randomUUID();
       const draft = { protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'jarvis', to: 'friday',
         kind: 'status', route: 'inbox', text: pressure && i ? 'a'.repeat(4096) : 'Qualification ' + i,
-        sentAt: iso(now()), expiresAt: iso(urgent ? now() + HOUR : boundary + (mode === 'retention' ? 13 * HOUR : mode === 'live' ? 5 * HOUR : 30000)),
-        class: urgent ? 'wake' : mode === 'retention' ? 'digest' : 'sync' };
+        sentAt: iso(now()), expiresAt: iso(mode === 'mixed' ? boundary + (i < 98 ? 0 : 12 * HOUR) + 3 * MINUTE
+          : urgent ? now() + HOUR : boundary + (mode === 'retention' ? 13 * HOUR : mode === 'live' ? 5 * HOUR : 30000)),
+        class: urgent ? 'wake' : mode === 'retention' || mode === 'mixed' ? 'digest' : 'sync' };
       const send = await call('jarvis', 'bridge_message_send', draft);
       if (pressure && send.error) {
         assert.equal(send.error, 'bridge_store_capacity_reached');
@@ -1084,6 +1085,35 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     const admitted = await state();
     assert.equal(Object.keys(admitted.senderOutbox!).length, ids.length);
     assert.ok(ids.every(id => admitted.messages[id] && !admitted.receipts[id]));
+    if (mode === 'mixed') {
+      // Project a pre-cut queue with 98 twice-expired originals followed by
+      // two pairs of once-expired and fresh digests. Both younger windows
+      // survive the full cut. Run each bundle first at zero spare bytes.
+      await drain();
+      ids.forEach((id, i) => {
+        const m = admitted.messages[id]!;
+        m.storedAt = boundary - (i < 98 ? 24 : 12) * HOUR - 1000 + i;
+        Object.assign(m.sync!, { queuedAt: m.storedAt, nativeFailed: true, redeliveries: i < 98 ? 3 : i % 2 ? 1 : 2 });
+      });
+      for (const [first, second] of [[newScript, rollback], [rollback, newScript]] as const) {
+        reset();
+        dir = await mkdtemp(join(tmpdir(), 'bridge-mixed-pressure-'));
+        await swap(first, boundary);
+        await install(structuredClone(admitted), completionReserve(admitted));
+        await tick(randomUUID());
+        const s = await state();
+        assert.deepEqual(s.messages[notified[0]!.messageId]!.syncBatch!.itemIds, ids.slice(0, 100));
+        assert.equal(Object.keys(s.syncQueues!.friday!.pending).length, 2);
+        assert.ok(ids.every(id => !s.receipts[id] && s.senderOutbox?.[id]));
+        await swap(second, boundary + 1); await handleWakes();
+        await swap(first, boundary + 2 * HOUR); await tick(randomUUID()); await handleWakes();
+        const end = await state();
+        assert.equal(handled.size, ids.length); assert.equal(duplicateEffects, 0);
+        assert.ok(ids.every(id => end.receipts[id]?.state === 'complete' && end.receipts[id]?.batchAckMessageId));
+        console.log('Worker mixed', first === rollback ? 'fallback' : 'candidate', '102/102 confirmed, no duplicate work');
+      }
+      return;
+    }
     if (mode === 'retention') {
       await drain(); await swap(newScript, boundary); await tick(randomUUID());
       const carrier = notified[0]!.messageId;
@@ -1245,7 +1275,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
-      for (const mode of ['retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
+      for (const mode of ['mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);

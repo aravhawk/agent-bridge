@@ -837,6 +837,48 @@ test('a mixed full cut funds digest expiry even when both lanes still have pendi
   assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 2);
 });
 
+test('mixed full cuts pay for every survivor group without borrowing from pending windows', async t => {
+  const policies = { jarvis: policy, friday: policy }, hour = 3600000;
+  const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
+  for (const paths of [1, 5]) {
+    const z = await durableFixture(paths); t.after(() => z.db.close());
+    const from = paths === 1 ? 'jarvis' : 'friday', to = paths === 1 ? 'friday' : 'jarvis';
+    const ids: string[] = [];
+    for (let i = 0; i < 102; i++) {
+      if (i && i % 10 === 0) z.advance(60001);
+      const m = z.message(from, { class: 'digest', text: 'age ' + i, expiresAt: new Date(start + 23 * hour).toISOString() });
+      await z.bridge.sendMessage(paths === 1 ? jarvis : friday, m);
+      ids.push(m.id);
+    }
+    // Project the pending queue after a failed native attempt and zero,
+    // one or two carrier expiries. Sender skew leaves even the oldest live.
+    // Leave one of each younger cohort behind so neither window pays out.
+    const now = z.clock();
+    for (const [old, middle] of [[99, 0], [98, 1], [49, 50], [0, 99], [0, 100], [0, 0]] as const) {
+      const s = z.snap();
+      ids.forEach((id, i) => {
+        const m = s.messages[id]!;
+        const lapses = i < old ? 2 : i < old + middle || i === 100 ? 1 : 0;
+        m.storedAt = now - (lapses === 2 ? 24 : 12) * hour - 1000 + i;
+        m.sync!.queuedAt = m.storedAt;
+        Object.assign(m.sync!, { nativeFailed: true, redeliveries: lapses + 1 });
+        m.envelope.expiresAt = new Date(m.storedAt + 24 * hour + 240000).toISOString();
+      });
+      const before = charge(s);
+      assert.ok(before <= MAX_STATE_BYTES);
+      const cut = cutBatch(s, to, now, { reason: 'flush', policyIds: policies, deliver: true })!;
+      assert.deepEqual(cut.syncBatch.itemIds, ids.slice(0, 100));
+      assert.equal(Object.keys(s.syncQueues![to]!.pending).length, 2);
+      const after = charge(s);
+      assert.ok(after <= before, JSON.stringify({ paths, old, middle, before, after }));
+      reconcileSync(s, to, policies, now + 12 * hour + 1);
+      assert.ok(charge(s) <= after);
+      assert.equal(Object.keys(s.syncQueues![to]!.pending).length, ids.length - old);
+      assert.ok(ids.every(id => s.senderOutbox?.[id] && !s.receipts[id]));
+    }
+  }
+});
+
 test('rollback uses the funded batch when independent native failures would exceed capacity', async t => {
   const z = await durableFixture(5); t.after(() => z.db.close());
   const ids: string[] = [];
