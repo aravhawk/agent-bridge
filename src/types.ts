@@ -136,7 +136,7 @@ export interface SyncInfo {
   nativeFailed?: boolean;
   /** Earliest live presentation, preserved when an unacknowledged batch is reclaimed. */
   livePresentedAt?: Millis;
-  /** 'digest': due only at the digest schedule, under pressure or when expiring (it still rides any other wake). */
+  /** Original digest classification. Both lanes use the two-hour window. */
   lane?: 'digest';
 }
 export interface SyncBatchOutcome {
@@ -152,7 +152,12 @@ export interface SyncBatch {
   createdAt: Millis;
   trigger?: string;
   lateItemIds?: string[];
+  /** Set when a claim holds the batch (shown = claimed); a read only offers it. */
   presentedAt?: Millis;
+  /** Latest read that returned the full items; a claim needs it (or presentedAt). */
+  offeredAt?: Millis;
+  /** Original retention deadlines while an outstanding batch can straddle a rollback. */
+  rollbackRetention?: Record<string, Millis>;
   ackedAt?: Millis;
   reclaimedAt?: Millis;
   rehomedTo?: string;
@@ -164,6 +169,7 @@ export interface SyncBatch {
   recovery?: { generation: number; reservedAt: Millis; nextAt: Millis };
 }
 export interface StoredMessage {
+  reconciliation?: 'urgent' | 'batch';
   envelope: Envelope;
   hash: string;
   storedAt: Millis;
@@ -179,7 +185,11 @@ export interface StoredMessage {
   /** Durable admission sequence (sync.ts stampAdmission). */
   syncSeq?: number;
 }
-export interface MessageIdEntry { hash: string; kind: string; until: Millis }
+export interface MessageIdEntry {
+  hash: string; kind: string; until: Millis;
+  /** Sender-only evidence survives envelope cleanup until replay retention ends. */
+  confirmation?: { sender: Role; ackId: string; batch: boolean; at: Millis };
+}
 
 // --- Receipts and jobs ---------------------------------------------------------
 export interface Receipt {
@@ -208,6 +218,8 @@ export interface Job {
   eventId: string;
   /** Additive native-event identity; never rewrites an original delivery job. */
   syncRecoveryGeneration?: number;
+  urgentRecovery?: true;
+  beforeDispatch?: true;
   body: string;
   state: JobState;
   attempts: number;
@@ -335,6 +347,8 @@ export interface SyncQueue {
   lastFlushBoundary?: Millis; flushDay?: string; flushCount?: number;
   /** Latest digest schedule time whose queued digest items were flushed (sync.ts). */
   lastDigestFlush?: Millis;
+  /** An item ended (expired) since the last flush decision: it still counts as due once. */
+  endedAt?: Millis;
   /** Batch/native message IDs flushed but not yet published to the queue. */
   undispatched?: string[];
 }
@@ -345,6 +359,12 @@ export interface BridgeState {
   jobs: Record<string, Job>;
   receipts: Record<string, Receipt>;
   messageIds?: Record<string, MessageIdEntry>;
+  /** Original IDs only. No content or permission to execute legacy work. */
+  legacyUnresolved?: Record<string, { expiresAt: string; recoveryState: 'needs_reconciliation' | 'expired_unacknowledged' }>;
+  /** Durable sender copy until correlated ACK. Never grants receiver access. */
+  senderOutbox?: Record<string, { envelope: DailyEnvelope; hash: string; urgent?: { generation: number; nextAt: Millis; retainUntil: Millis } }>;
+  /** Unconfirmed terminal copies do not occupy live delivery slots. */
+  senderArchive?: Record<string, { envelope: DailyEnvelope; hash: string; reconciliation?: 'urgent' | 'batch'; supersededBy?: string }>;
   messagePreparations?: Record<string, { hash: string; until: Millis }>;
   probeAdmissions?: Record<Role, Millis[]>;
   resourceDenials?: Record<string, ResourceDenial>;

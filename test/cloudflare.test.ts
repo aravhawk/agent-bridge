@@ -200,7 +200,7 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   text:'Synthetic dependency-free FYI',sentAt:new Date(start).toISOString(),expiresAt:new Date(start+6*3600000).toISOString()});
  const publications:{payload:QueuePayload;options:unknown}[]=[];const notifications:{messageId:string;headers:Record<string,string>}[]=[];
  const fakeBlob=createFakeBlob({storeId:environment.BLOB_STORE_ID,clock:Date.now});
- const effects=createEffectHandler({blob:config=>createBlobProvider({config,sdk:fakeBlob.sdk as unknown as BlobSdk}),key:effectKey,env:environment,queue:{send:async(_topic,payload,options)=>{publications.push({payload,options});}},
+ const effects=createEffectHandler({blob:config=>createBlobProvider({config,sdk:fakeBlob.sdk as unknown as BlobSdk}),key:effectKey,env:environment,queue:{send:async(_topic,payload,options)=>{if(!options.idempotencyKey.startsWith('urgent:'))publications.push({payload,options});}},
   transport:async(url,r)=>{if(url==='https://callback.example.test/events')new Webhook(secret).verify(r.body,r.headers);else assert.equal(new Headers(r.headers).get('authorization'),'Bearer fixture-webhook-key');const body=JSON.parse(r.body);notifications.push({messageId:body.data?.messageId||body.messageId,headers:r.headers});return {status:200,body:''};}});
  let unexpected=0;const effectErrors:{status:number;code:unknown}[]=[];
  const outbound:Fetcher=async request=>{
@@ -243,8 +243,9 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   await drain();assert.equal(notifications.length,2);
   const ack=await rpc('jarvis','bridge_receipt_claim',{messageId:replay.ackMessageId});
   const end=await rpc('jarvis','bridge_receipt_complete',{messageId:replay.ackMessageId,claimId:ack.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(end.ackMessageId,null);await drain();assert.equal(notifications.length,2);
-  const wakeId=randomUUID();const draft={protocol:MESSAGE_PROTOCOL,id:wakeId,from:'jarvis',to:'friday',kind:'message',class:'wake',route:'inbox',threadId,
-   text:'Synthetic urgent workflow data',sentAt:new Date().toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString()};
+  // One clock read per lifetime: two reads could make it 1h + 1ms (invalid_message_lifetime).
+  const sent=Date.now(),wakeId=randomUUID();const draft={protocol:MESSAGE_PROTOCOL,id:wakeId,from:'jarvis',to:'friday',kind:'message',class:'wake',route:'inbox',threadId,
+   text:'Synthetic urgent workflow data',sentAt:new Date(sent).toISOString(),expiresAt:new Date(sent+3600000).toISOString()};
   await rpc('jarvis','bridge_message_send',draft);await rpc('jarvis','bridge_message_send',draft);await drain();assert.equal(notifications.length,3);assert.equal(notifications[2]!.messageId,wakeId);
   const claims=await Promise.all([rpc('friday','bridge_receipt_claim',{messageId:wakeId},true),rpc('friday','bridge_receipt_claim',{messageId:wakeId},true)]);
   assert.equal(claims.filter(c=>c.claimId).length,1,'one receipt holder');assert.equal(claims.find(c=>c.error)?.error,'receipt_busy');
@@ -259,7 +260,7 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   assert.equal(grant.size,bytes.length);assert.equal(grant.sha256,hash);assert.equal(grant.download.headers.range,'bytes=1-'+(bytes.length-1));
   assert.equal(fakeBlob.calls.some(c=>c.op==='del'),false);
   const command={operation:'create',taskId:randomUUID(),commandId:randomUUID(),sequence:1,assignee:'friday',description:'Synthetic local task data',deadline:Date.now()+86400000};
-  const notice={messageId:randomUUID(),sentAt:new Date().toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString()};
+  const noticeAt=Date.now(),notice={messageId:randomUUID(),sentAt:new Date(noticeAt).toISOString(),expiresAt:new Date(noticeAt+3600000).toISOString()};
   await rpc('jarvis','bridge_task_command',{command,notice});await rpc('jarvis','bridge_task_command',{command,notice});
   const task=await rpc('jarvis','bridge_task_get',{taskId:command.taskId,commandId:command.commandId}) as unknown as TaskToolOutput;
   assert.equal(task.caller!.nextSequence,2);assert.equal(task.caller!.command!.status,'committed');
@@ -274,7 +275,7 @@ test('Cloudflare SQLite/reference parity: expired claims, truthful batch outcome
  const at=Date.UTC(2026,10,16,15,30), policy='c'.repeat(64);
  const who=(role:string):VerifiedPrincipal=>({role,scopes:Object.values(SCOPES[role]!),principalKey:(role==='jarvis'?'a':'b').repeat(64),[VERIFIED_AUTHORIZATION]:{policyId:policy,expiresAt:at+86400000}});
  async function story(store:Store){
-  let now=at;const bridge=new Bridge({store,clock:()=>now,dailyEnabled:true,messagePolicyIds:{jarvis:policy,friday:policy},wakeSync:()=>['jarvis','friday']});
+  let now=at,grant:string|undefined;const bridge=new Bridge({store,clock:()=>now,dailyEnabled:true,messagePolicyIds:{jarvis:policy,friday:policy},wakeSync:()=>['jarvis','friday'],receiptReconciliation:()=>grant});
   const events=new NativeEvents({store,clock:()=>now,policyId:policy,enabled:true,protector:createProtector(storageKey),transport:async(_u,r)=>({status:200,body:JSON.stringify({challenge:JSON.parse(r.body).challenge})})});
   await events.subscribe(who('jarvis'),{name:EVENT_NAME,arguments:{recipient:'jarvis'},delivery:{mode:'webhook',url:'https://callback.example.test/events',secret:'whsec_'+randomBytes(32).toString('base64')},ttlMs:null});
   const id=randomUUID(),wake=randomUUID(),thread=randomUUID();
@@ -282,8 +283,10 @@ test('Cloudflare SQLite/reference parity: expired claims, truthful batch outcome
   const queued=await send(id,'sync');const immediate=await send(wake,'wake');assert.equal(queued.delivery,'batched');assert.equal(immediate.delivery,'immediate');
   const wc=await bridge.claim(who('friday'),{messageId:wake});now+=60001;
   await assert.rejects(bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null}));
-  const fresh=await bridge.claim(who('friday'),{messageId:wake});const done=await bridge.complete(who('friday'),{messageId:wake,claimId:fresh.claimId,hostedEventId:null,hostedTurnId:null});
-  const replay=await bridge.complete(who('friday'),{messageId:wake,claimId:fresh.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(replay.ackMessageId,done.ackMessageId);
+  await assert.rejects(bridge.claim(who('friday'),{messageId:wake}),/receipt_reconciliation_required/);
+  grant=JSON.stringify({outcome:'handled',messageId:wake,receiver:'friday',claimId:wc.claimId,originalIds:[wake],from:now,until:now+60000});
+  const done=await bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null});
+  const replay=await bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(replay.ackMessageId,done.ackMessageId);
   const ac=await bridge.claim(who('jarvis'),{messageId:done.ackMessageId});const ack=await bridge.complete(who('jarvis'),{messageId:done.ackMessageId,claimId:ac.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(ack.ackMessageId,null);
   now=at+2*3600000;await bridge.flushSync();
   const state=await store.transaction(s=>s);

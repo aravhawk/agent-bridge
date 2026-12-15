@@ -29,7 +29,8 @@ function fixture() {
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
   const subscription = { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/FIXTURE', secret: 'whsec_' + randomBytes(32).toString('base64') } };
-  const subscribe = (expiresAt = start + 2 * hour) => events.subscribe(who('jarvis', expiresAt), subscription);
+  const subscribe = (expiresAt = start + 2 * hour, url = subscription.delivery.url) =>
+    events.subscribe(who('jarvis', expiresAt), { ...subscription, delivery: { ...subscription.delivery, url } });
   const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: policyIds });
   const message = () => ({ protocol: 'jarvis-friday/1', id: randomUUID(), threadId: randomUUID(),
     from: 'jarvis', to: 'friday', kind: 'message', route: 'inbox', text: 'Local synthetic regression data.',
@@ -49,6 +50,37 @@ function fixture() {
   return { store, protector, bridge, jarvis, friday, who, subscribe, message, complete, clock, queue, metadata, posts, published,
     advance: (ms: number) => { now += ms; }, offline: (value: boolean) => { offline = value; } };
 }
+
+for (const mode of ['serial', 'concurrent', 'claim during preflight']) test(
+  'initial event delivery per subscription and one shared execution claim: ' + mode, async () => {
+    const f = fixture(), second = 'https://callback.example.test/SECOND';
+    await f.subscribe(); await f.subscribe(undefined, second);
+    const m = { ...f.message(), from: 'friday', to: 'jarvis' };
+    const { jobIds } = await f.bridge.sendMessage(f.friday, m);
+    assert.equal(jobIds.length, 2);
+    const calls: string[] = [];
+    const claim = () => f.bridge.claim(f.jarvis, { messageId: m.id });
+    const worker = new DeliveryWorker({ store: f.store, protector: f.protector, clock: f.clock, enabled: true,
+      policyId: policyIds.jarvis, messagePolicyIds: policyIds,
+      accessAllowed: async () => {
+        if (mode === 'claim during preflight' && calls.length) assert.ok((await claim()).claimId);
+        return true;
+      },
+      transport: async url => { calls.push(url); return { status: 202 }; } });
+    if (mode === 'concurrent') await Promise.all(jobIds.map(id => worker.run(id)));
+    else for (const id of jobIds) await worker.run(id);
+    if (mode === 'claim during preflight') assert.equal(calls.length, 1);
+    else {
+      assert.deepEqual(calls.sort(), ['https://callback.example.test/FIXTURE', second]);
+      assert.ok((await claim()).claimId);
+    }
+    const sent = calls.length;
+    f.advance(60_001);
+    for (const id of jobIds) assert.equal((await worker.run(id)).attempted, false);
+    await assert.rejects(claim(), error('receipt_reconciliation_required'));
+    assert.equal(calls.length, sent);
+    assert.equal((await f.bridge.status(f.friday, { messageId: m.id })).deliveryState, 'uncertain');
+  });
 
 test('normal Jarvis callback records HTTP attempts separately from worker attempts and recipient completion', async () => {
   const f = fixture(); await f.subscribe();
@@ -70,17 +102,10 @@ test('normal Jarvis callback records HTTP attempts separately from worker attemp
   assert.equal(status.receiptCompleted, false); assert.equal(status.wakeVerified, false);
   assert.equal((await new DeliveryWorker(options).run(sent.jobIds[0]!)).attempted, false);
   f.advance(1000);
-  assert.equal((await new DeliveryWorker(options).run(sent.jobIds[0]!)).transportAccepted, true);
-  status = await f.bridge.status(f.jarvis, { messageId: m.id });
-  assert.equal(status.deliveries![0]!.transportAttempts, 2);
-  assert.equal(status.deliveries![0]!.attempts, 2);
-  assert.equal(status.deliveries![0]!.lastStatus, 202);
-  assert.equal(status.deliveries![0]!.firstTransportOutcome!.status, 503);
-  assert.equal(status.receiptCompleted, false); assert.equal(status.wakeVerified, false);
-  assert.equal(calls[0]!.body, calls[1]!.body);
-  assert.equal(calls[0]!.headers['webhook-id'], calls[1]!.headers['webhook-id']);
-  await new DeliveryWorker(options).run(sent.jobIds[0]!);
-  assert.equal(calls.length, 2, 'accepted transport is never replayed to chase a missing receipt');
+  assert.equal((await new DeliveryWorker(options).run(sent.jobIds[0]!)).attempted, false);
+  status = await f.bridge.status(f.friday, { messageId: m.id });
+  assert.deepEqual([status.deliveryState, status.reconciliation, status.unacknowledged], ['uncertain', 'urgent', true]);
+  assert.equal(calls.length, 1, '503 is not proof of non-execution');
 });
 
 test('Jarvis callback timeout evidence survives restart, while pre-transport storage failures are not HTTP attempts', async () => {
@@ -111,9 +136,9 @@ test('Jarvis callback timeout evidence survives restart, while pre-transport sto
   const restarted = new MemoryStore(f.store.snapshot());
   await new DeliveryWorker({ ...options, store: restarted }).run(sent.jobIds[0]!);
   const saved = restarted.snapshot().jobs[sent.jobIds[0]!];
-  assert.equal(saved!.state, 'accepted'); assert.equal(saved!.transportAttempts, 2);
+  assert.equal(saved!.state, 'dead'); assert.equal(saved!.transportAttempts, 1);
   assert.deepEqual(saved!.firstTransportOutcome, job!.firstTransportOutcome);
-  assert.equal(saved!.attempts, 3); assert.equal(calls, 2);
+  assert.equal(saved!.attempts, 2); assert.equal(calls, 1);
 });
 
 test('an accepted ACK can expire before hosted handling without retransmission or renewed receipt authority', async () => {
@@ -353,4 +378,111 @@ test('handoff requires SDK identity/deadline metadata and stops when too little 
   f.advance(hour - 60000);
   await assert.rejects(queue.consume(payload, f.metadata(18)), /FIXTURE_DATABASE_OUTAGE/);
   assert.equal(f.published.length, 0); assert.equal(f.posts.length, 0);
+});
+
+for (const fault of ['reset', 'timeout', 'lost response', '200 then crash'] as const) {
+  test('non-idempotent urgent handler commits once and remains visible after ' + fault, async () => {
+    const f = fixture(); await f.subscribe();
+    const effects: string[] = [];
+    const accepted: string[] = [];
+    const handler = async (_url: string, request: TransportRequest) => {
+      const { messageId } = JSON.parse(request.body).data;
+      if (fault === '200 then crash') {
+        accepted.push(messageId);
+        return { status: 200 };
+      }
+      // Deliberately no dedupe or journal. A repeated call repeats the effect.
+      effects.push(messageId);
+      if (fault === 'reset') throw new BridgeError('callback_transport_failed', 503);
+      if (fault === 'timeout') throw new BridgeError('callback_timeout', 503);
+      return undefined;
+    };
+    const options = { clock: f.clock, enabled: true, messagePolicyIds: policyIds, accessAllowed: async () => true,
+      webhookSender: createWebhookSender({ enabled: true, contractVerified: true, endpoint: 'https://receiver.example.test/FIXTURE',
+        secret: 'FIXTURE_ONLY', transport: async (url, req) => {
+          const response = await handler(url, req);
+          if (!response) throw Error('response lost after commit');
+          return response;
+        } }) };
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const m = f.message(); ids.push(m.id);
+      const sent = await f.bridge.sendMessage(f.jarvis, m);
+      const run = await new DeliveryWorker({ ...options, store: f.store }).run(sent.jobIds[0]!);
+      assert.equal(run.transportAccepted, fault === '200 then crash');
+    }
+    const crash = async (messageId: string) => {
+      await f.bridge.read(f.friday, { messageId });
+      assert.ok((await f.bridge.claim(f.friday, { messageId })).claimId);
+      effects.push(messageId);
+      throw Error('crashed before ACK');
+    };
+    for (const id of accepted) await assert.rejects(crash(id), /crashed before ACK/);
+    const store = new MemoryStore(f.store.snapshot());
+    const bridge = new Bridge({ store, dailyEnabled: true, clock: f.clock, messagePolicyIds: policyIds });
+    const queue = createQueueAdapter({ store, worker: new DeliveryWorker({ ...options, store }), policyIds,
+      clock: f.clock, enabled: true, client: { send: async () => assert.fail('must not rearm') } });
+    for (const elapsed of [60000, 5 * 60000, 25 * hour]) {
+      f.advance(elapsed);
+      assert.deepEqual((await bridge.flushSync()).dispatch, []);
+      for (const messageId of ids) {
+        if (elapsed < hour) await queue.consume({ dispatchMessageId: messageId }, f.metadata(1));
+        const r = await bridge.status(f.jarvis, { messageId });
+        assert.deepEqual([r.deliveryState, r.reconciliation, r.unacknowledged, r.needsAttention, r.nextRetryAt,
+          r.receiptCompleted, r.ackMessageId], ['uncertain', 'urgent', true, true, undefined, false, null]);
+      }
+      assert.deepEqual(effects, ids);
+      assert.deepEqual(accepted, fault === '200 then crash' ? ids : []);
+    }
+  });
+}
+
+test('cutover accounts for a second legacy arrival after inventory and before cleanup, without replay', async () => {
+  const f = fixture(); await f.subscribe();
+  const legacy = async () => {
+    const m = f.message();
+    const sent = await f.bridge.sendMessage(f.jarvis, m);
+    await f.store.transaction(s => {
+      s.messages[m.id]!.retainUntil = s.senderOutbox![m.id]!.urgent!.retainUntil;
+      delete s.senderOutbox![m.id]; // An intervening pre-outbox writer.
+      s.jobs[sent.jobIds[0]!]!.state = 'accepted';
+    });
+    return m;
+  };
+  const a = await legacy();
+  await f.bridge.status(f.jarvis, { messageId: a.id });
+  assert.deepEqual(Object.keys(f.store.snapshot().legacyUnresolved!), [a.id]);
+  const done = await legacy();
+  const claim = await f.bridge.claim(f.friday, { messageId: done.id });
+  await f.complete(done.id, claim.claimId);
+  const b = await legacy(); // No scan between this write and the cleanup transaction.
+  f.advance(25 * hour);
+  const store = new MemoryStore(f.store.snapshot());
+  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: policyIds });
+  assert.deepEqual((await bridge.flushSync()).dispatch, []);
+  const s = store.snapshot();
+  assert.deepEqual(s.legacyUnresolved, Object.fromEntries([a, b].map(m => [m.id, {
+    expiresAt: m.expiresAt, recoveryState: 'expired_unacknowledged' }])));
+  for (const m of [a, b]) {
+    assert.equal(s.messages[m.id], undefined);
+    assert.equal(s.messageIds?.[m.id]?.confirmation, undefined);
+  }
+});
+
+test('lease loss after dispatch fences a second consumer even without the HTTP result transaction', async () => {
+  const f = fixture(); await f.subscribe();
+  const m = f.message(), sent = await f.bridge.sendMessage(f.jarvis, m);
+  let effects = 0;
+  const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, leaseMs: 1000,
+    messagePolicyIds: policyIds, accessAllowed: async () => true, webhookSender: async () => {
+      effects++;
+      f.advance(60001);
+      assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
+      assert.equal((await worker.run(sent.jobIds[0]!)).attempted, false);
+      return { status: 200 };
+    } });
+  const result = await worker.run(sent.jobIds[0]!);
+  assert.equal(result.committed, false);
+  const r = await f.bridge.status(f.jarvis, { messageId: m.id });
+  assert.deepEqual([effects, r.deliveryState, r.reconciliation, r.ackMessageId], [1, 'uncertain', 'urgent', null]);
 });

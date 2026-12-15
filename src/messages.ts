@@ -1,6 +1,8 @@
+import { held, holdClaim } from './reconciliation.ts';
+import { settleOutbox } from './outbox.ts';
 import { createHash } from 'node:crypto';
 import { BridgeError, SCOPES } from './policy.ts';
-import { CONFIG, PEER_IDS } from './config.ts';
+import { CONFIG, NAMES, PEER_IDS } from './config.ts';
 import type { BridgeState, DailyEnvelope, DailyKind, Envelope, JsonObject, Millis, Principal, Role, StoredMessage } from './types.ts';
 
 /**
@@ -23,7 +25,7 @@ export const MESSAGE_TTL_MS = 3600000;
 // SYNC data waits for the next even-hour flush (up to three real hours), so a
 // message classified 'sync' may live longer. Every other message keeps one hour.
 export const SYNC_MESSAGE_TTL_MS = 12 * 3600000;
-// A digest item may wait about 12 hours for the next digest time (sync.ts).
+// Digest retains its longer lifetime, on the same two-hour schedule.
 export const DIGEST_MESSAGE_TTL_MS = 24 * 3600000;
 export const CONTENT_RETENTION_MS = 86400000;
 export const IDEMPOTENCY_RETENTION_MS = 7 * 86400000;
@@ -113,18 +115,61 @@ export const SYNC_HOLD_MS = 6 * 86400000;
 function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   if (!(m.storedAt + SYNC_HOLD_MS > now)) return false;
   if (m.sync?.state === 'pending') return true;
-  // Ended (expired or superseded) after delivery in a batch: kept while that
-  // batch is stored, so a carrier still presenting it never finds an item missing.
-  if ((m.sync?.state === 'expired' || m.sync?.state === 'superseded') && m.sync.batchId) return !!state.messages[m.sync.batchId];
   // Re-sent natively after a rollback: held until completed or recovered.
   if (m.sync?.state === 'delivered' && m.sync.via === 'native') return state.receipts[m.envelope.id]?.state !== 'complete';
   const batch = m.syncBatch ? m : m.sync?.state === 'delivered' && m.sync.batchId ? state.messages[m.sync.batchId] : null;
   return !!batch?.syncBatch && !batch.syncBatch.ackedAt && !batch.syncBatch.reclaimedAt;
 }
+// Raises a message's persisted retention, never past its SYNC hold, so never
+// past its replay tombstone and never renewed by repeated cuts. Every Worker
+// version honors retainUntil, so a rollback keeps the bound too.
+export function retainAtLeast(m: StoredMessage, until: Millis): void {
+  m.retainUntil = Math.max(m.retainUntil as Millis, Math.min(until, m.storedAt + SYNC_HOLD_MS));
+}
 export function retainMessages(state: BridgeState, now: Millis): void {
+  settleOutbox(state); // Includes ACKs committed by a previous Worker.
+  // Rescan inside every retention transaction, including the one that
+  // prunes a source. A legacy writer can commit after an earlier inventory.
+  const canary = (state[NAMES.canaryState] as { messageId?: string } | undefined)?.messageId;
+  for (const [id, m] of Object.entries(state.messages)) {
+    if (m.syncBatch && state.receipts[id]?.state === 'claimed') holdClaim(state, m);
+    const e = m.envelope;
+    if (id === canary || !dailyMessage(e) || e.kind === 'ack' || m.sync || m.syncBatch || state.senderOutbox?.[id]) continue;
+    if (state.messageIds?.[id]?.confirmation) { delete state.legacyUnresolved?.[id]; continue; }
+    (state.legacyUnresolved ??= {})[id] = { expiresAt: e.expiresAt,
+      recoveryState: Date.parse(e.expiresAt) <= now ? 'expired_unacknowledged' : 'needs_reconciliation' };
+  }
+  // Restore normal cleanup after a claim or on return from rollback, after
+  // reading any matching ACK. No hold can extend delivery authorization.
+  for (const m of Object.values(state.messages)) {
+    const saved = m.syncBatch?.rollbackRetention;
+    if (!saved) continue;
+    const r = state.receipts[m.envelope.id];
+    if (r?.state !== 'complete' && !m.syncBatch?.reclaimedAt && Date.parse(m.envelope.expiresAt as string) > now) continue;
+    for (const [id, until] of Object.entries(saved)) if (state.messages[id]) state.messages[id].retainUntil = until;
+    if (r?.ackMessageId && state.messages[r.ackMessageId]) state.messages[r.ackMessageId]!.retainUntil = m.retainUntil;
+    delete m.syncBatch!.rollbackRetention;
+  }
+  for (const [id, entry] of Object.entries(state.senderOutbox ?? {})) {
+    const m = state.messages[id];
+    if (m && entry.urgent && m.authorization.expiresAt <= now) m.retainUntil = entry.urgent.retainUntil;
+  }
+  // A stored batch does not outlive its items, whatever state they end in
+  // (within the hold); batches cut by an earlier version are healed here.
+  for (const batch of Object.values(state.messages)) for (const id of batch.syncBatch?.itemIds ?? []) {
+    const item = state.messages[id];
+    if (item) retainAtLeast(item, batch.retainUntil as Millis);
+  }
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {
+      const pending = state.senderOutbox?.[id];
+      if (pending) {
+        (state.senderArchive ||= {})[id] = { envelope: pending.envelope, hash: pending.hash,
+          ...(held(state, m) ? { reconciliation: m.reconciliation ?? 'urgent' as const } : {}),
+          ...(m.sync?.supersededBy ? { supersededBy: m.sync.supersededBy } : {}) };
+        delete state.senderOutbox![id];
+      }
       for (const jobId of m.jobIds) delete state.jobs[jobId];
       delete state.receipts[id]; delete state.messages[id];
     }

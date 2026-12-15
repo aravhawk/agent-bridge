@@ -115,7 +115,7 @@ test('daily receipt commits exactly one correlated ACK, and ACK completion is te
   await assert.rejects(f.bridge.sendMessage(friday, ack), /use_receipt_complete_for_ack/);
 });
 
-test('retention deletes daily content/jobs/receipts but keeps replay tombstones and legacy/subscription/denial state', async () => {
+test('retention clears recipient access but preserves the unacknowledged sender copy across cleanup and restart', async () => {
   const f = await readyFixture(), m = f.message(); await f.bridge.sendMessage(jarvis, m);
   await f.store.transaction(s => { s.messages.legacy = { envelope: { kind: 'probe' } } as StoredMessage; s.subscriptions.keep = { sealed: 'ciphertext' } as Subscription; s.resourceDenials = { keep: { status: 'denied' } as ResourceDenial }; }); // Minimal unrelated records.
   f.advance(CONTENT_RETENTION_MS);
@@ -126,7 +126,12 @@ test('retention deletes daily content/jobs/receipts but keeps replay tombstones 
   f.advance(IDEMPOTENCY_RETENTION_MS);
   await f.store.transaction(s => retainMessages(s, f.clock()));
   assert.equal(f.store.snapshot().messageIds![m.id], undefined);
-  await assert.rejects(f.bridge.sendMessage(jarvis, m), /invalid_message_lifetime/);
+  assert.equal(f.store.snapshot().senderArchive![m.id]!.envelope.text, m.text);
+  const restarted = new Bridge({ store: new MemoryStore(f.store.snapshot()), dailyEnabled: true, clock: f.clock });
+  assert.equal((await restarted.status(jarvis, { messageId: m.id })).deliveryState, 'expired_unacknowledged');
+  await assert.rejects(restarted.read(friday, { messageId: m.id }), /message_not_found/);
+  assert.equal((await restarted.sendMessage(jarvis, m)).duplicate, true);
+  await assert.rejects(restarted.sendMessage(jarvis, { ...m, text: 'changed' }), /message_id_conflict/);
 });
 
 test('daily live-capacity backpressure preserves pending messages and reserves room for atomic ACKs', async () => {
@@ -140,14 +145,14 @@ test('daily live-capacity backpressure preserves pending messages and reserves r
   assert.equal(Object.keys(f.store.snapshot().messages).length, 101);
 });
 
-test('daily transport retries transient failures at most five times with one stable event/body', async () => {
+test('a transient HTTP status cannot authorize repeating an urgent effect', async () => {
   const f = await readyFixture(), m = f.message(); const sent = await f.bridge.sendMessage(jarvis, m), bodies: string[] = [];
   const fridaySender = createWebhookSender({ enabled: true, contractVerified: true, endpoint: 'https://receiver.example.test/event',
     secret: 'FIXTURE_ONLY', transport: async (_url, req) => { bodies.push(req.body); return { status: 503 }; } });
   const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, webhookSender: fridaySender,
     messagePolicyIds: { jarvis: policy, friday: policy }, accessAllowed: async () => true });
   for (let i = 0; i < 8; i++) { await worker.run(sent.jobIds[0]!); f.advance(60000); }
-  assert.equal(bodies.length, 5); assert.equal(new Set(bodies).size, 1);
+  assert.equal(bodies.length, 1); assert.equal(new Set(bodies).size, 1);
   assert.deepEqual(JSON.parse(bodies[0]!), { event: 'bridge.message.received', data: { messageId: m.id } });
   assert.equal(f.store.snapshot().jobs[sent.jobIds[0]!]!.state, 'dead');
 });
@@ -257,7 +262,9 @@ test('daily prearmed queue failure stores no content; retry creates one identity
   f.setQueueFailure(false);
   const retry = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(retry.body.result.structuredContent.duplicate, false); assert.equal(retry.body.result.structuredContent.scheduling, 'requested');
-  assert.equal(Object.keys(f.document().messages).length, 1); assert.equal(Object.keys(f.document().jobs).length, 1); assert.equal(f.sends.length, 3);
+  assert.equal(Object.keys(f.document().messages).length, 1); assert.equal(Object.keys(f.document().jobs).length, 1); assert.equal(f.sends.length, 4);
+  assert.equal(f.sends[3]![2].delaySeconds, 60);
+  assert.ok(f.sends[3]![2].idempotencyKey.startsWith('urgent:' + m.id + ':'));
 });
 
 test('prearmed native dispatcher survives an early callback/restart and queued cleanup removes idle content with delivery off', async () => {

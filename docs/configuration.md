@@ -260,17 +260,49 @@ The results are server operation evidence only (`wakeVerified: false`).
 | Variable | Meaning |
 |---|---|
 | `BRIDGE_WAKE_SYNC_RECIPIENTS` | Comma-separated recipient peer IDs that get WAKE/SYNC routing, e.g. `bob` for the generic quickstart. Unset or empty: v1 behavior. A valid configuration rolls back queued recipients omitted from the list. Any ID not present in `BRIDGE_PEERS` makes the whole value invalid: ordinary traffic stays on the v1 path, while scheduled flushes fail closed and preserve queued data. Read on every call. |
-| `BRIDGE_QUIET_WEBHOOK_ACKS` | Exactly `true`: ACKs addressed to the webhook peer are stored (visible in `bridge_status` and in the source's receipt) but create no delivery job, so they do not wake it. ACKs of the webhook peer's own `handoff_request` messages still wake it. Replies are ordinary messages and are unaffected. Canary and contract-probe ACKs are never quiet. Unset or any other value: every ACK wakes its recipient (v1). Read on every completion; `bridge_health` reports `quietWebhookAcks` once the variable is set. |
-| `BRIDGE_DIGEST_FLUSH_TIMES` | Comma-separated America/Chicago `HH:MM` times at which queued digest-lane items are flushed (at most one wake per time; these do not spend the SYNC daily cap, so routine SYNC keeps its 2-hour maximum). Default `07:30,19:30`, just before the 8 AM and 8 PM reports. A time that does not exist on the spring-forward day fires one hour later; a repeated fall-back time fires once. A malformed value keeps the defaults and `bridge_health` reports `digestFlushTimesValid: false` (the field appears only once the variable is set). Digest items ride any earlier SYNC flush or WAKE at no extra wake, and flush early when expiring. When 80 or more live messages are stored (the store refuses sends at 100), digest items flush at the next SYNC even-hour boundary instead (`pressure`, counted in the daily cap) and the digest times are skipped. Read on every flush. |
+| `BRIDGE_QUIET_WEBHOOK_ACKS` | Exactly `true` stores batch ACKs to the webhook peer without waking it. New urgent messages, handoffs, canaries and probes always send the return notification. Legacy non-handoff messages without outbox entries retain their quiet setting. |
+| `BRIDGE_DIGEST_FLUSH_TIMES` | Retained for rollback and health diagnostics only. Routine and digest items now share the fixed two-hour Chicago schedule. |
 | `QSTASH_CURRENT_SIGNING_KEY` / `QSTASH_NEXT_SIGNING_KEY` | QStash signing keys (from the Upstash integration). A delivery carrying `Upstash-Signature` must verify against one of them; see [scheduler](scheduler.md). Never returned or logged. |
 | `BRIDGE_QSTASH_DESTINATION_URL` | The exact public URL the QStash schedule targets, `https://<host>/api/cron` (no port, query or trailing slash). Signed deliveries must name it as their subject; it is never taken from the request. Unset: every signed delivery is refused (`503`). |
 | `CRON_SECRET` | Optional bearer secret (16+ random characters) for any other scheduler: `Authorization: Bearer <secret>` to `/api/cron`. |
 
-Without a configured scheduler, SYNC data only leaves on a WAKE or an inbox
-read, and overdue outbox work is not re-offered.
+Without a configured scheduler, routine delivery requires explicit inbox
+recovery. Urgent queue checks continue without the scheduled backstop.
 
-With the flag unset nothing below applies: every wake names the native
-message ID, ACKs are created, and no tool, field or state is added.
+With the flag unset, sends go directly to the recipient. The sender outbox,
+urgent retry and ACK status work independently of batching. A new daily message
+is saved before success. The sender sees `queued` until dispatch, then
+`uncertain` for urgent work until a matching ACK makes it `receiver_confirmed`.
+An expired send without evidence of possible handling is `expired_unacknowledged`.
+An uncertain result stays flagged even after expiry. Check `unacknowledged`,
+`needsAttention` and `reconciliation` by original ID. A delayed check and
+the scheduler can recover an undispatched urgent message. After the Worker
+reserves the external call, it cannot tell whether a missing reply means the
+receiver already acted. It stops automatic delivery and omits `nextRetryAt`.
+The sender copy can outlast ordinary content retention and the replay marker.
+Terminal sender copies move to an archive outside the 100 live slots. They
+still count toward the shared 4 MiB storage limit. Full storage rejects sends.
+Expired, withdrawn and superseded copies require intervention and grant no
+permission to replay their content.
+
+### Reconciling a completed effect
+
+Leave `BRIDGE_RECEIPT_RECONCILIATION` unset during ordinary operation.
+After verifying a durable result for every original ID, an operator can
+authorize one expired claim through this server-only JSON setting. Set
+`outcome` to `handled`, `receiver` to the recipient role, `messageId` and
+`claimId` to the exact claimed pair, and `originalIds` to the direct message
+ID in an array or the batch's ordered list of item IDs. Use epoch
+milliseconds for `from` and `until`. The window starts at or after lease
+expiry and lasts at most five minutes. Remove the setting after use.
+
+The original claimant calls `bridge_receipt_complete` with the original
+claim and no additional batches or dispositions. The server checks the grant
+again at commit. It cannot renew a claim, authorize new work, restore expired
+authority, or cover attachments or replaced items. Without the original
+claim and verified evidence, keep the message unresolved.
+
+### Batch acknowledgements
 
 For an enabled recipient:
 
@@ -308,16 +340,20 @@ For an enabled recipient:
   [pre-rollout requirements](#pre-rollout-requirements)). This time check is a
   safety floor, not proof arbitrary text is safe to delay. `class: sync` may
   set `expiresAt` up to 12 h after `sentAt` and `class: digest` up to 24 h;
-  everything else keeps 1 h. A digest is promoted to WAKE when any of those
-  times falls before the next digest flush time plus 30 minutes (never less
-  than the 2 h 30 min floor), or when it carries attachments, so give a digest
-  a lifetime past the next flush time.
+  everything else keeps 1 h. A digest follows the same promotion rule and
+  also goes immediately when it carries attachments. A digest admitted as WAKE (promoted,
+  or sent to a recipient without wake/sync) keeps the 12 h SYNC bound: a
+  longer lifetime is refused with `invalid_message_lifetime` before anything
+  is stored or published (judged at the end of the 60 s send preparation, so
+  short deadlines can trigger promotion during preparation). A queued digest re-sent
+  natively after wake/sync is turned off carries no batch and keeps its
+  lifetime.
 - **Batching.** Pending SYNC items coalesce per recipient: delta only, and a
   later item with the same `subject` (case and spacing ignored) replaces the
-  earlier pending one, as does a WAKE with that subject. Pending data is cut
-  into one batch when it is piggybacked on the next WAKE to that recipient,
-  returned by the recipient's next `bridge_read` (of a message it has not yet
-  completed) or `bridge_inbox_read`, or flushed as one webhook (below).
+  earlier pending one, as does a WAKE with that subject. Scheduled dispatch closes the previous window on each Chicago
+  even hour. A new WAKE or ordinary read leaves the window alone.
+  An explicit `bridge_inbox_read` can collect queued data early. Existing
+  attached batches from older Workers remain readable.
 - **Acknowledgement and replay.** A batch stays outstanding until it is
   acknowledged, and `bridge_inbox_read` returns every outstanding batch on
   every call, so a lost response or a crash loses nothing and concurrent reads
@@ -342,7 +378,7 @@ For an enabled recipient:
   Only an acknowledged batch marks its items handled.
   A batch still unacknowledged after 12 hours is retired; its unhandled
   still-live items are queued again and expired ones end (see below).
-- **Carrier fallback.** A batch piggybacked on a WAKE has no delivery of its
+- **Legacy carrier fallback.** A batch piggybacked on a WAKE has no delivery of its
   own. If that carrier can no longer get it read before the batch is
   presented (the carrier's authority lapsed or was withdrawn, all its delivery
   jobs died, it was completed without the batch, or it stayed unread for the
@@ -387,8 +423,8 @@ For an enabled recipient:
   each again with `orderUnknown: true`, rather than guessing and discarding
   what may be the newest.
 - **Exact repeats collapse.** A queued SYNC item without a `subject` is keyed
-  by a hash of its admitting owner, kind, whitespace-normalized text and
-  ordered attachment IDs. A newer exact repeat supersedes the queued one,
+  by a hash of its admitting owner, thread, kind, whitespace-normalized text
+  and ordered attachment IDs, so only a repeat in the same thread collapses. A newer exact repeat supersedes the queued one,
   which records `collapsedInto` (shown by `bridge_status`); the newest
   records `repeatCount`, the number of copies it stands for (also on its
   batch item), and keeps the earliest queue time. A repeat that would
@@ -474,7 +510,7 @@ silently dropped: the first run after an outage flushes every pending item
 re-offers every committed but unpublished batch, re-homes stranded batches
 (32 per completion; the overflow waits for the next run, unchanged and
 counted), and re-offers overdue outbox jobs (WAKE, ACK or batch delivery):
-pending more than 10 minutes past due, or with an expired lease, at most 100
+pending more than 10 minutes past due (one minute for urgent messages), or with an expired lease, at most 100
 per run in durable rotation (least recently offered first; within a round
 ACKs, then direct messages, then batches), so every overdue job is offered
 within ceil(n / 100) runs (`outboxRescheduled`, `outboxDeferred`; a failed

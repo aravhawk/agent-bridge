@@ -1,8 +1,11 @@
+import { held } from './reconciliation.ts';
+import { retryUrgent, URGENT_RETRY_MS } from './outbox.ts';
+import { messageAccessAllowed } from './access.ts';
 import { QUEUE_TOPIC, QUEUE_REGION } from './release.ts';
 import { dailyMessage, retainMessages, CONTENT_RETENTION_MS } from './messages.ts';
 import { BridgeError } from './policy.ts';
 import { digest } from './events.ts';
-import type { Job, JsonObject, Millis, Store } from './types.ts';
+import type { Job, JsonObject, Millis, PolicyIds, Store } from './types.ts';
 
 /** The publish side of the Vercel Queue client this adapter uses. */
 export interface QueueSendOptions { region: string; delaySeconds: number; retentionSeconds: number; idempotencyKey: string }
@@ -14,7 +17,7 @@ export interface QueueMetadata {
 }
 export interface JobRunner { run(jobId: string): Promise<unknown> }
 export interface QueueAdapterOptions {
-  client: QueueClient; store: Store; worker: JobRunner; enabled?: boolean; maintenanceEnabled?: boolean; clock?: () => Millis;
+  policyIds?: PolicyIds; client: QueueClient; store: Store; worker: JobRunner; enabled?: boolean; maintenanceEnabled?: boolean; clock?: () => Millis;
 }
 /** A queue payload: one work key (and optionally recoveryUntil); untrusted until checked. */
 export type QueuePayload = Record<string, unknown> & { recoveryUntil?: unknown; jobId?: string | undefined };
@@ -29,11 +32,30 @@ class RetryJob extends Error {
   constructor(afterSeconds: number, recoverable = true) { super('bridge_job_pending'); this.afterSeconds = afterSeconds; this.recoverable = recoverable; }
 }
 const recoveryBudgetMs = 3600000, handoffAt = 18;
-export function createQueueAdapter({ client, store, worker, enabled = false, maintenanceEnabled = false, clock = Date.now }: QueueAdapterOptions) {
+export function createQueueAdapter({ client, policyIds, store, worker, enabled = false, maintenanceEnabled = false, clock = Date.now }: QueueAdapterOptions) {
   const gate = () => { if (!enabled) throw new BridgeError('queue_not_enabled', 503); };
   async function publish(payload: JsonObject, key: string, delaySeconds = 1): Promise<void> {
     await client.send(TOPIC, payload, { region: QUEUE_REGION, delaySeconds,
       retentionSeconds: Math.min(604800, Math.max(3600, delaySeconds + 3600)), idempotencyKey: key });
+  }
+  // Arm from both the post-commit job publication and the independent
+  // dispatch callback. The same durable deadline gives both the same key.
+  async function armUrgent(id: string, callback?: QueueMetadata) {
+    if (!policyIds) return;
+    const next = await store.transaction(state => {
+      const now = clock(), m = state.messages[id], retry = state.senderOutbox?.[id]?.urgent, r = state.receipts[id];
+      if (!retry || !m || held(state, m) || r?.state === 'complete' || !messageAccessAllowed(state, m, policyIds, now)) return;
+      const lease = r?.leaseUntil ?? 0;
+      // A due check that finds a live claim must resume at lease expiry.
+      const when = lease > now ? Math.max(lease, retry.nextAt) : retry.nextAt > now ? retry.nextAt : now + URGENT_RETRY_MS;
+      return when < m.authorization.expiresAt ? { when, early: retry.nextAt > now && retry.nextAt - now < URGENT_RETRY_MS / 2 } : undefined;
+    });
+    if (!next) return;
+    const delay = Math.max(1, Math.ceil((next.when - clock()) / 1000));
+    // A check which arrives early cannot re-publish its already consumed
+    // key. Retry that delivery through the SDK, retaining its original ID.
+    if (callback && (next.early || delay === 1)) throw new RetryJob(delay);
+    await publish({ dispatchMessageId: id }, `urgent:${id}:${next.when}`, delay);
   }
   async function handoff(message: Payload, workKey: string, metadata: QueueMetadata): Promise<boolean> {
     const createdAt = metadata.createdAt?.getTime?.(), expiresAt = metadata.expiresAt?.getTime?.();
@@ -78,6 +100,7 @@ export function createQueueAdapter({ client, store, worker, enabled = false, mai
         await client.send(TOPIC, { jobId: id }, { region: QUEUE_REGION, retentionSeconds: 3600,
           delaySeconds: Math.max(0, Math.ceil((due - now) / 1000)),
           idempotencyKey: `${id}:${job.attempts}:${job.leaseId || 'pending'}:${Math.floor(now / 600000)}` });
+        await armUrgent(job.messageId);
       }
     },
     async consume(message: Payload, metadata: QueueMetadata) {
@@ -111,6 +134,7 @@ export function createQueueAdapter({ client, store, worker, enabled = false, mai
           const ids = await store.transaction(state => {
             const id = workKey === 'dispatchMessageId' ? message[workKey] as string : state.receipts[message[workKey as string] as string]?.ackMessageId;
             const saved = state.messages[id as string];
+            if (policyIds && saved && workKey === 'dispatchMessageId') retryUrgent(state, saved.envelope.id, clock(), policyIds);
             return dailyMessage(saved?.envelope) ? saved!.jobIds : null;
           });
           if (!ids) throw new RetryJob(5, false); // An absent commit must not spawn continuations.
@@ -120,6 +144,7 @@ export function createQueueAdapter({ client, store, worker, enabled = false, mai
           const pending = await store.transaction(state => ids.map(id => state.jobs[id]).filter(job => job && !['accepted', 'dead'].includes(job.state)));
           if (pending.length) throw new RetryJob(Math.max(1, Math.min(300,
             Math.ceil((Math.min(...pending.map(job => Math.max(job!.dueAt, job!.leaseUntil || 0))) - clock()) / 1000)))); // filtered to present jobs
+          if (workKey === 'dispatchMessageId') await armUrgent(message[workKey] as string, metadata);
           return;
         }
         // Only an identifier and optional deadline come through the queue.

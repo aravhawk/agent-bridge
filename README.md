@@ -368,7 +368,7 @@ are accepted on input in every mode. See
 | `bridge_status` | both | Delivery and receipt evidence for one known message |
 | `bridge_subscription_status` | events peer | Own subscriptions and renewal observations (no secrets) |
 | `bridge_webhook_diagnostic` | events peer (send scope) | One-time, operator-armed transport check of the webhook peer |
-| `bridge_inbox_read` | WAKE/SYNC recipient | Recovery read of unacknowledged SYNC/digest batches; also the scheduled report-time read for digest items |
+| `bridge_inbox_read` | WAKE/SYNC recipient | Explicit recovery read of unacknowledged SYNC and digest batches |
 | `bridge_attachment_begin` / `_finalize` / `_download` | both, when attachments are on | Private direct-to-storage file transfer |
 
 The events peer can also call `events/list`, `events/subscribe` and
@@ -391,13 +391,17 @@ or file upload/resume/download with a matching SHA-256. A readiness flag alone
 does not prove any of those operations succeeded.
 
 - **WAKE/SYNC batching** (`BRIDGE_WAKE_SYNC_RECIPIENTS=<peer>`). Senders may
-  mark dependency-free FYI updates `class: "sync"`; they are batched into at
+  mark dependency-free FYI updates `class: "sync"` or `class: "digest"`. Both are batched into at
   most one wake per America/Chicago even hour instead of one wake each. With
   a healthy scheduler the nominal target is that queued data waits no more
   than two elapsed hours; late runs, missed ticks or downtime delay delivery
   until the next successful run catches up. So anything needing action, a
   decision, a reply or timely delivery, or that a workflow depends on, stays
-  WAKE, and handoff requests are always WAKE. Each handled
+  WAKE, and handoff requests are always WAKE. An urgent notification retries
+  only while dispatch is known not to have happened. After dispatch,
+  reconcile an uncertain result by the original ID before any further work. A new send confirms durable
+  storage. Only a matching receiver ACK confirms handling. See the
+  [delivery plan](docs/zero-loss-plan.md) for recovery limits. Each handled
   batch gets one ACK. The receiver must follow the
   [flagged receiver contract](docs/inbox-policy.md#flagged-receiver-contract).
   See [wake/sync delivery](docs/configuration.md#wakesync-delivery-classes-default-off)

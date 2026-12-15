@@ -1,3 +1,4 @@
+import { domainToASCII } from 'node:url';
 import { isIP } from 'node:net';
 import { SCOPES } from './policy.ts';
 import { PUBLIC_ORIGIN, SERVICE_NAME, VERSION } from './release.ts';
@@ -24,7 +25,12 @@ export function providerConfiguration(value: unknown, { requireUnderOrigin = CON
     if (value !== u.origin || u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
         u.pathname !== '/' || u.port || (requireUnderOrigin && !u.hostname.endsWith('.' + new URL(ORIGIN).hostname)) || isIP(u.hostname) ||
         /(?:^|\.)(?:localhost|local|internal)$/.test(u.hostname)) return null;
-    return Object.freeze({ issuer: u.origin, jwks: u.origin + '/.well-known/jwks.json' });
+    // Only a public DNS identity enters policy and principal fingerprints.
+    // Require a byte-exact round trip so existing durable identities cannot drift.
+    const host = domainToASCII(u.hostname);
+    const issuer = 'https://' + host;
+    if (!host || issuer !== value) return null;
+    return Object.freeze({ issuer, jwks: issuer + '/.well-known/jwks.json' });
   } catch { return null; }
 }
 export type RequestHandler = (request: Request) => Response | Promise<Response>;

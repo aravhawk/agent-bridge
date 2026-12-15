@@ -1,5 +1,7 @@
+import { held, holdClaim } from './reconciliation.ts';
+import { retryUrgent, urgentAllowed } from './outbox.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, dailyMessage, messageScope } from './messages.ts';
+import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, SYNC_HOLD_MS, dailyMessage, messageScope, retainAtLeast } from './messages.ts';
 import { messageAccessAllowed, resourceDenied } from './access.ts';
 import { resourceFor } from './resource.ts';
 import { appendDeliveryJobs } from './events.ts';
@@ -65,15 +67,16 @@ export function wakeSyncRecipients(value: unknown): WakeSyncSetting {
 export const subjectKey = (subject: unknown): string | undefined => typeof subject === 'string'
   ? 's:' + subject.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase() : undefined;
 // Dedupe key for a subjectless queued item: a hash of its admitting owner,
-// kind, normalized text and ordered attachment IDs, so only an exact repeat
-// from the same principal collapses (text is compared, never interpreted).
+// thread, kind, normalized text and ordered attachment IDs, so only an exact
+// repeat from the same principal in the same thread collapses (text is
+// compared, never interpreted).
 // Items with an effective or due time, and handoff requests, are never
 // collapsed: each keeps its own 'id:' slot. Collapse happens only at
 // admission; a re-queued item keeps its own slot (see requeue).
 export function textKey(e: Envelope, owner: string): string | undefined {
   if (e.subject !== undefined || e.effectiveAt !== undefined || e.dueAt !== undefined || e.kind === 'handoff_request' ||
       typeof e.text !== 'string') return undefined;
-  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
+  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.threadId, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
     e.attachmentIds || []])).digest('hex');
 }
 
@@ -109,19 +112,12 @@ export function nextFlushBoundary(now: Millis): Millis {
 }
 export const chicagoDate = (ms: number): string => chicagoWall(ms).date;
 
-// --- Digest schedule ---------------------------------------------------------
-// Digest-lane items wait for fixed America/Chicago wall times (default 07:30
-// and 19:30, just before the 8 AM and 8 PM reports) instead of the 2-hour
-// window, so they may wait about 12 hours: DIGEST_MESSAGE_TTL_MS keeps them
-// live until the next scheduled time. A time that does not exist (spring
-// forward) fires one hour later; a repeated one (fall back) fires once, at its
-// first occurrence.
+// Legacy digest schedule helpers remain for configuration diagnostics and
+// rollback fixtures. They do not govern admission or dispatch.
 export const DIGEST_FLUSH_FLAG = 'BRIDGE_DIGEST_FLUSH_TIMES';
 export const DEFAULT_DIGEST_FLUSH_TIMES = Object.freeze([7 * 60 + 30, 19 * 60 + 30]);
 export { DIGEST_MESSAGE_TTL_MS };
-// Live (non-ACK) messages at which digest items stop waiting for the digest
-// schedule and flush at the next SYNC boundary: the store refuses new sends at
-// 100, and queued items are held until acknowledged.
+// Historical pressure threshold used by compatibility tests.
 export const SYNC_PRESSURE_MESSAGES = 80;
 /** 'HH:MM' list (minutes after local midnight). Unset or empty: the defaults; malformed: invalid (defaults apply). */
 export function digestFlushTimes(value: unknown): { configured: boolean; valid: boolean; minutes: readonly number[] } {
@@ -171,16 +167,13 @@ export const dailyFlushCap = (date: string): number => Math.max(SYNC_DAILY_FLUSH
 export type ClassifiedFields = Readonly<{ class?: string | undefined; kind?: string | undefined; effectiveAt?: string | undefined;
   attachmentIds?: readonly string[] | undefined;
   dueAt?: string | undefined; expiresAt?: string | undefined }>;
-// DIGEST (opt-in per message, never a default) follows the same rules with the
-// next digest time plus slack as its deadline, so anything effective, due or
-// expiring before the digest would be delivered is WAKE instead.
-export function classify(envelope: ClassifiedFields, now: Millis, digestTimes: readonly number[] = DEFAULT_DIGEST_FLUSH_TIMES): SyncClassification {
+// Both non-urgent classes share the same fixed two-hour window.
+export function classify(envelope: ClassifiedFields, now: Millis): SyncClassification {
   if (envelope.class !== 'sync' && envelope.class !== 'digest') return { class: 'wake' };
   if (envelope.kind === 'handoff_request') return { class: 'wake', promoted: 'handoff_requires_wake' };
   // Attachment downloads need the source's own authorization, which may end before the digest.
   if (envelope.class === 'digest' && envelope.attachmentIds?.length) return { class: 'wake', promoted: 'attachments_require_wake' };
-  const deadline = envelope.class === 'digest' ? Math.max(now + SYNC_DEADLINE_MS, nextDigestFlush(digestTimes, now) + SCHEDULER_SLACK_MS)
-    : now + SYNC_DEADLINE_MS;
+  const deadline = now + SYNC_DEADLINE_MS;
   for (const [field, reason] of [['effectiveAt', 'effective_before_sync_deadline'], ['dueAt', 'due_before_sync_deadline'],
     ['expiresAt', 'expires_before_sync_deadline']] as ['effectiveAt' | 'dueAt' | 'expiresAt', string][]) {
     if (envelope[field] !== undefined && Date.parse(envelope[field] as string) <= deadline) return { class: 'wake', promoted: reason };
@@ -265,6 +258,27 @@ const byId = (a: StoredMessage, b: StoredMessage): number => (a.envelope.id < b.
 const batches = (state: BridgeState, recipient: Role): BatchMessage[] => Object.values(state.messages)
   .filter((m): m is BatchMessage => m.syncBatch?.recipient === recipient)
   .sort((a, b) => a.syncBatch.createdAt - b.syncBatch.createdAt || byId(a, b));
+// Whether a stored batch still has every item (see reclaimExpired).
+export const batchIntact = (state: BridgeState, id: string): boolean => !!state.messages[id]?.syncBatch?.itemIds.every(i => state.messages[i]);
+// A claim that holds a batch marks it shown, if a read offered it first.
+export function markShown(batch: StoredMessage | undefined, now: Millis, state?: BridgeState): void {
+  const b = batch?.syncBatch;
+  if (!batch || !b || !batchOffered(b)) return;
+  b.presentedAt ??= now;
+  if (state) protectBatch(state, batch);
+}
+function protectBatch(state: BridgeState, batch: StoredMessage): void {
+  const b = batch.syncBatch!;
+  // Protect against the older Worker's cleanup. It copies the batch
+  // deadline to the ACK but cannot settle a new sender outbox. All versions
+  // honor retainUntil. Bound the window by the earliest existing SYNC hold.
+  if (b.rollbackRetention || !batchIntact(state, batch.envelope.id) || !b.itemIds.some(id => state.senderOutbox?.[id])) return;
+  const group = [batch, ...b.itemIds.map(id => state.messages[id]!)];
+  const until = Math.min(...group.map(m => m.storedAt + SYNC_HOLD_MS));
+  b.rollbackRetention = Object.fromEntries(group.map(m => [m.envelope.id, m.retainUntil!]));
+  for (const m of group) retainAtLeast(m, until);
+}
+export const batchOffered = (b: SyncBatch | undefined): boolean => b?.offeredAt !== undefined || b?.presentedAt !== undefined;
 // Durable admission order. Every SYNC item and every subjected WAKE admitted
 // for an enabled recipient gets the next value of one stored counter, in the
 // same transaction that stores it, so two admissions in the same millisecond
@@ -322,8 +336,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   const slot = queue.pending[key] ? 'id:' + item.envelope.id : key;
   queue.pending[slot] = item.envelope.id;
   const presented = livePresentation(state, item.envelope.id, Date.parse(item.envelope.expiresAt as string));
-  // A digest item keeps its original queue time, so the next digest time still delivers it.
-  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.lane ? item.sync!.queuedAt ?? now : now,
+  // Preserve the original queue time through regrouping.
+  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.queuedAt ?? item.storedAt,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
     ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
@@ -333,19 +347,43 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
 // unhandled items go back to the queue (a newer same-subject update supersedes
 // them). Expired ones end as 'expired': their text is withheld anyway, so a
 // redelivery would wake the recipient with nothing it may act on.
+// A batch missing an item (an earlier version pruned it at its SYNC hold) can
+// never be presented or acknowledged, so it is retired at once: taken off every
+// carrier and claim, so no read of either version fails on it, and its other
+// live items are requeued for a fresh batch and wake instead of expiring in it.
 function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void {
   for (const batch of batches(state, recipient)) {
-    const b = batch.syncBatch;
-    if (b.ackedAt || b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now) continue;
+    const b = batch.syncBatch, damaged = !batchIntact(state, batch.envelope.id);
+    if (b.ackedAt || (!damaged && (b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now))) continue;
+    if (state.receipts[batch.envelope.id]?.state === 'claimed') holdClaim(state, batch);
+    if (damaged) {
+      for (const carrier of Object.values(state.messages)) {
+        if (!carrier.syncBatchIds?.includes(batch.envelope.id)) continue;
+        carrier.syncBatchIds = carrier.syncBatchIds.filter(id => id !== batch.envelope.id);
+        if (!carrier.syncBatchIds.length) delete carrier.syncBatchIds;
+      }
+      if (state.receipts[batch.envelope.id]?.state === 'claimed') delete state.receipts[batch.envelope.id];
+    }
+    if (b.reclaimedAt) continue;
     b.reclaimedAt = now;
     for (const id of b.itemIds) {
       const item = state.messages[id];
       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
       const expires = Date.parse(item.envelope.expiresAt as string);
-      if (expires > now) { requeue(state, recipient, item, now); continue; }
+      if (item.reconciliation || state.receipts[id]?.state === 'claimed') {
+        item.reconciliation = 'batch';
+        continue;
+      }
+      if (expires > now) {
+        // A repair must preserve the original wait. Resetting it here can
+        // strand a survivor past its deadline if we roll back immediately.
+        requeue(state, recipient, item, now, damaged ? { queuedAt: item.sync.queuedAt ?? item.storedAt } : {});
+        continue;
+      }
       const { newer } = orderAmong(state, item), presented = livePresentation(state, id, expires);
       item.sync = newer ? { ...item.sync, state: 'superseded', supersededBy: newer.envelope.id, supersededAt: now }
         : { ...item.sync, state: 'expired', expiredAt: now, ...(presented !== undefined ? { livePresentedAt: presented } : {}) };
+      if (!newer) queueFor(state, recipient).endedAt = now; // See flushDue.
     }
   }
 }
@@ -360,6 +398,7 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     if (receipt?.state === 'complete' || ((receipt?.leaseUntil as Millis) > now && messageAccessAllowed(state, item, policyIds, now))) continue;
     const dead = item.jobIds.length > 0 && item.jobIds.every(id => !state.jobs[id] || state.jobs[id].state === 'dead');
     if (messageAccessAllowed(state, item, policyIds, now) && !dead) continue;
+    if (held(state, item)) { item.reconciliation = 'urgent'; continue; }
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
@@ -390,6 +429,8 @@ export function batchItemsBusy(state: BridgeState, batch: StoredMessage | null |
 /** Shared reservation/worker fence. Does not grant source/subscription authority. */
 export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMessage | undefined, now: Millis): boolean {
   const b = batch?.syncBatch, receipt = batch && state.receipts[batch.envelope.id];
+  if (batch && held(state, batch)) return false;
+  if (batch && !b) return urgentAllowed(state, batch, now);
   return !!b && batch!.envelope.kind !== 'ack' && b.itemIds.length > 0 &&
     b.itemIds.every(id => !!state.messages[id]) && !b.ackedAt && !b.outcome && !b.reclaimedAt &&
     receipt?.state !== 'complete' && !(receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now) &&
@@ -408,9 +449,6 @@ function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyI
     if (results.some(r => r.recipient === recipient && ['daily_cap', 'no_destination'].includes(r.outcome))) continue;
     const eligible = batches(state, recipient).filter(batch => {
       const b = batch.syncBatch;
-      // An all-digest batch gets no recovery wakes while bridge_inbox_read can
-      // still reach it; after a rollback it is recovered like any batch.
-      if (recipients.includes(recipient) && b.itemIds.every(id => state.messages[id]?.sync?.lane === 'digest')) return false;
       if (!syncReceiptRecoveryAllowed(state, batch, now) || !messageAccessAllowed(state, batch, policyIds, now) ||
           (b.recovery?.generation ?? 0) >= MAX_SYNC_RECEIPT_RECOVERIES) return false;
       // A piggyback's carrier and all previous generations must have settled.
@@ -446,8 +484,15 @@ function livePending(state: BridgeState, recipient: Role, policyIds: PolicyIds |
   for (const [key, id] of Object.entries(queue.pending)) {
     const message = state.messages[id];
     if (message?.sync?.state !== 'pending') { delete queue.pending[key]; continue; }
+    if (message.reconciliation) { delete queue.pending[key]; continue; }
     if (!itemAllowed(state, message, policyIds)) {
       Object.assign(message.sync, { state: 'withdrawn', withdrawnAt: now }); delete queue.pending[key]; continue;
+    }
+    // Never batched if its SYNC hold would end within the batch's life (so it
+    // is long expired): a batch is never left missing it. It ends as expired.
+    if (message.storedAt + SYNC_HOLD_MS <= now + SYNC_BATCH_TTL_MS) {
+      Object.assign(message.sync, { state: 'expired', expiredAt: now }); delete message.sync.slot; delete queue.pending[key];
+      queue.endedAt = now; continue; // Still due once: see flushDue.
     }
     live.push(message);
   }
@@ -456,11 +501,11 @@ function livePending(state: BridgeState, recipient: Role, policyIds: PolicyIds |
 export function pendingCount(state: BridgeState, recipient: Role): number {
   return Object.keys(queueOf(state, recipient)?.pending || {}).length;
 }
-// Delivered but not yet acknowledged batches, oldest first; replayed by every
-// inbox read until acknowledged (or reclaimed after SYNC_BATCH_TTL_MS).
+// Unclaimed batches remain discoverable. A lost claim reply needs
+// reconciliation against the original IDs, even after the lease expires.
 export function outstandingBatches(state: BridgeState, recipient: Role, now: Millis): string[] {
   reclaimExpired(state, recipient, now);
-  return batches(state, recipient).filter(m => !m.syncBatch.ackedAt && !m.syncBatch.reclaimedAt).map(m => m.envelope.id);
+  return batches(state, recipient).filter(m => !m.syncBatch.ackedAt && !m.syncBatch.reclaimedAt && !held(state, m)).map(m => m.envelope.id);
 }
 
 // --- Batches -----------------------------------------------------------------
@@ -495,8 +540,8 @@ export function batchEnvelopeView(message: StoredMessage): Envelope {
 // deliver: append the normal outbox job(s) (scheduled flush); without
 // destinations nothing changes and the items stay pending.
 export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
-  { reason, policyIds, deliver = false }: { reason: string; policyIds: PolicyIds | null | undefined; deliver?: boolean }): BatchMessage | null {
-  const live = livePending(state, recipient, policyIds, now);
+  { reason, policyIds, deliver = false, before = Infinity }: { reason: string; before?: Millis; policyIds: PolicyIds | null | undefined; deliver?: boolean }): BatchMessage | null {
+  const live = livePending(state, recipient, policyIds, now).filter(m => (m.sync?.queuedAt ?? m.storedAt) < before);
   if (!live.length) return null;
   // One owner per batch so its derived authority names a single principal.
   const owner = live.at(-1)!.authorization.owner, items = live.filter(m => m.authorization.owner === owner);
@@ -529,7 +574,9 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
     delete queue.pending[slotOf(message.sync!)];
     Object.assign(message.sync!, { state: 'delivered', batchId: id, deliveredAt: now, via: reason });
     delete message.sync!.slot;
+    retainAtLeast(message, now + CONTENT_RETENTION_MS); // See retainMessages.
   }
+  protectBatch(state, state.messages[id]);
   return state.messages[id] as BatchMessage;
 }
 // Full live item data and expired-item identities. Expired text/attachments
@@ -544,7 +591,11 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
     const presented = livePresentation(state, id, expires);
     if (presented !== undefined && item.sync) item.sync.livePresentedAt = presented;
   }
-  b.presentedAt ??= now;
+  // A read only offers the batch: it is shown (presentedAt) once a claim holds
+  // it, so a read whose response is lost leaves it on the redelivery paths.
+  b.offeredAt = now;
+  const claim = state.receipts[batchId];
+  if (claim?.state === 'claimed' && (claim.leaseUntil ?? 0) > now) markShown(batch, now, state);
   return { messageId: batchId, reason: b.reason, createdAt: new Date(b.createdAt).toISOString(), acknowledged: !!b.ackedAt,
     ...(b.outcome ? { outcome: structuredClone(b.outcome) } : {}),
     items: b.itemIds.map(id => {
@@ -634,6 +685,7 @@ export function ackBatch(state: BridgeState, batchId: string, principal: Princip
   for (const { messageId: id, disposition } of items) {
     // Covered already (completed by its own claim) or stale (lapsed lease).
     if (!state.messages[id] || state.receipts[id]?.state === 'complete') continue;
+    delete state.messages[id]!.reconciliation;
     if (disposition === 'skipped_expired' || Date.parse(state.messages[id]!.envelope.expiresAt as string) <= now) continue;
     // No ACK per item: the batch's ACK covers it.
     state.receipts[id] = { ...receipt, ackMessageId: null, batchAckMessageId: ackMessageId, viaBatch: batchId };
@@ -651,8 +703,12 @@ export function ackBatch(state: BridgeState, batchId: string, principal: Princip
 function strandedBatches(state: BridgeState, recipient: Role, policyIds: PolicyIds | null | undefined, now: Millis): BatchMessage[] {
   return batches(state, recipient).filter(batch => {
     const b = batch.syncBatch;
-    if (batch.jobIds.length || b.presentedAt || b.ackedAt || b.reclaimedAt || b.rehomedTo) return false;
+    if (held(state, batch) || batch.jobIds.length || b.presentedAt || b.ackedAt || b.reclaimedAt || b.rehomedTo) return false;
+    const receipt = state.receipts[batch.envelope.id];
+    if (receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now) return false;
     const carrier = Object.values(state.messages).find(m => m !== batch && m.syncBatchIds?.includes(batch.envelope.id));
+    if (now - b.createdAt < WAKE_WINDOW_MS && b.offeredAt !== undefined && now - b.offeredAt < SYNC_RECEIPT_RECOVERY_MS &&
+        !b.itemIds.some(id => state.messages[id]?.sync?.redeliveries)) return false;
     if (!carrier || now - b.createdAt >= WAKE_WINDOW_MS) return true;
     const dead = carrier.jobIds.length > 0 && carrier.jobIds.every(id => !state.jobs[id] || state.jobs[id].state === 'dead');
     return dead || state.receipts[carrier.envelope.id]?.state === 'complete' ||
@@ -687,18 +743,20 @@ const strandedItems = (state: BridgeState, stranded: BatchMessage[]): StoredMess
 // as with a WAKE), or, with nothing else due, the oldest one is delivered on
 // its own; either way one wake and one daily-cap slot.
 export function flushDue(state: BridgeState, now: Millis,
-  { policyIds, recipients = [], digestTimes = DEFAULT_DIGEST_FLUSH_TIMES }: { policyIds: PolicyIds | null | undefined;
-    recipients?: readonly string[]; digestTimes?: readonly number[] }): FlushResult {
+  { policyIds, recipients = [] }: { policyIds: PolicyIds | null | undefined;
+    recipients?: readonly string[] }): FlushResult {
   const boundary = latestFlushBoundary(now), nextRun = Math.floor(now / HOUR) * HOUR + HOUR;
-  const digestAt = latestDigestFlush(digestTimes, now);
-  const pressure = Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= SYNC_PRESSURE_MESSAGES;
   const day = chicagoDate(now), results: FlushOutcome[] = [];
   for (const recipient of PEER_IDS) {
     const queue = queueOf(state, recipient);
     if (!queue) continue;
     let live = livePending(state, recipient, policyIds, now);
     const stranded = strandedBatches(state, recipient, policyIds, now);
-    if (!live.length && !stranded.length) continue;
+    // An item that ended since the last flush (expired at its batch's lapse or
+    // at its hold edge) still counts as expiring once, so this flush happens
+    // when it would have had the item been requeued (as earlier versions do).
+    const ended = queue.endedAt !== undefined;
+    if (!live.length && !stranded.length) { delete queue.endedAt; continue; }
     let reason: string | null;
     if (!recipients.includes(recipient)) {
       const native: string[] = [];
@@ -718,27 +776,20 @@ export function flushDue(state: BridgeState, now: Millis,
       reason = 'rollback';
     } else {
       const due = [...live, ...strandedItems(state, stranded)];
-      // Digest-lane items (queued, or in a stranded batch) never trigger the
-      // 2-hour rules or stranded re-delivery; they ride any flush.
-      const queuedAt = (m: StoredMessage) => m.sync?.queuedAt ?? m.storedAt;
-      const routine = due.filter(m => m.sync?.lane !== 'digest'), digest = due.filter(m => m.sync?.lane === 'digest');
-      const oldest = Math.min(...routine.map(queuedAt));
-      // A due digest time comes first: it is outside the SYNC cap, so a capped
-      // trigger can never hold digest data (routine items ride along). Under
-      // pressure the even-hour cadence replaces the digest times (one wake, not two).
-      reason = !pressure && digestAt > (queue.lastDigestFlush ?? -Infinity) && digest.some(m => queuedAt(m) < digestAt) ? 'digest'
-        : boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
-          : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
-            : due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring'
-              // Under store pressure, digest items fall back to the SYNC even-hour cadence.
-              : pressure && boundary > (queue.lastFlushBoundary ?? -Infinity) && digest.some(m => queuedAt(m) < boundary) ? 'pressure' : null;
+      const oldest = Math.min(...due.map(m => m.sync?.queuedAt ?? m.storedAt));
+      reason = boundary > (queue.lastFlushBoundary ?? -Infinity) && oldest < boundary ? 'scheduled'
+        : nextRun > oldest + WAKE_WINDOW_MS ? 'max_wait'
+          : ended || due.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS) ? 'expiring' : null;
       if (!reason) continue;
       if (queue.flushDay !== day) { queue.flushDay = day; queue.flushCount = 0; }
-      // Digest flushes (at most one per configured time) never spend SYNC cap slots,
-      // so they cannot push routine SYNC data past its 2-hour maximum.
-      if (reason !== 'digest' && (queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
+      if ((queue.flushCount as number) >= dailyFlushCap(day)) { results.push({ recipient, outcome: 'daily_cap' }); continue; }
     }
-    let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true }) : null;
+    // A delayed scheduled tick still closes the previous window. Preserve
+    // the catch-up path for ended items and repairs at a missed deadline.
+    const catchingUp = ended || live.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS);
+    const before = reason === 'scheduled' && !catchingUp ? boundary : Infinity;
+    live = live.filter(m => (m.sync?.queuedAt ?? m.storedAt) < before);
+    let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true, before }) : null;
     let carried = stranded;
     if (!live.length) {
       // Nothing new: the oldest stranded batch is delivered on its own and
@@ -759,13 +810,19 @@ export function flushDue(state: BridgeState, now: Millis,
     const rehomed = fitting.length + (batch === stranded[0] ? 1 : 0);
     if (batch === stranded[0]) Object.assign(batch.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });
     batch.syncBatch.trigger = reason;
-    queue.lastFlushBoundary = boundary; queue.lastDigestFlush = digestAt;
-    if (reason !== 'rollback' && reason !== 'digest') queue.flushCount!++; // Set on the non-rollback path above.
+    queue.lastFlushBoundary = boundary; delete queue.endedAt;
+    if (reason !== 'rollback') queue.flushCount!++; // Set on the non-rollback path above.
     (queue.undispatched ||= []).push(batch.envelope.id);
     results.push({ recipient, outcome: 'flushed', reason, items: live.length ? batch.syncBatch.itemIds.length : 0,
       ...(rehomed ? { rehomedBatches: rehomed } : {}) });
   }
   recoverSyncReceipts(state, now, policyIds, results, recipients);
+  // Backstop for a lost delayed check. Urgent work never spends a batch slot.
+  for (const id of Object.keys(state.senderOutbox ?? {})) {
+    if (!retryUrgent(state, id, now, policyIds)) continue;
+    const queue = queueFor(state, state.messages[id]!.envelope.to);
+    if (!(queue.undispatched ||= []).includes(id)) queue.undispatched.push(id);
+  }
   const dispatch = PEER_IDS.flatMap(recipient => {
     const queue = queueOf(state, recipient);
     if (queue?.undispatched) queue.undispatched = queue.undispatched.filter(id => state.messages[id]);

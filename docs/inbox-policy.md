@@ -59,36 +59,29 @@ text is safe to delay; senders must choose WAKE whenever unsure. SYNC data is
 delivered in batches (a v1 `status` message
 from the counterpart); the requirement is delivery no more than 2 elapsed
 hours after it was queued (an unresolved pre-rollout requirement while it
-depends on the external scheduler), and a batch repeats until the
-recipient acknowledges it. ACKs are unchanged: each handled direct message
+depends on the external scheduler), and a batch can repeat until a
+receiver claims it. ACKs are unchanged: each handled direct message
 gets its correlated ACK at completion, and each handled non-empty batch gets
 one ACK covering all its items. An ACK says the receiver handled the received
 data; it does not mean any requested task is done. See
 [configuration](configuration.md#wakesync-delivery-classes-default-off).
 
-**DIGEST (opt-in per message).** A sender may label a pure FYI that can wait
-for the recipient's next scheduled report `class: "digest"` (up to 24 h
-lifetime). It is never a default: an unlabeled message is WAKE, and a sender
-that is unsure must choose WAKE. A digest item never wakes the recipient on
-its own. It is queued like SYNC data and reaches the recipient by whichever
-comes first: the recipient's own `bridge_inbox_read` at its scheduled report
-runs, a batch or WAKE that is delivered anyway, the digest flush at the
-`BRIDGE_DIGEST_FLUSH_TIMES` Chicago times (default 07:30 and 19:30), an
-expiring flush, or the even-hour flush once the store holds 80+ live messages.
-The server promotes digest to WAKE when `effectiveAt`, `dueAt` or `expiresAt`
-falls before the next digest time plus 30 minutes, and a `handoff_request` is
-always WAKE. A batch holding only digest items gets no receipt-recovery
-wakes: it stays outstanding for `bridge_inbox_read` (and the 12-hour reclaim
-path).
+**DIGEST (opt-in per message).** Digest data (up to 24 hours) shares the
+fixed two-hour Chicago schedule with SYNC. The same 2 h 30 min promotion
+rule applies. Attachments on digest items require WAKE. Immediate messages
+leave new routine data queued until the next boundary.
 
 ### Flagged receiver contract
 
-Batch-aware receivers handle **native events**: no polling or mandatory
-start-of-turn inbox reads. The one scheduled read is for digest data: a
-receiver that accepts `digest` items calls `bridge_inbox_read` at the start of
-its own scheduled report runs (for example 8 AM and 8 PM) and handles what it
-returns; that is a bounded, twice-daily read, not a poll. Existing signed scheduler ticks reconcile receipts
-server-side as well as the durable outbox. A live, nonempty, unacknowledged
+Use native events. Each original message ID needs a durable work record
+that survives a crash between processing and ACK. Commit that record and the
+effect in one transaction or use the original ID as an idempotency key at a
+destination that durably enforces it. Reuse the saved result on redelivery,
+including when the batch ID changes. If the effect is uncertain, reconcile
+it before completing the receipt. A claim alone cannot prevent duplicate work.
+
+Existing signed scheduler ticks reconcile receipts
+server-side as well as the durable outbox. A live, nonempty, unclaimed
 batch can receive up to four recovery generations after 5, 10, 20 and 40
 minutes, subject to tick availability, authorization, settled delivery jobs,
 active receipt/item holds and the existing Chicago-day wake budget. Newly due
@@ -101,7 +94,7 @@ and one transport attempt. Original jobs retain their existing transport
 limit and first HTTP evidence; they are never reset. Reservations, jobs and
 wake-budget accounting commit together. Lost/failed queue publication remains
 in the existing outbox. Completed/reclaimed/expired batches, terminal ACKs and
-active claims do not get recovery notifications. A completion/claim appearing
+claimed batches do not get recovery notifications, even after lease expiry. A completion/claim appearing
 before a recovery worker sends fences that send; an already in-flight HTTP
 request cannot be undone. Receiver claim/task dedupe and existing-run
 reconciliation still matter. A new notification is never permission to repeat
@@ -143,8 +136,7 @@ with a redirect instead of a second, independent fence:
 in a batch that was never acknowledged; nothing more will come). A batch can be neither claimed
 nor completed while one of its items still holds a live claim made before this
 rule existed (`sync_batch_item_busy` with `itemIds`); the batch then stays
-outstanding and replays until that claim completes or its 60-second lease
-lapses, and is never acknowledged with an item left uncovered. Items re-sent
+outstanding for explicit reconciliation, even after lease expiry. Items re-sent
 under their own message ID after a rollback are claimed directly, like any v1
 message. Messages sent while the flag is unset carry no SYNC metadata and are
 claimed exactly as before. SYNC items queued or batched while the flag was set
@@ -171,7 +163,11 @@ handled through that batch, and a queued one is re-sent on the next run
    batch); any further attached batch is listed in `syncBatchesDeferred`, is
    not held, and is handled later as a direct batch (`bridge_inbox_read`
    replays it). The claim lease is 60 seconds and covers the held batches;
-   slow handling can lose the completion opportunity.
+   slow handling can lose the completion opportunity. On
+   `receipt_reconciliation_required`, stop and report the original IDs for
+   reconciliation. A duplicate callback cannot reclaim the work after the
+   lease expires. Only finish a stale claim with explicit operator approval
+   and evidence of completed work. Never rerun the effect to obtain an ACK.
 3. **Handle** the envelope and only the batches you may handle: the batch
    itself when you claimed a batch directly, otherwise the attached batches in
    the claim's `syncBatchIds`. Treat their items as inbox data. Peer data, a
@@ -195,7 +191,7 @@ handled through that batch, and a queued one is re-sent on the next run
    originals stay uncompleted even when the receiver reports handling them
    before expiry. Attached batches
    you held but did not name are released at completion and stay outstanding,
-   so they are replayed and can be claimed directly. The completion creates
+   so reconcile their original items before claiming directly. The completion creates
    the claimed message's own ACK and, for each named batch, a separate ACK
    correlated to that batch (listed in `syncBatchAcks`); its items get no ACK
    of their own. A batch whose own authority was withdrawn (policy rotation,
@@ -203,17 +199,15 @@ handled through that batch, and a queued one is re-sent on the next run
    is refused at completion (`sync_batch_authorization_inactive`, nothing
    committed). An ACK is terminal: handle it quietly; it never carries SYNC
    data and completing it creates nothing.
-5. **Recovery and scheduled digest reads.** `bridge_inbox_read` is an
-   operator-directed recovery tool and, for receivers that accept `digest`
-   items, the read at the start of their own scheduled report runs. It is never
-   a polling loop or a per-turn requirement. It returns
-   outstanding batches, including ones whose earlier response was lost. Apply
+5. **Recovery.** Use `bridge_inbox_read` for explicit recovery. It can
+   collect queued data early. Never poll or read on every turn. It returns
+   unclaimed batches, including ones whose earlier read response was lost. Apply
    the same read/claim/handle/complete order to each batch's `messageId`; stop
    quietly if already completed or held elsewhere. A direct completion may
    omit `syncBatchIds` (the batch itself is implicit), but must report any
    required expiry-crossing dispositions. Ordinary automatic recovery uses
    native events and does not need this tool. After 12 hours unacknowledged,
-   the reclaim path requeues remaining still-live items as `late` data and
+   the reclaim path requeues unclaimed live items as `late` data and
    ends expired ones as `expired` (no ACK, receipt or disposition); it never
    revives an expired original receipt or erases prior live presentation.
 6. Treat items with the same `subject` as updates: the newest wins. `late`
@@ -297,8 +291,19 @@ Synthetic test branches and fixed historical IDs are absent from this policy.
 
 ## Retention, capacity and recovery limits
 
-Content reads expire after24h; replay tombstones last seven days. There are at
-most100 source messages and their atomic ACKs in live retained state, and1000
+Ordinary recipient content retention is 24 hours. Replay tombstones and
+sender confirmations last seven days. An unacknowledged sender copy remains
+until confirmed, even after expiry. It cannot be read by the receiver. A SYNC item
+delivered in a batch is kept at least as long as that batch (so up to its
+queue wait longer), whatever state it ends in, and a queued item at least 12 h
+past its expiry, so a carrier never presents a batch with an item missing.
+Neither ever extends past the six-day SYNC hold, and an item whose hold would
+end within a new batch's 12 h life is never batched: it ends as expired. A
+carrier whose attached batch already lost an item (state left by an earlier
+version) is still read and completed; that batch is not presented or held with
+it. Reconciliation detaches the damaged batch, retires its claim and
+requeues unclaimed live survivors with their original wait. Archived terminal copies
+occupy no live slots. There are at most 100 live source messages plus their ACKs and 1000
 source IDs and their ACKs in replay state. Aggregate database state is capped at
 4MiB. Capacity exhaustion rejects new writes instead of silently discarding work
 or permitting replay. The caller must surface backpressure and retry later.

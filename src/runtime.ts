@@ -116,6 +116,12 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     throw new BridgeError('task_runtime_configuration_required', 503);
   if (taskOptedIn) validateTaskCapabilityOptions(taskOptions!); // enabled === true implies options.
   const provider = providerConfiguration(env.BRIDGE_OAUTH_ISSUER);
+  // Select a protocol field name once, shared by the verifier, tasks and
+  // stored access policy. No arbitrary configuration value enters the digest.
+  const configuredClaim = env.BRIDGE_OAUTH_SCOPE_CLAIM;
+  const scopeClaim = !configuredClaim || configuredClaim === 'scope' ? 'scope' :
+    configuredClaim === 'scp' ? 'scp' : configuredClaim === 'scopes' ? 'scopes' : null;
+  if (!scopeClaim) throw new BridgeError(taskOptedIn ? 'task_access_configuration_required' : 'provider_configuration_required', 503);
   const identityConfigured = !!provider &&
     (!!env.BRIDGE_ALLOWED_SUBJECT || /^[a-f0-9]{64}$/.test(env.BRIDGE_ALLOWED_SUBJECT_SHA256 || ''));
   const contractReady = identityConfigured && env.BRIDGE_OAUTH_CONTRACT_VERIFIED === 'true';
@@ -146,7 +152,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
   const policyIds = Object.fromEntries(PEER_IDS.map(role => [role, identityConfigured
     ? authorizationPolicyId({ issuer: provider!.issuer, audience: resourceFor(role), role,
       subject: env.BRIDGE_ALLOWED_SUBJECT, subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256,
-      scopeClaim: env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope' }) : null])) as PolicyIds;
+      scopeClaim }) : null])) as PolicyIds;
   // Private attachments: read per invocation; off unless BRIDGE_ATTACHMENTS_ENABLED
   // is 'true' and the Blob store ID (and any size limit) validate. While off, no
   // attachment tool, state, credential or limit read, or provider call
@@ -197,7 +203,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       ...(digestFlushTimes(env[DIGEST_FLUSH_FLAG]).configured ? { digestFlushTimesValid: digestFlushTimes(env[DIGEST_FLUSH_FLAG]).valid } : {}) };
   }
   const taskPolicy = { issuer: provider?.issuer, subject: env.BRIDGE_ALLOWED_SUBJECT,
-    subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256, scopeClaim: env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope' };
+    subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256, scopeClaim };
   const tasksReady = () => taskOptedIn && contractReady && env.BRIDGE_OAUTH_CONTRACT_VERIFIED === 'true' && readiness().deliveryEnabled;
   if (taskOptedIn) {
     if (!tasksReady()) throw new BridgeError('task_runtime_policy_required', 503);
@@ -246,13 +252,13 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     authorize = async (input, canary) => (await nativeAccess(input, canary)) && (!accessAllowed || await accessAllowed(input));
     const worker = new DeliveryWorker({ store, protector, transport, policyId: policyIds[EVENTS_PEER],
       messagePolicyIds: policyIds, clock, accessAllowed: authorize, webhookSender: nativeSender, enabled: delivery });
-    queue = createQueueAdapter({ client, store, worker, clock, enabled: delivery, maintenanceEnabled: true });
+    queue = createQueueAdapter({ client, store, worker, policyIds, clock, enabled: delivery, maintenanceEnabled: true });
     const peer = peerSettings();
     diagnostic = createWebhookDiagnostic({ store, ...destination(),
       transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
       until: peer.diagnosticUntil, clock });
     bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus, quietAcks,
-      digestFlushTimes: () => digestFlushTimes(env[DIGEST_FLUSH_FLAG]).minutes,
+      receiptReconciliation: () => env.BRIDGE_RECEIPT_RECONCILIATION,
       admitAttachments: (state, envelope, principal, now) => {
         const config = attachmentSettings();
         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);
@@ -310,7 +316,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       // identityConfigured implies a provider.
       const verify = createAccessVerifier({ issuer: provider!.issuer, audience: resourceFor(role),
         subject: env.BRIDGE_ALLOWED_SUBJECT, subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256,
-        scopeClaim: env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope', role, keyResolver: resolver! }); // Present with a provider (or injected).
+        scopeClaim, role, keyResolver: resolver! }); // Present with a provider (or injected).
       const run = (method: BridgeMethod) => async (...args: [VerifiedPrincipal, unknown]) => {
         if (['sendMessage', 'claim', 'complete'].includes(method) && !readiness().deliveryEnabled) {
           // Narrow server-armed exception: the fixed canary source and its ACK only.

@@ -24,5 +24,38 @@ jobs:
       - run: pnpm run build:cloudflare
       - run: pnpm run compile:check
       - run: pnpm test
+      # Worker release qualification: rebuild the live Worker's exact source
+      # (0e2dfb0; bundle sha256 checked by the tests) with its own lockfile, then
+      # run live -> this code -> live in real workerd on one persisted Durable
+      # Object: rollback safety, Friday recovery identity and the zero-loss
+      # acceptance matrix.
+      - name: Worker release qualification
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/baseline" 0e2dfb060bbea8c3df25cef2e0ff5d4e85d4e02d
+          git worktree add --detach "$RUNNER_TEMP/recovery" a35763b92566173cf67b6e6b150cd68e581f88de
+          # The historical projects predate pnpm. Import their locks with
+          # the exact overrides and hoisted layout used to build each Worker.
+          for reference in baseline recovery; do
+            (
+              cd "$RUNNER_TEMP/$reference"
+              node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const manifest = require('./package.json');
+          const locked = require('./package-lock.json').packages;
+          const pins = [...Object.keys(manifest.overrides), '@isaacs/nonrecursive-glob-match'];
+          const overrides = Object.fromEntries(pins.map(name => [name, locked['node_modules/' + name].version]));
+          fs.writeFileSync('pnpm-workspace.yaml', JSON.stringify({ overrides }));
+          NODE
+              pnpm import
+              pnpm install --frozen-lockfile --ignore-scripts --node-linker=hoisted
+              node scripts/build-cloudflare.ts
+            )
+          done
+          git worktree add --detach "$RUNNER_TEMP/main-reference" d913e93bf7c991cd6dabc3cc4df3177f77e5c87c
+          (cd "$RUNNER_TEMP/main-reference" && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:cloudflare)
+          export BRIDGE_FALLBACK_DIR="$RUNNER_TEMP/guarded-fallback"
+          sh scripts/rollback/build.sh "$RUNNER_TEMP/recovery" "$BRIDGE_FALLBACK_DIR"
+          export BRIDGE_MAIN_DIR="$RUNNER_TEMP/main-reference" BRIDGE_RECOVERY_DIR="$RUNNER_TEMP/recovery"
+          BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" node --test test/worker-rollback.test.ts test/worker-recovery-identity.test.ts
       - run: pnpm audit --audit-level moderate
       - run: python3 scripts/audit_repo.py
