@@ -449,3 +449,15 @@ test('Worker release, controlled clock: a live carrier whose attached batch the 
     assert.ok(done.ackMessageId);
   }
 });
+
+test('Worker release, controlled clock: a batch the candidate cuts late keeps its items through an immediate rollback',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  const w = await crossVersionWorld(); w.arm(); const as = w.who('old', 'friday');
+  await w.send('new', w.sync('jarvis'));                                                  // expires T+6h; ticks missed until T+12.5h
+  w.at(12.5 * HOUR); await w.tick('new');                                                 // cut late, live until T+24.5h
+  const b = Object.values(w.store.state.messages).find(m => m.syncBatch)!.envelope.id;
+  await w.bridges.old.read(as, { messageId: b }); const claim = await w.bridges.old.claim(as, { messageId: b });
+  await w.bridges.old.complete(as, { messageId: b, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [b] });
+  w.at(24 * HOUR + MINUTE); await w.tick('old');                                          // baseline retention runs
+  assert.deepEqual((await w.liveReads('old', 'friday')).filter(r => r !== 'ok'), []);
+});

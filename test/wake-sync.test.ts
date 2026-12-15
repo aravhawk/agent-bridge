@@ -2829,6 +2829,10 @@ test('digest class: a promotion the preparation window crosses is refused before
   const d = f.message('jarvis', { class: 'digest', expiresAt: iso(boundary - 500 + 12 * HOUR + 15 * MINUTE) });
   await assert.rejects(f.send(d), { message: 'invalid_message_lifetime' });
   assert.deepEqual(published, []); assert.equal(f.snapshot().messages[d.id], undefined);
+  // Final insertion keeps the bound on its own (staged past the window, or without a preparation).
+  const late = f.message('jarvis', { class: 'digest', kind: 'handoff_request', expiresAt: iso(f.clock() + 20 * HOUR) });
+  await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, f.principal('jarvis'), late)), { message: 'invalid_message_lifetime' });
+  assert.equal(f.snapshot().messages[late.id], undefined);
 });
 
 // An unacknowledged batch whose items expired is never re-sent: before this,
