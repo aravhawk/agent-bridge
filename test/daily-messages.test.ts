@@ -134,15 +134,40 @@ test('retention clears recipient access but preserves the unacknowledged sender 
   await assert.rejects(restarted.sendMessage(jarvis, { ...m, text: 'changed' }), /message_id_conflict/);
 });
 
-test('daily live-capacity backpressure preserves pending messages and reserves room for atomic ACKs', async () => {
-  const f = fixture(); await f.events.subscribe(jarvis, f.subscription);
-  const messages = [];
-  for (let i = 0; i < 100; i++) { if (i && i % 10 === 0) f.advance(60000); const m = f.message(); messages.push(m); await f.bridge.sendMessage(jarvis, m); }
+for (const release of ['ACK', 'terminal failure']) test(release + ' frees a dispatch slot while retained, including after restart', async () => {
+  const f = await readyFixture();
+  const first = f.message();
+  const original = await f.bridge.sendMessage(jarvis, first);
+  for (let i = 1; i < 100; i++) {
+    if (i % 10 === 0) f.advance(60000);
+    await f.bridge.sendMessage(jarvis, f.message());
+  }
   f.advance(60000);
-  await assert.rejects(f.bridge.sendMessage(jarvis, f.message()), /message_capacity_reached/);
-  const claim = await f.bridge.claim(friday, { messageId: messages[0]!.id });
-  assert.ok((await complete(f.bridge, friday, messages[0]!.id, claim.claimId)).ackMessageId);
-  assert.equal(Object.keys(f.store.snapshot().messages).length, 101);
+  const overflow = f.message(), sent = await f.bridge.sendMessage(jarvis, overflow);
+  assert.equal(sent.queued, true);
+  const store = new MemoryStore(f.store.snapshot()), posts: string[] = [];
+  const bridge = new Bridge({ store, dailyEnabled: true, clock: f.clock, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const worker = new DeliveryWorker({ store, clock: f.clock, enabled: true, accessAllowed: async () => true,
+    messagePolicyIds: { jarvis: policy, friday: policy }, webhookSender: async job => {
+      posts.push(job.messageId); return { status: job.messageId === first.id ? 400 : 200 };
+    } });
+  const id = sent.jobIds[0]!;
+  assert.equal((await worker.run(id)).attempted, false);
+  assert.equal(store.snapshot().jobs[id]!.attempts, 0);
+  if (release === 'ACK') {
+    const claim = await bridge.claim(friday, { messageId: first.id });
+    assert.ok((await complete(bridge, friday, first.id, claim.claimId)).ackMessageId);
+  } else {
+    await worker.run(original.jobIds[0]!);
+    assert.equal(store.snapshot().jobs[original.jobIds[0]!]!.state, 'dead');
+  }
+  assert.ok(store.snapshot().messages[first.id]);
+  f.advance(60000);
+  await Promise.all([worker.run(id), worker.run(id)]);
+  assert.equal((await bridge.sendMessage(jarvis, overflow)).duplicate, true);
+  f.advance(60000); await bridge.flushSync(); await worker.run(id);
+  assert.equal(posts.filter(key => key === overflow.id).length, 1);
+  assert.equal((await bridge.status(jarvis, { messageId: overflow.id })).deliveryState, 'uncertain');
 });
 
 test('a transient HTTP status cannot authorize repeating an urgent effect', async () => {

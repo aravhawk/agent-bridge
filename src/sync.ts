@@ -48,6 +48,7 @@ export const SYNC_TIME_ZONE = 'America/Chicago';
 // batch is attached to, or held by, one message stays within it, so the
 // documented read -> claim -> complete flow always fits one completion.
 export const MAX_SYNC_BATCH_IDS = 32;
+export const MAX_SYNC_ITEMS = 100;
 // One original notification generation plus at most four receipt-recovery
 // generations. Recovery jobs have ONE transport attempt each (original jobs
 // keep their existing five-attempt limit), so this is not a physical exactly-
@@ -544,7 +545,8 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
   const live = livePending(state, recipient, policyIds, now).filter(m => (m.sync?.queuedAt ?? m.storedAt) < before);
   if (!live.length) return null;
   // One owner per batch so its derived authority names a single principal.
-  const owner = live.at(-1)!.authorization.owner, items = live.filter(m => m.authorization.owner === owner);
+  const owner = live.at(-1)!.authorization.owner;
+  const items = live.filter(m => m.authorization.owner === owner).slice(0, MAX_SYNC_ITEMS);
   const sender = counterpart(recipient)!, id = randomUUID(); // Recipients are peer IDs.
   const expiresAt = now + SYNC_BATCH_TTL_MS;
   let envelope!: DailyEnvelope, serialized!: string;

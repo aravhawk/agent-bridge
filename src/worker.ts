@@ -4,13 +4,31 @@ import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
 import { signedHeaders } from './webhook.ts';
 import { EVENTS_PEER, PEER_IDS, peerCode } from './config.ts';
-import { URGENT_RETRY_MS } from './outbox.ts';
+import { confirmed, URGENT_RETRY_MS } from './outbox.ts';
 import { syncReceiptRecoveryAllowed } from './sync.ts';
 import type { DenialView } from './access.ts';
 import type { Protector, TransportRequest } from './webhook.ts';
 import type { WebhookSend } from './webhook-sender.ts';
 import type { BridgeState, Job, Millis, PolicyIds, Role, SealedCallback, Store, StoredMessage, Subscription,
   TransportOutcome } from './types.ts';
+
+// Overflow stays in the durable outbox. Recompute under the lease lock so
+// an ACK or a terminal job releases its place without a promotion write.
+// ACKs and batch pointers must be able to drain independently of direct work.
+function waitsForCapacity(state: BridgeState, message: StoredMessage, now: Millis, policies: PolicyIds | undefined): boolean {
+  if (!directWork(message)) return false;
+  let ahead = 0;
+  for (const other of Object.values(state.messages)) {
+    if (other.storedAt > message.storedAt ||
+        (other.storedAt === message.storedAt && other.envelope.id >= message.envelope.id) ||
+        !directWork(other) || confirmed(state, other.envelope.id) || !messageAccessAllowed(state, other, policies, now)) continue;
+    if (other.jobIds.some(id => {
+      const job = state.jobs[id];
+      return job?.state === 'pending' || job?.state === 'leased';
+    }) && ++ahead >= 100) return true;
+  }
+  return false;
+}
 
 /** Adapter evidence under DELIVERY_TRANSPORT_OUTCOME (restricted adapters mark one-shot sends terminal). */
 interface AdapterOutcome { terminal?: boolean; error?: string }
@@ -99,6 +117,10 @@ export class DeliveryWorker {
       }
       if (dispatchHeld(state, message, job)) {
         job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
+      }
+      if (waitsForCapacity(state, message, now, this.messagePolicyIds)) {
+        job.dueAt = Math.min(now + URGENT_RETRY_MS, message.authorization.expiresAt);
+        return null;
       }
       if (directWork(message)) job.beforeDispatch = true;
       job.state = 'leased'; job.leaseId = randomUUID(); job.leaseUntil = now + this.leaseMs; job.attempts++;

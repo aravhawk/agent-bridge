@@ -302,11 +302,15 @@ end within a new batch's 12 h life is never batched: it ends as expired. A
 carrier whose attached batch already lost an item (state left by an earlier
 version) is still read and completed; that batch is not presented or held with
 it. Reconciliation detaches the damaged batch, retires its claim and
-requeues unclaimed live survivors with their original wait. Archived terminal copies
-occupy no live slots. There are at most 100 live source messages plus their ACKs and 1000
-source IDs and their ACKs in replay state. Aggregate database state is capped at
-4MiB. Capacity exhaustion rejects new writes instead of silently discarding work
-or permitting replay. The caller must surface backpressure and retry later.
+requeues unclaimed live survivors with their original wait. Direct dispatch takes the oldest 100
+authorized, unconfirmed sources with pending or leased jobs. Additional jobs
+stay in the durable outbox and retry within a minute while authorized. ACKs
+and terminal jobs free their places independently of retention. Transport
+acceptance without confirmation stays uncertain. ACKs and batch pointers
+drain separately. A batch holds at most 100 items, leaving overflow queued
+for the next eligible batch. Replay IDs age out independently after seven
+days. The shared 4 MiB document limit still rejects writes atomically when
+storage is exhausted. Callers must surface that failure and retry later.
 
 Physical cleanup is best effort. Bounded cleanup callbacks can exhaust their
 twenty-attempt/TTL budget, so idle stored plaintext can remain indefinitely;

@@ -22,7 +22,7 @@ import type { McpTasks } from '../src/mcp.ts';
 import type { QueueSendOptions } from '../src/queue.ts';
 import type { SenderJob } from '../src/webhook-sender.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
-import type { JsonObject, Principal, StoredMessage, TaskOutput, Transition, VerifiedPrincipal } from '../src/types.ts';
+import type { JsonObject, Principal, TaskOutput, Transition, VerifiedPrincipal } from '../src/types.ts';
 
 /** A delivered event or verification body as the fixture records it. */
 interface DeliveryBody { type?: string; challenge?: string; name: string; data: { messageId: string } }
@@ -272,21 +272,17 @@ test('concurrent duplicate commands keep one task/notice and changed notice IDs 
   assert.equal(Object.keys(before.messages).length, 1); assert.equal(Object.keys(before.jobs).length, 1);
 });
 
-test('full v1 admission still enforces scope, return path, lifetime, capacity, canary and rate gates', async () => {
-  for (const scenario of ['scope', 'return_path', 'lifetime', 'capacity', 'canary']) {
+test('full v1 admission still enforces scope, return path, lifetime, canary and rate gates', async () => {
+  for (const scenario of ['scope', 'return_path', 'lifetime', 'canary']) {
     const f = await fixture({ subscribe: scenario !== 'return_path' }), command = f.create();
     let n = f.notice(), bearer;
     if (scenario === 'scope') bearer = await f.token('jarvis', [SCOPES.jarvis!.ack]);
     if (scenario === 'lifetime') n = f.notice({ expiresAt: new Date(start + hour + 1).toISOString() });
-    if (scenario === 'capacity') await f.store.transaction(state => {
-      for (let i = 0; i < 100; i++) state.messages[`capacity-fixture-${i}`] = {
-        envelope: { protocol: 'jarvis-friday/1', kind: 'status' }, retainUntil: start + hour } as unknown as StoredMessage; // Capacity filler.
-    });
     if (scenario === 'canary') f.bridge.canary = { messageId: randomUUID(), subscriptionId: 'sub_' + 'c'.repeat(64),
       from: start, until: start + 60000 };
     const before = f.state(), response = await f.command('jarvis', command, n, bearer);
     assert.equal(errorCode(response), { scope: 'insufficient_scope', return_path: 'return_subscription_required',
-      lifetime: 'invalid_message_lifetime', capacity: 'message_capacity_reached', canary: 'friday_canary_only' }[scenario]);
+      lifetime: 'invalid_message_lifetime', canary: 'friday_canary_only' }[scenario]);
     assert.deepEqual(f.state(), before); assert.equal(f.calls.length, 0);
   }
   const f = await fixture();
@@ -294,6 +290,17 @@ test('full v1 admission still enforces scope, return path, lifetime, capacity, c
   const before = f.state(), calls = f.calls.length;
   assert.equal(errorCode(await f.command('jarvis', f.create())), 'message_rate_limited');
   assert.deepEqual(f.state(), before); assert.equal(f.calls.length, calls);
+});
+
+test('retained replay IDs do not block notice staging or get evicted', async () => {
+  const f = await fixture(), n = f.notice();
+  await f.store.transaction(state => {
+    state.messageIds = Object.fromEntries(Array.from({ length: 1000 }, () =>
+      [randomUUID(), { hash: 'a'.repeat(64), kind: 'status', until: start + hour }]));
+  });
+  assert.equal(content(await f.command('jarvis', f.create(), n))!.phase, 'queued');
+  assert.equal(Object.keys(f.state().messageIds!).length, 1001);
+  assert.ok(f.state().messages[n.messageId]);
 });
 
 test('return-path withdrawal after prearm rolls back final task/notice mutation', async () => {

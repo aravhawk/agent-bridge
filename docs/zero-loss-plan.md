@@ -117,6 +117,6 @@ outage can still delay a batch past expiry. The four early checks back off
 from five to forty minutes. Unconfirmed items remain visible, even after
 expiry, withdrawal or replacement by a newer update. When ordinary
 cleanup runs, move terminal copies to a sender archive. They no longer
-occupy the 100 live slots. Keep replacement links for collapsed updates.
+occupy dispatch slots. Keep replacement links for collapsed updates.
 The archive shares the existing 4 MiB store limit. Storage exhaustion rejects
 writes explicitly. This change adds no automatic deletion of unconfirmed data.

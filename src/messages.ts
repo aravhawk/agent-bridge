@@ -178,17 +178,11 @@ export function retainMessages(state: BridgeState, now: Millis): void {
     if (entry.until <= now) delete state.messageIds![id];
   }
 }
-export function checkMessageCapacity(state: BridgeState): void {
-  if (Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
-      Object.values(state.messageIds || {}).filter(m => m.kind !== 'ack').length >= 1000) fail('message_capacity_reached', 429);
-}
 export function reserveMessage(state: BridgeState, envelope: Envelope, hash: string, now: Millis): Millis | undefined {
   state.messageIds ||= {};
   if (state.messageIds[envelope.id]) fail('message_id_conflict', 409);
-  // At most 100 live source messages + their 100 atomic ACKs. Seven-day
-  // tombstones cap at 1,000 source IDs + their ACKs. Backpressure beats eviction
-  // that would silently allow a replay or discard an unhandled request.
-  if (envelope.kind !== 'ack') checkMessageCapacity(state);
+  // Keep replay evidence independently of dispatch capacity. The store's
+  // byte limit applies to the entire transaction, including queued work.
   // An ACK carries correlationId; its original's ID entry was reserved by this same path.
   const original = envelope.kind === 'ack' ? state.messages[envelope.correlationId as string] : null;
   const until = original ? state.messageIds[envelope.correlationId as string]!.until : now + IDEMPOTENCY_RETENTION_MS;
