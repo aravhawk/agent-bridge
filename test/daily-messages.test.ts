@@ -8,7 +8,7 @@ import { MemoryStore, emptyState } from '../src/store.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES } from '../src/policy.ts';
 import { validateMessage, MESSAGE_PROTOCOL, retainMessages, CONTENT_RETENTION_MS, IDEMPOTENCY_RETENTION_MS } from '../src/messages.ts';
 import { createProtector } from '../src/webhook.ts';
-import { NativeEvents } from '../src/events.ts';
+import { appendDeliveryJobs, NativeEvents } from '../src/events.ts';
 import { DeliveryWorker } from '../src/worker.ts';
 import { createWebhookSender } from '../src/webhook-sender.ts';
 import { createRuntime } from '../src/runtime.ts';
@@ -718,6 +718,66 @@ test('100 live digests survive expiry and requeue at the limit, including legacy
   assert.ok(!end.receipts[original!.envelope.id]);
 });
 
+test('expiry of a carrier cannot borrow the space for a claimed terminal ACK', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'digest', text: 'expiry ' + i,
+      expiresAt: new Date(start + 23 * 3600000).toISOString() }));
+  }
+  const batch = (await z.flush())!;
+  assert.equal(Object.keys(batch.syncBatch.rollbackRetention!).length, 101);
+  z.advance(12 * 3600000 - 30000);
+  const urgent = z.message('friday');
+  await z.bridge.sendMessage(friday, urgent);
+  const work = await z.bridge.claim(jarvis, { messageId: urgent.id });
+  const messageId = (await complete(z.bridge, jarvis, urgent.id, work.claimId)).ackMessageId!;
+  const claim = await z.bridge.claim(friday, { messageId });
+  await z.fill();
+  z.advance(31000);
+  await z.bridge.status(friday, { messageId: urgent.id });
+  const expired = z.snap().messages[batch.envelope.id]!.syncBatch!;
+  assert.ok(!expired.rollbackRetention && !expired.reclaimedAt);
+  await z.bridge.read(jarvis, { messageId: urgent.id });
+  const args = { messageId, claimId: claim.claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) };
+  await z.bridge.complete(friday, args);
+  assert.equal((await z.bridge.complete(friday, args)).duplicate, true);
+  const end = z.snap();
+  assert.equal(end.receipts[messageId]!.state, 'complete');
+  assert.ok(batch.syncBatch.itemIds.every(id => !end.receipts[id] && end.senderOutbox?.[id]));
+});
+
+for (const lane of ['sync', 'digest']) for (const paths of [1, 5])
+test('staggered native failures keep independent recovery space for ' + lane + ' with ' + paths + ' destinations', async t => {
+  const z = await durableFixture(paths); t.after(() => z.db.close());
+  const from = paths === 1 ? 'jarvis' : 'friday', ids: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const item = z.message(from, { class: lane, text: 'staggered ' + i,
+      expiresAt: new Date(start + (lane === 'sync' ? 11 : 23) * 3600000).toISOString() });
+    await z.bridge.sendMessage(paths === 1 ? jarvis : friday, item);
+    ids.push(item.id);
+  }
+  z.bridge.wakeSync = () => [];
+  assert.deepEqual([...(await z.bridge.flushSync()).dispatch].sort(), [...ids].sort());
+  await z.bridge.markSyncDispatched(ids);
+  const batches = new Set<string>();
+  for (const id of ids) {
+    await z.fill();
+    await z.store.transaction(s => {
+      assert.equal(s.messages[id]!.jobIds.length, paths);
+      for (const key of s.messages[id]!.jobIds) s.jobs[key]!.state = 'dead';
+    });
+    z.advance(60001);
+    const [batch] = (await z.bridge.flushSync()).dispatch;
+    assert.ok(batch && !batches.has(batch));
+    batches.add(batch);
+    const s = z.snap();
+    assert.deepEqual(s.messages[batch]!.syncBatch!.itemIds, [id]);
+    assert.ok(s.messages[id]!.sync!.nativeFailed && !s.receipts[id] && s.senderOutbox?.[id]);
+    await z.bridge.markSyncDispatched([batch]);
+  }
+});
+
 for (const separate of [true, false]) test('failed native digests fit at capacity with ' +
   (separate ? 'separate requeue and batch cut' : 'atomic requeue and batch cut'), async t => {
   const z = await durableFixture(separate ? 1 : 5); t.after(() => z.db.close());
@@ -730,13 +790,18 @@ for (const separate of [true, false]) test('failed native digests fit at capacit
     ids.push(item.id);
   }
   z.bridge.wakeSync = () => [];
-  const native = await z.bridge.flushSync();
-  assert.deepEqual([...native.dispatch].sort(), [...ids].sort());
-  await z.bridge.markSyncDispatched(ids);
+  // Old writers could convert an entire window without funding 100
+  // independent failures. Recreate their settled jobs under the same IDs.
   await z.store.transaction(s => {
-    // The jobs failed before transport, so no receiver could have acted.
-    assert.equal(s.messages[ids[0]!]!.jobIds.length, separate ? 1 : 5);
-    for (const id of ids) for (const key of s.messages[id]!.jobIds) s.jobs[key]!.state = 'dead';
+    for (const id of ids) {
+      const m = s.messages[id]!, sync = m.sync!, q = s.syncQueues![m.envelope.to]!;
+      delete q.pending[sync.slot ?? sync.key!];
+      delete sync.slot;
+      Object.assign(sync, { state: 'delivered', via: 'native', deliveredAt: z.clock() });
+      m.jobIds = appendDeliveryJobs(s, m.envelope, z.clock());
+      assert.equal(m.jobIds.length, separate ? 1 : 5);
+      for (const key of m.jobIds) s.jobs[key]!.state = 'dead';
+    }
     if (separate) reconcileSync(s, 'friday', { jarvis: policy, friday: policy }, z.clock());
   });
   await z.fill();
@@ -753,6 +818,42 @@ for (const separate of [true, false]) test('failed native digests fit at capacit
   assert.deepEqual([...end.messages[replacement]!.syncBatch!.itemIds].sort(), [...ids].sort());
   assert.ok(ids.every(id => end.messages[id]!.sync!.nativeFailed && !end.receipts[id] && end.senderOutbox?.[id]));
   assert.equal(z.hits.length, 0);
+});
+
+test('a mixed full cut funds digest expiry even when both lanes still have pending items', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  for (let i = 0; i < 102; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const digest = i === 0 || i === 101;
+    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: digest ? 'digest' : 'sync', text: 'mixed ' + i,
+      expiresAt: new Date(start + (digest ? 23 : 11) * 3600000).toISOString() }));
+  }
+  await z.store.transaction(s => {
+    for (const m of Object.values(s.messages)) Object.assign(m.sync!, { nativeFailed: true, redeliveries: 1 });
+  });
+  await z.fill();
+  const batch = (await z.flush())!;
+  assert.equal(batch.syncBatch.itemIds.length, 100);
+  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 2);
+});
+
+test('rollback uses the funded batch when independent native failures would exceed capacity', async t => {
+  const z = await durableFixture(5); t.after(() => z.db.close());
+  const ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const m = z.message('friday', { class: 'digest', text: 'overflow ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(friday, m);
+    ids.push(m.id);
+  }
+  z.bridge.wakeSync = () => [];
+  await z.fill();
+  const result = await z.bridge.flushSync();
+  assert.equal(result.dispatch.length, 1);
+  const s = z.snap(), batch = s.messages[result.dispatch[0]!]!;
+  assert.deepEqual([...batch.syncBatch!.itemIds].sort(), [...ids].sort());
+  assert.equal(batch.jobIds.length, 5);
+  assert.ok(ids.every(id => !s.messages[id]!.jobIds.length && !s.receipts[id] && s.senderOutbox?.[id]));
 });
 
 test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cannot take every slot', async t => {

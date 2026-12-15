@@ -1,3 +1,4 @@
+import { nativeDispatchFits } from './completion-capacity.ts';
 import { held, holdClaim } from './reconciliation.ts';
 import { retryUrgent, urgentAllowed } from './outbox.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -762,9 +763,9 @@ export function flushDue(state: BridgeState, now: Millis,
     let reason: string | null;
     if (!recipients.includes(recipient)) {
       const native: string[] = [];
-      for (const item of live) {
-        // Live items are pending SYNC data.
-        if (item.sync!.nativeFailed || !messageAccessAllowed(state, item, policyIds, now)) continue;
+      const eligible = live.filter(item => !item.sync!.nativeFailed && messageAccessAllowed(state, item, policyIds, now));
+      const fits = nativeDispatchFits(state, new Set(eligible.map(item => item.envelope.id)));
+      for (const item of fits ? eligible : []) {
         const jobIds = appendDeliveryJobs(state, item.envelope, now, { cause: 'native' });
         if (!jobIds.length) continue;
         item.jobIds = jobIds; native.push(item.envelope.id);

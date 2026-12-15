@@ -1,6 +1,6 @@
 import { EVENTS_PEER } from './config.ts';
 import { BridgeError } from './policy.ts';
-import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES } from './sync.ts';
+import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES, SYNC_BATCH_TTL_MS } from './sync.ts';
 import type { BridgeState, SyncInfo } from './types.ts';
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
@@ -32,7 +32,7 @@ const REQUEUE = 1024; // queue key, redelivery count and batch links
 
 // Recompute under the existing writer lock, including work admitted by older
 // versions. No counters to migrate, double-release on retry, or lose on restart.
-export function completionReserve(state: BridgeState, claimsOnly = false): number {
+export function completionReserve(state: BridgeState, claimsOnly = false, converting?: ReadonlySet<string>): number {
   const subscriptions = Math.max(1, Object.keys(state.subscriptions).length);
   const paths = (role: string) => role === EVENTS_PEER ? subscriptions : 1;
   // A lost notification may require all four offers. Each committed
@@ -70,8 +70,13 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
       // A fallback can offer and claim without protecting retention. A
       // later read on the candidate writes one deadline per item plus the
       // carrier, even for an existing lease in the claims-only budget.
-      if (!b.rollbackRetention && b.itemIds.some(key => state.senderOutbox?.[key]))
-        reserve += 128 + 64 * b.itemIds.length;
+      // Retention may be restored before this recipient's next reclaim.
+      // Credit only the actual bytes already in the document so deleting
+      // the field at expiry cannot increase the combined charge.
+      if (b.itemIds.some(key => state.senderOutbox?.[key])) {
+        const paid = b.rollbackRetention ? bytes({ rollbackRetention: b.rollbackRetention }) - 1 : 0;
+        reserve += Math.max(0, 128 + 64 * b.itemIds.length - paid);
+      }
       const unclaimed = claim && !b.itemIds.some(key => state.messages[key]?.reconciliation);
       if (unclaimed) {
         reserve += retries(e.to, b.recovery?.generation);
@@ -106,11 +111,22 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
       // same queue. Its native jobs and the future batch are independent.
       const lapses = lapsesOf(sync);
       const hour = lapses ? 'due' : Math.floor((sync.queuedAt ?? m.storedAt) / 3600000);
-      const key = JSON.stringify([e.to, m.authorization.owner, hour, lapses]);
-      const remaining = Math.max(0, 2 - lapses);
-      const budget = carrier * cuts(remaining);
-      if (!windows.has(key)) { windows.add(key); reserve += budget; }
-      reserve += ITEM + PRESENT + (remaining + 1) * REQUEUE + Math.ceil(budget / MAX_SYNC_ITEMS);
+      // Native jobs can die on different ticks. An original that cannot
+      // outlive its first carrier needs just one independent cut. Keep
+      // that allowance through requeue, including in mixed windows.
+      const nativePath = viaNative || converting?.has(id);
+      if ((nativePath || sync.nativeFailed) && Date.parse(e.expiresAt) <= m.storedAt + SYNC_BATCH_TTL_MS) {
+        reserve += carrier + ITEM + PRESENT + REQUEUE;
+      } else {
+        // Longer-lived jobs need their own full recovery budget until
+        // all destinations are dead and recoverNative regroups them.
+        const dead = viaNative && m.jobIds.length > 0 && m.jobIds.every(k => state.jobs[k]?.state === 'dead');
+        const key = nativePath && !dead ? id : JSON.stringify([e.to, m.authorization.owner, hour, lapses]);
+        const remaining = Math.max(0, 2 - lapses);
+        const budget = carrier * cuts(remaining);
+        if (!windows.has(key)) { windows.add(key); reserve += budget; }
+        reserve += ITEM + PRESENT + (remaining + 1) * REQUEUE + Math.ceil(budget / MAX_SYNC_ITEMS);
+      }
       if (!viaNative && !sync.nativeFailed) reserve += native;
     }
     if (sync && !viaNative) continue;
@@ -134,6 +150,13 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
     }
   }
   return reserve;
+}
+
+// The pending native allowance already includes each new job, queue
+// pointer and direct receipt. Price independent recovery before splitting
+// the window. If it cannot fit, use the already-funded rollback batch.
+export function nativeDispatchFits(state: BridgeState, ids: ReadonlySet<string>): boolean {
+  return ids.size > 0 && bytes(state) + completionReserve(state, false, ids) <= MAX_STATE_BYTES;
 }
 
 // A pre-reservation version can have committed a claim with only a few

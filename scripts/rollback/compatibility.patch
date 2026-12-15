@@ -172,10 +172,14 @@ index 8186a1a..3612733 100644
        await db.query('COMMIT');
        return output;
 diff --git a/src/sync.ts b/src/sync.ts
-index a6554ce..2c1ddaa 100644
 --- a/src/sync.ts
 +++ b/src/sync.ts
-@@ -48,6 +48,7 @@ export const SYNC_TIME_ZONE = 'America/Chicago';
+@@ -1,3 +1,4 @@
++import { nativeDispatchFits } from './completion-capacity.ts';
+ import { held, holdClaim } from './reconciliation.ts';
+ import { due } from './recovery.ts';
+ import { createHash, randomUUID } from 'node:crypto';
+@@ -48,6 +49,7 @@
  // batch is attached to, or held by, one message stays within it, so the
  // documented read -> claim -> complete flow always fits one completion.
  export const MAX_SYNC_BATCH_IDS = 32;
@@ -183,7 +187,7 @@ index a6554ce..2c1ddaa 100644
  // One original notification generation plus at most four receipt-recovery
  // generations. Recovery jobs have ONE transport attempt each (original jobs
  // keep their existing five-attempt limit), so this is not a physical exactly-
-@@ -457,7 +458,8 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
+@@ -457,7 +459,8 @@
    const live = livePending(state, recipient, policyIds, now).filter(m => (m.sync?.queuedAt ?? m.storedAt) < cutoff);
    if (!live.length) return null;
    // One owner per batch so its derived authority names a single principal.
@@ -193,7 +197,20 @@ index a6554ce..2c1ddaa 100644
    const sender = counterpart(recipient)!, id = randomUUID(); // Recipients are peer IDs.
    const expiresAt = now + SYNC_BATCH_TTL_MS;
    let envelope!: DailyEnvelope, serialized!: string;
-@@ -701,7 +703,17 @@ export function flushDue(state: BridgeState, now: Millis,
+@@ -661,9 +664,9 @@
+     let reason: string | null;
+     if (!recipients.includes(recipient)) {
+       const native: string[] = [];
+-      for (const item of live) {
+-        // Live items are pending SYNC data.
+-        if (item.sync!.nativeFailed || !messageAccessAllowed(state, item, policyIds, now)) continue;
++      const eligible = live.filter(item => !item.sync!.nativeFailed && messageAccessAllowed(state, item, policyIds, now));
++      const fits = nativeDispatchFits(state, new Set(eligible.map(item => item.envelope.id)));
++      for (const item of fits ? eligible : []) {
+         const jobIds = appendDeliveryJobs(state, item.envelope, now);
+         if (!jobIds.length) continue;
+         item.jobIds = jobIds; native.push(item.envelope.id);
+@@ -701,7 +704,17 @@
      if (!batch) { results.push({ recipient, outcome: 'no_destination' }); continue; }
      // Attach only what fits one completion, oldest first. The rest stay
      // stranded, unchanged and unmarked, and are due again at the next run.
