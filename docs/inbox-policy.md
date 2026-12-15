@@ -138,7 +138,7 @@ ever overwrites a receipt held by another claim.
 stays readable by its `messageId`, but `bridge_receipt_claim` on it is refused
 with a redirect instead of a second, independent fence:
 `sync_item_in_batch` with `batchMessageId` (handle that batch instead),
-`sync_item_not_delivered` (still queued: collect it with `bridge_inbox_read`)
+`sync_item_not_delivered` (still queued: collect it with `bridge_inbox_read`),
 `sync_item_superseded` with `supersededBy`, or `sync_item_expired` (it expired
 in a batch that was never acknowledged; nothing more will come). A batch can be neither claimed
 nor completed while one of its items still holds a live claim made before this

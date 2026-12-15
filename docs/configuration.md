@@ -367,7 +367,8 @@ For an enabled recipient:
   and `late` (text and attachments withheld). When an unacknowledged batch
   lapses (12 hours), only its still-live items are re-queued; an expired item
   ends there with `bridge_status` showing `sync.state: "expired"`, `expiredAt`
-  and `presentedLive` (whether it was ever shown live) while the lapsed batch
+  and `presentedLive` (whether a batch ever showed it live; a read of the item by
+  its own ID is not recorded) while the lapsed batch
   is still stored. No ACK, receipt or disposition is recorded for it.
   Pending items, items in unacknowledged batches and items re-sent natively
   after a rollback but not yet completed are held past the 24-hour content

@@ -2904,3 +2904,51 @@ test('an expired item is kept while its lapsed batch is stored, so a carrier pre
   assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: later.id }), false);
   assert.equal(f.snapshot().messages[x.id], undefined);
 });
+
+test('reclaim of expired sync-class updates: newest wins (supersede before expiry), whatever expired', async () => {
+  // Two 6h SYNC updates on one subject in two lapsed batches: v1 is superseded, v2 ends as expired.
+  const f = await fixture();
+  const v1 = f.sync('jarvis', { subject: 'Deploy', text: 'v1' }); await f.send(v1);
+  await f.bridge.inboxRead(friday);
+  f.advance(HOUR);
+  const v2 = f.sync('jarvis', { subject: 'Deploy', text: 'v2' }); await f.send(v2);
+  await f.bridge.inboxRead(friday);
+  f.advance(13 * HOUR);
+  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual([f.snapshot().messages[v1.id]!.sync!.state, f.snapshot().messages[v1.id]!.sync!.supersededBy], ['superseded', v2.id]);
+  assert.equal(f.snapshot().messages[v2.id]!.sync!.state, 'expired');
+  // A same-subject WAKE admitted later is the newest update for an expired item too.
+  const g = await fixture();
+  const s1 = g.sync('jarvis', { subject: 'Owner' }); await g.send(s1);
+  await g.bridge.inboxRead(friday);
+  const wake = g.message('jarvis', { subject: 'Owner', text: 'decided' }); await g.send(wake);
+  await g.handle(friday, wake.id);
+  g.advance(13 * HOUR);
+  assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches, []);
+  assert.equal(g.snapshot().messages[s1.id]!.sync!.supersededBy, wake.id);
+  // A live older digest update is superseded by a newer one even though the newer one expired (newest wins).
+  const h = await fixture();
+  const d1 = long(h, { subject: 'Plan', text: 'd1' }); await h.send(d1);
+  await h.bridge.inboxRead(friday);
+  h.advance(HOUR);
+  const d2 = h.sync('jarvis', { subject: 'Plan', text: 'd2', expiresAt: iso(h.clock() + 3 * HOUR) }); await h.send(d2);
+  await h.bridge.inboxRead(friday);
+  h.advance(13 * HOUR);
+  assert.deepEqual((await h.bridge.inboxRead(friday)).syncBatches, []);
+  assert.equal(h.snapshot().messages[d1.id]!.sync!.supersededBy, d2.id);
+  assert.equal(h.snapshot().messages[d2.id]!.sync!.state, 'expired');
+});
+
+test('a superseded item is kept while its batch is stored, so a carrier presenting that batch still reads', async () => {
+  const f = await fixture();
+  const x = f.sync('jarvis', { subject: 'Topic' }); await f.send(x);
+  f.set(start + HOUR);
+  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const newer = f.message('jarvis', { subject: 'Topic', text: 'newer' }); await f.send(newer); await f.handle(friday, newer.id);
+  f.set(start + 13 * HOUR); await f.bridge.flushSync();
+  assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'superseded');
+  f.set(start + 24 * HOUR + MINUTE);
+  const carrier = f.message(); await f.send(carrier);
+  await f.store.transaction(s => { s.messages[carrier.id]!.syncBatchIds = [old]; });
+  assert.deepEqual((await f.bridge.read(friday, { messageId: carrier.id })).syncBatches!.map(b => b.messageId), [old]);
+});
