@@ -146,6 +146,14 @@ and a new claim must leave enough space to complete all claims. If even
 lossless sharing cannot fit a write, it fails explicitly and requires operator
 reconciliation. Never discard items to make space.
 
+The budget includes the first inventory of older messages and the larger
+expired status for unresolved IDs. When an item can return to the queue,
+reserve its actual encoded key size after normalization and JSON escaping.
+If earlier claims already exceed the budget, an existing claim can still
+finish when its ACK fits, it reduces both outstanding claim costs and the
+total claim shortfall, and it takes no new lease. The full document must
+always fit in 4 MiB.
+
 Build the fallback from the same reviewed revision as the candidate.
 The rollback recipe applies both patches to a35763b and includes the shared
 reservation code. Only the matching rebuilt fallback understands this storage

@@ -536,7 +536,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), 'e5ecbc2fe48b05d39e13c75894fdf0e0e28114cbadbc099cc885a86479fd1743');
+  if (guarded) assert.equal(sha256(guarded), 'f58c0c399f46971b92cbffbf1ecad546567142e70969bf695eb97b8d6ab10534');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -1060,6 +1060,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const id = randomUUID();
       const draft = { protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'jarvis', to: 'friday',
         kind: 'status', route: 'inbox', text: pressure && i ? 'a'.repeat(4096) : 'Qualification ' + i,
+        ...(mode === 'retention' ? { subject: '\u0958'.repeat(197) + String(i).padStart(3, '0') } : {}),
         sentAt: iso(now()), expiresAt: iso(mode === 'mixed' ? boundary + (i < 98 ? 0 : 12 * HOUR) + 3 * MINUTE
           : urgent ? now() + HOUR : boundary + (mode === 'retention' ? 13 * HOUR : mode === 'live' ? 5 * HOUR : 30000)),
         class: urgent ? 'wake' : mode === 'retention' || mode === 'mixed' ? 'digest' : 'sync' };
@@ -1140,7 +1141,18 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       assert.ok(!end.messages[carrier]!.syncBatch!.rollbackRetention);
       assert.ok(ids.every(key => !end.receipts[key] && end.senderOutbox?.[key]));
       assert.equal(handled.size, 1); assert.equal(duplicateEffects, 0);
-      console.log('Worker retention: terminal ACK committed across carrier expiry, 100 originals preserved');
+      // A standalone read must be able to restore all 100 normalized
+      // subject keys before a later cut can release any of their space.
+      for (const script of [newScript, rollback]) {
+        dir = await mkdtemp(join(tmpdir(), 'bridge-slot-pressure-'));
+        await swap(script, now()); await install(structuredClone(end), completionReserve(end));
+        const read = await call('friday', 'bridge_read', { messageId: ids[0] });
+        assert.ifError(read.error);
+        const restored = await state();
+        assert.deepEqual(Object.values(restored.syncQueues!.friday!.pending).sort(), [...ids].sort());
+        assert.ok(ids.every(key => !restored.receipts[key] && restored.senderOutbox?.[key]));
+      }
+      console.log('Worker retention: terminal ACK committed, 100 Unicode slots restored on each build');
       return;
     }
     if (urgent) {

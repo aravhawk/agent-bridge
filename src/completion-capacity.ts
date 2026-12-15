@@ -1,10 +1,21 @@
-import { EVENTS_PEER } from './config.ts';
+import { EVENTS_PEER, NAMES } from './config.ts';
 import { BridgeError } from './policy.ts';
 import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES, SYNC_BATCH_TTL_MS } from './sync.ts';
 import type { BridgeState, SyncInfo } from './types.ts';
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
+// A JSON field including its separator (also an upper bound for the first
+// field). Always charge the encoded key, including Unicode and JSON escapes.
+const field = (key: string, value: unknown) => bytes(key) + bytes(value) + 2;
+
+// On requeue the slot is the stored normalized key or an ID slot. Count
+// the largest representation, crediting only a slot already in the row.
+function slotGrowth(id: string, sync: SyncInfo, pending: boolean): number {
+  const byId = 'id:' + id, key = sync.key ?? byId;
+  const largest = Math.max(field(key, id), field(byId, id));
+  return pending ? Math.max(0, largest - field(sync.slot ?? key, id)) : largest;
+}
 
 // Byte budgets for the bounded protocol records, including JSON keys and
 // punctuation. Receipts can contain two 160-byte host IDs. An ACK can be
@@ -27,7 +38,7 @@ const PRESENT = 256; // per item, presentation, retention and reconciliation
 // with five minutes of sender skew can cross two 12h expiries. A native
 // attempt returning to the queue did not consume a batch lifetime.
 const cuts = (remaining: number) => 2 ** (remaining + 1) - 1;
-const REQUEUE = 1024; // queue key, redelivery count and batch links
+const REQUEUE = 1024; // redelivery count and batch links, excluding the variable slot
 // A full cut need not empty ANY window. It pays for its carrier plus
 // both possible survivor groups after expiry (one or zero lapses left).
 // Every original spends one equal share, regardless of its age. Carry
@@ -52,13 +63,30 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
   // An expired batch returns as one already-due group, never N singletons.
   const windows = new Set<string>();
   let reserve = 0;
+  const canary = (state[NAMES.canaryState] as { messageId?: string } | undefined)?.messageId;
+  let needsRegister = false;
   if (!claimsOnly) for (const job of Object.values(state.jobs)) {
     // Lease and transport result growth spends the same job budget.
     if (job.state === 'pending' || job.state === 'leased') reserve += Math.max(0, JOB - bytes(job));
   }
   for (const [id, m] of Object.entries(state.messages)) {
     const e = m.envelope, r = state.receipts[id];
-    if (!e.protocol || r?.state === 'complete' || (claimsOnly && !r)) continue;
+    if (!e.protocol) continue;
+    // A pre-outbox row may already be in debt. The first retention pass
+    // must be able to record the unresolved IDs and backfill old ACK proof
+    // without increasing the debt. Price the longer, expired state too.
+    if (!claimsOnly && e.kind !== 'ack' && !state.senderOutbox?.[id] && !state.messageIds?.[id]?.confirmation) {
+      if (!m.sync && !m.syncBatch && id !== canary) {
+        const saved = state.legacyUnresolved?.[id];
+        const limit = field(id, { expiresAt: e.expiresAt, recoveryState: 'expired_unacknowledged' });
+        reserve += Math.max(0, limit - (saved ? field(id, saved) : 0));
+        needsRegister = true;
+      }
+      const ackId = r?.batchAckMessageId ?? r?.ackMessageId;
+      if (r?.state === 'complete' && ackId && state.messageIds?.[id])
+        reserve += field('confirmation', { sender: e.from, ackId, batch: false, at: r.completedAt });
+    }
+    if (r?.state === 'complete' || (claimsOnly && !r)) continue;
     const claim = r?.state === 'claimed' ? 0 : CLAIM;
     if (e.kind === 'ack') {
       reserve += RECEIPT + claim;
@@ -85,6 +113,11 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
         reserve += Math.max(0, 128 + 64 * b.itemIds.length - paid);
       }
       const unclaimed = claim && !b.itemIds.some(key => state.messages[key]?.reconciliation);
+      if (r?.state === 'claimed') for (const key of b.itemIds) {
+        const item = state.messages[key];
+        if (item && !item.reconciliation && state.receipts[key]?.state !== 'complete')
+          reserve += field('reconciliation', 'batch');
+      }
       if (unclaimed) {
         reserve += retries(e.to, b.recovery?.generation);
         if (!m.jobIds.length) reserve += dispatch;
@@ -103,7 +136,7 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
           // Requeue preserves nativeFailed. Like the pending queue below,
           // never charge a second native dispatch for these originals.
           if (!original.sync.nativeFailed) reserve += native;
-          reserve += queueBudget(carrier, remaining) + 384;
+          reserve += queueBudget(carrier, remaining) + slotGrowth(key, original.sync, false) + 384;
         }
       }
       reserve += completion + BATCH + (unclaimed ? CLAIM : 0) +
@@ -122,6 +155,7 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
       // outlive its first carrier needs just one independent cut. Keep
       // that allowance through requeue, including in mixed windows.
       const nativePath = viaNative || converting?.has(id);
+      reserve += slotGrowth(id, sync, !viaNative);
       if ((nativePath || sync.nativeFailed) && Date.parse(e.expiresAt) <= m.storedAt + SYNC_BATCH_TTL_MS) {
         reserve += carrier + ITEM + PRESENT + REQUEUE;
       } else {
@@ -156,6 +190,7 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
         (timer.generation ? 0 : RECOVERY_METADATA) + 128 * attempts;
     }
   }
+  if (needsRegister && !state.legacyUnresolved) reserve += field('legacyUnresolved', {});
   return reserve;
 }
 
@@ -220,8 +255,16 @@ export function commitDocument(state: BridgeState, previous: string): string {
     const before = Buffer.byteLength(compactDocument(old));
     const priorClaims = completionReserve(old, true);
     const claims = completionReserve(state, true);
-    if (used <= MAX_STATE_BYTES && used + reserve <= Math.max(MAX_STATE_BYTES, before + oldReserve) &&
-        (used + claims <= MAX_STATE_BYTES || (used <= before && claims <= priorClaims))) return compact;
+    if (used > MAX_STATE_BYTES || used + reserve > Math.max(MAX_STATE_BYTES, before + oldReserve))
+      throw new BridgeError('bridge_store_capacity_reached', 503);
+    if (used + claims <= MAX_STATE_BYTES || (used <= before && claims <= priorClaims)) return compact;
+    // The old writer could leave several claims underfunded. Allow a real
+    // completion to spend bytes only if it strictly reduces both the claim
+    // reserve and the total shortfall, without acquiring any new lease.
+    if (claims < priorClaims && used + claims < before + priorClaims &&
+        Object.entries(old.receipts).some(([id, r]) => r.state === 'claimed' && state.receipts[id]?.state === 'complete') &&
+        !Object.entries(state.receipts).some(([id, r]) => r.state === 'claimed' && old.receipts[id]?.claimId !== r.claimId))
+      return compact;
   }
   throw new BridgeError('bridge_store_capacity_reached', 503);
 }

@@ -918,6 +918,105 @@ test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cann
   }
 });
 
+test('pre-outbox inventory and expiry leave room for an existing claim in legacy debt', async t => {
+  const f = await readyFixture(), ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) f.advance(60001);
+    ids.push((await f.bridge.sendMessage(jarvis, f.message())).messageId);
+  }
+  const first = ids[0]!, next = ids[1]!;
+  const claim = await f.bridge.claim(friday, { messageId: first });
+  const seeded = f.store.snapshot();
+  delete seeded.senderOutbox; delete seeded.legacyUnresolved;
+  for (const m of Object.values(seeded.messages)) delete m.reconciliation;
+  seeded.padding = '';
+  seeded.padding = 'x'.repeat(MAX_STATE_BYTES - 500000 - Buffer.byteLength(serialize(seeded)));
+  assert.ok(completionReserve(seeded) > 500000);
+  const { db, store } = sqlite(); t.after(() => db.close());
+  store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
+  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'],
+    messagePolicyIds: { jarvis: policy, friday: policy } });
+  await b.status(jarvis, { messageId: first });
+  await b.read(friday, { messageId: next });
+  assert.deepEqual((await b.flushSync()).dispatch, []);
+  const inventory = () => store.transaction(s => Object.values(s.legacyUnresolved ?? {}));
+  assert.equal((await inventory()).length, 100);
+  assert.ok((await b.claim(friday, { messageId: next })).claimId);
+  const done = await complete(b, friday, first, claim.claimId);
+  assert.ok(done.ackMessageId);
+  assert.equal((await complete(b, friday, first, claim.claimId)).ackMessageId, done.ackMessageId);
+  f.advance(3600001);
+  await b.flushSync();
+  const pending = await inventory();
+  assert.equal(pending.length, 99);
+  assert.ok(pending.every(entry => entry.recoveryState === 'expired_unacknowledged'));
+  assert.equal(await store.transaction(s => Object.values(s.messages).filter(m => m.envelope.kind === 'ack').length), 1);
+});
+
+test('only a shrinking claim deficit may spend folded legacy space above the claim budget', async t => {
+  const f = await readyFixture(), claims = [];
+  for (let i = 0; i < 2; i++) {
+    const { messageId } = await f.bridge.sendMessage(jarvis, f.message());
+    claims.push({ messageId, ...(await f.bridge.claim(friday, { messageId })) });
+  }
+  const seeded = f.store.snapshot(), folded = structuredClone(seeded);
+  for (const [id, entry] of Object.entries(folded.senderOutbox!))
+    Object.assign(entry, { envelope: undefined, envelopeRef: id });
+  folded.padding = '';
+  seeded.padding = 'x'.repeat(MAX_STATE_BYTES - 8000 - Buffer.byteLength(serialize(folded)));
+  assert.ok(completionReserve(seeded, true) > 8000);
+  const { db, store } = sqlite(); t.after(() => db.close());
+  store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
+  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  await assert.rejects(store.transaction(s => { s.other = 'unrelated growth'; }), /bridge_store_capacity_reached/);
+  const acks = new Set<string>();
+  for (const { messageId, claimId } of claims) {
+    const done = await complete(b, friday, messageId, claimId);
+    assert.ok(done.ackMessageId);
+    assert.equal((await complete(b, friday, messageId, claimId)).ackMessageId, done.ackMessageId);
+    acks.add(done.ackMessageId);
+    const document = store.inspect(store.status().revision!).document;
+    assert.ok(Buffer.byteLength(document) <= MAX_STATE_BYTES);
+    if (acks.size === 1) assert.ok(Buffer.byteLength(document) + completionReserve(JSON.parse(document), true) > MAX_STATE_BYTES);
+  }
+  assert.equal(acks.size, 2);
+  assert.equal(await store.transaction(s => Object.values(s.messages).filter(m => m.envelope.kind === 'ack').length), 2);
+});
+
+for (const [character, recoveries] of [['\u0958', 0], ['あ', 4], ['"', 0]] as const)
+test('encoded queue slots survive standalone expiry at capacity, code point ' + character.codePointAt(0), async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const subject = character.repeat(197) + String(i).padStart(3, '0');
+    const m = z.message('jarvis', { class: 'digest', subject, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(jarvis, m);
+    ids.push(m.id);
+  }
+  z.advance(2 * 3600000);
+  await z.fill();
+  const [messageId] = (await z.bridge.flushSync()).dispatch;
+  assert.ok(messageId);
+  await z.bridge.markSyncDispatched([messageId]);
+  if (recoveries) await z.bridge.read(friday, { messageId });
+  for (let i = 0; i < recoveries; i++) {
+    assert.ok((await z.worker.run(z.snap().messages[messageId]!.jobIds.at(-1)!)).transportAccepted);
+    z.advance(5 * 60000 * 2 ** i + 1);
+    assert.deepEqual((await z.bridge.flushSync()).dispatch, [messageId]);
+    await z.bridge.markSyncDispatched([messageId]);
+  }
+  await z.fill();
+  const batch = z.snap().messages[messageId]!;
+  assert.equal(batch.syncBatch!.recovery?.generation ?? 0, recoveries);
+  z.advance(Date.parse(batch.envelope.expiresAt!) - z.clock() + 1);
+  await z.bridge.read(friday, { messageId: ids[0]! });
+  const s = z.snap();
+  assert.deepEqual(Object.values(s.syncQueues!.friday!.pending).sort(), [...ids].sort());
+  assert.ok(ids.every(id => s.senderOutbox?.[id] && !s.receipts[id]));
+  assert.ok(Buffer.byteLength(serialize(s)) + completionReserve(s) <= MAX_STATE_BYTES);
+});
+
 test('legacy space debt rejects new prearms and protects prior claims during other writes', async t => {
   const f = await readyFixture();
   const a = await f.bridge.sendMessage(jarvis, f.message());
