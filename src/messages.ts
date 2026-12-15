@@ -113,6 +113,9 @@ export const SYNC_HOLD_MS = 6 * 86400000;
 function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   if (!(m.storedAt + SYNC_HOLD_MS > now)) return false;
   if (m.sync?.state === 'pending') return true;
+  // Ended (expired or superseded) after delivery in a batch: kept while that
+  // batch is stored, so a carrier still presenting it never finds an item missing.
+  if ((m.sync?.state === 'expired' || m.sync?.state === 'superseded') && m.sync.batchId) return !!state.messages[m.sync.batchId];
   // Re-sent natively after a rollback: held until completed or recovered.
   if (m.sync?.state === 'delivered' && m.sync.via === 'native') return state.receipts[m.envelope.id]?.state !== 'complete';
   const batch = m.syncBatch ? m : m.sync?.state === 'delivered' && m.sync.batchId ? state.messages[m.sync.batchId] : null;

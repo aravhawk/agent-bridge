@@ -138,8 +138,9 @@ ever overwrites a receipt held by another claim.
 stays readable by its `messageId`, but `bridge_receipt_claim` on it is refused
 with a redirect instead of a second, independent fence:
 `sync_item_in_batch` with `batchMessageId` (handle that batch instead),
-`sync_item_not_delivered` (still queued: collect it with `bridge_inbox_read`)
-or `sync_item_superseded` with `supersededBy`. A batch can be neither claimed
+`sync_item_not_delivered` (still queued: collect it with `bridge_inbox_read`),
+`sync_item_superseded` with `supersededBy`, or `sync_item_expired` (it expired
+in a batch that was never acknowledged; nothing more will come). A batch can be neither claimed
 nor completed while one of its items still holds a live claim made before this
 rule existed (`sync_batch_item_busy` with `itemIds`); the batch then stays
 outstanding and replays until that claim completes or its 60-second lease
@@ -212,7 +213,8 @@ handled through that batch, and a queued one is re-sent on the next run
    omit `syncBatchIds` (the batch itself is implicit), but must report any
    required expiry-crossing dispositions. Ordinary automatic recovery uses
    native events and does not need this tool. After 12 hours unacknowledged,
-   the existing reclaim path requeues remaining items as `late` data; it never
+   the reclaim path requeues remaining still-live items as `late` data and
+   ends expired ones as `expired` (no ACK, receipt or disposition); it never
    revives an expired original receipt or erases prior live presentation.
 6. Treat items with the same `subject` as updates: the newest wins. `late`
    alone does not mean expired: check each item's `expiresAt` before handling.
@@ -222,7 +224,8 @@ handled through that batch, and a queued one is re-sent on the next run
    presented live, its batch disposition is automatically `skipped_expired`.
    If previously presented live but expired before completion, the server
    refuses with `sync_batch_disposition_required`; rereading cannot erase that
-   ambiguity, even after reclaim/pruning of an earlier batch. Use optional
+   ambiguity, even after a live item is requeued and an earlier batch is
+   reclaimed or pruned. Use optional
    `syncItemDispositions` (at most 100 unique items,
    only in batches this completion holds/acknowledges):
    `{batchMessageId, messageId, disposition: "skipped_expired"}` if not handled,
