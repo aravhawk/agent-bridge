@@ -82,7 +82,8 @@ export function createWebhookSender({ enabled = false, contractVerified = false,
   let probeAttempted = false;
   return async (job: SenderJob): Promise<SendResult> => {
     const body = candidateBody(job);
-    if (probeOnly && (job.messageId !== probeMessageId || job.attempts !== 1 || probeAttempted)) {
+    // The one-shot probe is the first wake only, never a receipt recovery.
+    if (probeOnly && (job.messageId !== probeMessageId || job.attempts !== 1 || probeAttempted || job.syncRecoveryGeneration !== undefined)) {
       fail(peerCode('contract_probe_exhausted'));
     }
     // Spend the probe before awaiting; timeouts/ambiguous HTTP results are not

@@ -64,9 +64,9 @@ test('a SYNC receipt recovery is sent with its own canonical per-generation iden
   for (const auth of ['bearer', 'standard-webhooks'] as const) {
     const send = createWebhookSender({ ...config, auth, ...(auth === 'bearer' ? {} : { secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') }),
       transport: async (_url, request) => { calls.push(request); return { status: 202 }; } });
-    for (const generation of [1, 4]) assert.deepEqual(await send(recovery(generation)), { status: 202 });
-    // Retries of one generation carry the same identity (Standard Webhooks webhook-id).
-    if (auth === 'standard-webhooks') assert.deepEqual(calls.slice(-2).map(c => c.headers['webhook-id']), [recovery(1).eventId, recovery(4).eventId]);
+    for (const generation of [1, 1, 4]) assert.deepEqual(await send(recovery(generation)), { status: 202 });
+    // A retry of one generation carries the same identity; each generation its own (Standard Webhooks webhook-id).
+    if (auth === 'standard-webhooks') assert.deepEqual(calls.map(c => c.headers['webhook-id']), [recovery(1).eventId, recovery(1).eventId, recovery(4).eventId]);
     for (const c of calls.splice(0)) assert.equal(c.body, JSON.stringify(body));
     let refused = 0;
     for (const item of [recovery(0), recovery(5), recovery(1.5), recovery('1'), recovery(2, recovery(1).eventId), { ...recovery(1), syncRecoveryGeneration: undefined },
@@ -89,6 +89,10 @@ test('one-shot contract probe is fixed to one known message and cannot retry or 
   const otherEvent = 'evt_' + digest(JSON.stringify([otherId, 'friday']));
   await assert.rejects(createWebhookSender(options)({ ...job, messageId: otherId, eventId: otherEvent,
     id: 'job_' + otherEvent.slice(4), body: JSON.stringify({ ...body, data: { messageId: otherId } }) }),
+    code('friday_contract_probe_exhausted'));
+  // A fresh probe-only sender never sends a receipt recovery, even for its pinned message.
+  const recoveryEvent = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'sync_receipt_recovery', 1]));
+  await assert.rejects(createWebhookSender(options)({ ...job, eventId: recoveryEvent, id: 'job_' + recoveryEvent.slice(4), syncRecoveryGeneration: 1 }),
     code('friday_contract_probe_exhausted'));
   assert.equal(calls, 1);
 });

@@ -164,6 +164,33 @@ test('R2 controlled clock: reservations cross versions unchanged; later generati
     assert.ok(w.jobsOf(B).every((j: any) => j.state === 'accepted')); assert.equal(w.state.receipts[B], undefined); }
 });
 
+test('R3 controlled clock: concurrent consumers send one recovery; a crash after the POST never resends it', skip, async () => {
+  const reserved = async () => { const { w, B } = await delivered('baseline'); w.at(w.now + 40 * MINUTE); await w.flush('baseline'); return { w, job: w.jobsOf(B)[1] }; };
+  // One shared store; five queue consumers race on the same job.
+  const worker = (w: World, store: any, transport: (u: string, r: any) => Promise<any>) => new V.candidate.worker.DeliveryWorker({ store, clock: () => w.now,
+    enabled: true, policyId: POLICY, messagePolicyIds: { jarvis: POLICY, friday: POLICY }, accessAllowed: async () => true,
+    webhookSender: V.candidate.sender.createWebhookSender({ enabled: true, contractVerified: true, endpoint: ENDPOINT, auth: 'bearer', secret: 'fixture-webhook-key', transport }) });
+  { const { w, job } = await reserved(), store = new V.candidate.store.MemoryStore(w.state); let posts = 0;
+    const post = async () => { posts++; await new Promise(r => setTimeout(r, 5)); return { status: 202 }; };
+    const results = await Promise.all(Array.from({ length: 5 }, () => worker(w, store, post).run(job.id)));
+    assert.equal(posts, 1); assert.equal(results.filter((r: any) => r.attempted).length, 1);
+    assert.equal(store.snapshot().jobs[job.id].state, 'accepted'); }
+  // The worker dies after Friday received the POST, before the outcome is saved: the lease lapses and the one-attempt job is never resent.
+  { const { w, job } = await reserved(), store = new V.candidate.store.MemoryStore(w.state); let posts = 0;
+    const crashing = { transaction: (fn: any) => { if (posts) throw new Error('crash'); return store.transaction(fn); } };
+    await assert.rejects(worker(w, crashing, async () => { posts++; return { status: 202 }; }).run(job.id), /crash/);
+    assert.equal(posts, 1); assert.equal(store.snapshot().jobs[job.id].state, 'leased');
+    w.at(w.now + 31000);
+    for (const v of ['candidate', 'baseline'] as const) {
+      const copy = new V[v].store.MemoryStore(store.snapshot());
+      const r = await new V[v].worker.DeliveryWorker({ store: copy, clock: () => w.now, enabled: true, policyId: POLICY, messagePolicyIds: { jarvis: POLICY, friday: POLICY },
+        accessAllowed: async () => true, webhookSender: V[v].sender.createWebhookSender({ enabled: true, contractVerified: true, endpoint: ENDPOINT, auth: 'bearer',
+          secret: 'fixture-webhook-key', transport: async () => { posts++; return { status: 202 }; } }) }).run(job.id);
+      assert.equal(r.attempted, false); assert.deepEqual([copy.snapshot().jobs[job.id].state, copy.snapshot().jobs[job.id].lastError], ['dead', 'attempt_limit'], v);
+    }
+    assert.equal(posts, 1, 'no resend on either version'); }
+});
+
 // ---- Real workerd: the exact live bundle, then the candidate, then the live
 // bundle again (rollback), on ONE persisted SQLite Durable Object, through the
 // unchanged Vercel frontend and effects adapter. ----
@@ -314,7 +341,8 @@ test('W2 real workerd: a due Friday receipt recovery dies unsent on the live bun
     let s = await state(), jobs = jobsOf(s);
     assert.equal(jobs.length, 2); assert.equal(jobs[1]!.eventId, recoveryId); assert.equal(jobs[1]!.syncRecoveryGeneration, 1);
     assert.deepEqual([jobs[1]!.state, jobs[1]!.attempts, jobs[1]!.transportAttempts], ['accepted', 1, 1]);
-    assert.equal(s.syncQueues!.friday!.flushCount, slots + 1, 'the same one daily slot as the baseline');
+    // The same one daily slot as the baseline (the count restarts if Chicago's day turned since the first flush).
+    assert.equal(s.syncQueues!.friday!.flushCount, s.syncQueues!.friday!.flushDay === before.syncQueues?.friday?.flushDay ? slots + 1 : 1);
     assert.equal(toFriday().length, 1, 'exactly one recovery POST to Friday (queue delivered twice)');
     assert.equal(s.receipts[B], undefined); assert.equal(s.receipts[X], undefined); assert.equal(s.messages[B]!.syncBatch!.ackedAt, undefined);
     // Not due again: another tick reserves and sends nothing.
