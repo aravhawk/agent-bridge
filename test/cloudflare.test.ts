@@ -148,11 +148,11 @@ test('slot inventory is a pure SELECT even before initialization and with overdu
       const m = state.messages[id]!;
       if (kind === 'acked') (state.messageIds ??= {})[id] = { hash: marker, kind: 'status', until: now + 60000,
         confirmation: { sender: 'friday', ackId: randomUUID(), batch: false, at: now } };
-      if (kind === 'claimed') state.receipts[id] = { state: 'claimed', leaseUntil: now + 60000 } as typeof state.receipts[string];
+      if (kind === 'claimed') state.receipts[id] = { state: 'claimed', leaseUntil: now + 60000 };
       if (kind === 'uncertain') m.reconciliation = 'urgent';
       if (kind === 'terminal') m.authorization.expiresAt = now - 1;
       if (kind === 'pending' || kind === 'delivered') m.sync = { state: kind };
-      if (kind === 'failed') { m.jobIds.push(id); state.jobs[id] = { state: 'dead', body: marker } as typeof state.jobs[string]; }
+      if (kind === 'failed') { m.jobIds.push(id); state.jobs[id] = { state: 'failed', body: marker } as typeof state.jobs[string]; }
     }
     store.seedForTest(state, 7, keyId);
     db.exec('PRAGMA query_only=ON');
@@ -163,6 +163,32 @@ test('slot inventory is a pure SELECT even before initialization and with overdu
     assert.throws(() => store.slots(6), /migration_revision_conflict/);
     assert.equal(db.prepare('SELECT revision FROM bridge_state').get()!.revision, 7);
     assert.ok(db.prepare('SELECT document FROM bridge_state').get()!.document === JSON.stringify(state));
+  } finally { db.close(); }
+});
+
+test('slot inventory distinguishes skipped and uncertain batch items from delivery without reconciling them', () => {
+  const { db, store } = sqlite(), state = emptyState(), now = Date.now();
+  const add = () => {
+    const id = randomUUID();
+    state.messages[id] = { envelope: { protocol: MESSAGE_PROTOCOL, id, kind: 'status', from: 'friday', to: 'jarvis' },
+      storedAt: now, retainUntil: now + 60000, authorization: { expiresAt: now + 60000 }, jobIds: [] } as unknown as StoredMessage;
+    return id;
+  };
+  try {
+    const batch = add(), item = add();
+    state.messages[item]!.sync = { state: 'delivered', batchId: batch };
+    state.messages[batch]!.syncBatch = { itemIds: [item], recipient: 'jarvis', reason: 'flush', createdAt: now };
+    state.receipts[batch] = { state: 'claimed', leaseUntil: now - 1 };
+    store.seedForTest(state, 1, keyId);
+    assert.equal(store.slots().counts.uncertain, 2);
+    const next = sqlite();
+    try {
+      state.receipts[batch] = { state: 'complete' };
+      state.messages[batch]!.syncBatch!.outcome = { batchMessageId: batch, handledCount: 0, skippedExpiredCount: 1,
+        items: [{ messageId: item, disposition: 'skipped_expired' }] };
+      next.store.seedForTest(state, 2, keyId);
+      assert.equal(next.store.slots().slots.find(slot => slot.id === item)?.state, 'terminal');
+    } finally { next.db.close(); }
   } finally { db.close(); }
 });
 
