@@ -120,3 +120,35 @@ cleanup runs, move terminal copies to a sender archive. They no longer
 occupy dispatch slots. Keep replacement links for collapsed updates.
 The archive shares the existing 4 MiB store limit. Storage exhaustion rejects
 writes explicitly. This change adds no automatic deletion of unconfirmed data.
+
+## Space for receipts during a rollout
+
+Both replacement builds count the bytes in the durable document and reserve
+room for each outstanding claim, its completion, the correlated ACK, the
+return jobs and the ACK's terminal receipt. The writer recomputes the total
+under the same lock as a send, flush or completion. It includes work that
+arrived under the previous version. If a new message would exceed 4 MiB, the
+write fails explicitly before admission. An early queue callback for that ID
+cannot find work to dispatch. A retry of a committed completion returns its
+existing ACK.
+
+The batch limit is 100 original items across the carrier and all attached
+batches, with at most 32 batch IDs. Both builds leave excess work in its
+existing queue or batch for the next eligible window. They keep uncertain
+work fenced by original ID. Each skipped item stays unconfirmed.
+
+A previous writer could leave less than one ACK's worth of free space. If
+that happens the writer can store an identical outbox envelope as a reference
+to its original in the same row. It checks the ID, hash and exact envelope
+before folding. Every write expands references first, so normal retention
+still preserves the sender's copy. While over budget, new admissions stop,
+and a new claim must leave enough space to complete all claims. If even
+lossless sharing cannot fit a write, it fails explicitly and requires operator
+reconciliation. Never discard items to make space.
+
+Build the fallback from the same reviewed revision as the candidate.
+The rollback recipe applies both patches to a35763b and includes the shared
+reservation code. Only the matching rebuilt fallback understands this storage
+format and enforces the 100-item limit. Do not revert to the old guarded
+bundle or the earlier capacity candidate. Check the pinned bundle digest,
+run the persistent Worker tests and coordinate both artifacts before cutover.

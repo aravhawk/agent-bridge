@@ -21,6 +21,11 @@ import type { RuntimePoolConstructor, RuntimeQueueClient } from '../src/runtime.
 import type { QueueAdapterOptions, QueueClient, QueuePayload } from '../src/queue.ts';
 import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 
+import { sqlite } from './fixtures/sqlite.ts';
+import { MAX_STATE_BYTES, serialize, keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { completionReserve, expandOutbox } from '../src/completion-capacity.ts';
+import { cutBatch } from '../src/sync.ts';
+
 type SendArgs = Parameters<QueueClient['send']>;
 type Consumer = (payload: unknown, metadata: object) => Promise<unknown>;
 /** Tool outputs as these runtime tests read them. */
@@ -419,4 +424,186 @@ test('future-skew completion caps ACK lifetime while preserving the receiver JWT
   assert.equal(f.store.snapshot().messages[ack.id]!.authorization.expiresAt, start + 30000);
   const ackClaim = await f.bridge.claim(jarvis, { messageId: ack.id });
   assert.equal((await complete(f.bridge, jarvis, ack.id, ackClaim.claimId)).ackMessageId, null);
+});
+
+async function durableFixture() {
+  const f = await readyFixture(), { db, store } = sqlite();
+  store.seedForTest(f.store.snapshot(), 1, keyIdentity(randomBytes(32)));
+  const clock = f.clock, policies = { jarvis: policy, friday: policy };
+  const bridge = new Bridge({ store, clock, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'], messagePolicyIds: policies });
+  const hits: string[] = [];
+  const worker = new DeliveryWorker({ store, clock, enabled: true, accessAllowed: async () => true, messagePolicyIds: policies,
+    webhookSender: async job => { hits.push(job.messageId); return { status: 200 }; } });
+  const snap = (): BridgeState => JSON.parse(store.inspect(store.status().revision!).document);
+  const flush = () => store.transaction(s => cutBatch(s, 'friday', clock(), { reason: 'flush', policyIds: policies, deliver: true }));
+  const fill = () => store.transaction(s => {
+    s.padding = '';
+    s.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(s)) - completionReserve(s));
+  });
+  return { ...f, bridge, worker, store, hits, db, snap, flush, fill };
+}
+
+test('one atomic send wins alongside a batch cut, then expiry and duplicate callbacks are inert', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const stale = await z.bridge.sendMessage(jarvis, z.message('jarvis', { expiresAt: new Date(z.clock() + 1000).toISOString() }));
+  const sync = z.message('jarvis', { class: 'sync', expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, sync);
+  const u = z.message();
+  await Promise.all([z.bridge.prepareMessageSend(jarvis, u), z.bridge.prepareMessageSend(jarvis, u)]);
+  const stage = () => z.store.transaction(s => z.bridge.stageMessage(s, jarvis, u));
+  const [batch, b, c] = await Promise.all([z.flush(), stage(), stage()]);
+  assert.deepEqual([b.duplicate, c.duplicate], [false, true]);
+  assert.deepEqual(batch!.syncBatch.itemIds, [sync.id]);
+  z.advance(1500); await z.worker.run(stale.jobIds[0]!);
+  assert.equal(z.hits.length, 0); assert.equal(z.snap().receipts[stale.messageId], undefined);
+  await Promise.all([z.worker.run(b.jobIds[0]!), z.worker.run(b.jobIds[0]!)]);
+  assert.deepEqual(z.hits, [u.id]);
+});
+
+test('urgent fairness under sustained arrivals, older work and expiry', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const jobs: string[] = [];
+  const send = async () => jobs.push((await z.bridge.sendMessage(jarvis, z.message())).jobIds[0]!);
+  for (let i = 0; i < 105; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    await send();
+  }
+  const run = (i: number) => z.worker.run(jobs[i]!);
+  for (let i = 104; i >= 100; i--) assert.equal((await run(i)).attempted, false);
+  assert.equal(z.hits.length, 0);
+  for (let i = 0; i < 5; i++) await run(i);
+  z.advance(60001);
+  for (let i = 0; i < 5; i++) await send();
+  for (let i = 109; i >= 105; i--) assert.equal((await run(i)).attempted, false);
+  for (let i = 100; i < 105; i++) assert.equal((await run(i)).transportAccepted, true);
+  assert.equal(z.hits.length, 10);
+  for (let i = 0; i < 5; i++) await run(i);
+  z.advance(3600001);
+  for (let i = 105; i < 110; i++) await run(i);
+  assert.equal(z.hits.length, 10); assert.equal(Object.keys(z.snap().receipts).length, 0);
+});
+
+test('1005 real original IDs retain conflict and duplicate protection across a supersession chain', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const replay = [];
+  for (let i = 0; i < 1005; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const m = z.message('jarvis', { class: 'sync', subject: 'Status', text: 'Update ' + i, expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
+    assert.equal((await z.bridge.sendMessage(jarvis, m)).duplicate, false);
+    if ([0, 999, 1000, 1004].includes(i)) replay.push(m);
+  }
+  for (const item of replay) {
+    assert.equal((await z.bridge.sendMessage(jarvis, item)).duplicate, true);
+    await assert.rejects(z.bridge.sendMessage(jarvis, { ...item, text: 'changed' }), /message_id_conflict/);
+  }
+  const end = z.snap();
+  assert.equal(Object.keys(end.messageIds!).length, 1005);
+  assert.equal(Object.keys(end.senderOutbox!).length, 1005);
+  assert.equal(Object.keys(end.receipts).length, 0); assert.equal(Object.keys(end.jobs).length, 0);
+});
+
+test('32 held batches with 100 long originals can complete together at the storage boundary', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const syncBatchIds: string[] = [], ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const m = z.message('jarvis', { class: 'sync', text: String(i).padEnd(4096, 'a'),
+      expiresAt: new Date(start + (i % 2 ? 5 : 6) * 3600000).toISOString() });
+    await z.bridge.sendMessage(jarvis, m); ids.push(m.id);
+    if (i < 31 || i === 99) syncBatchIds.push((await z.flush())!.envelope.id);
+  }
+  z.advance(start + 5 * 3600000 - z.clock() - 10000);
+  const { messageId } = await z.bridge.sendMessage(jarvis, z.message());
+  await z.store.transaction(s => { s.messages[messageId]!.syncBatchIds = syncBatchIds; });
+  await z.fill();
+  await assert.rejects(z.bridge.sendMessage(jarvis, z.message()), /bridge_store_capacity_reached/);
+  await z.bridge.read(friday, { messageId });
+  const c = await z.bridge.claim(friday, { messageId });
+  assert.deepEqual(c.syncBatchIds, syncBatchIds);
+  const before = z.snap(); z.advance(12000);
+  const syncItemDispositions = ids.flatMap((id, i) => i % 2 ? [{
+    messageId: id, batchMessageId: before.messages[id]!.sync!.batchId, disposition: 'skipped_expired' }] : []);
+  const args = { messageId, claimId: c.claimId, hostedEventId: 'h'.repeat(160), hostedTurnId: 't'.repeat(160),
+    syncBatchIds, syncItemDispositions };
+  const result = await z.bridge.complete(friday, args);
+  assert.equal(result.syncBatchAcks?.length, 32);
+  assert.equal((await z.bridge.complete(friday, args)).duplicate, true);
+  const end = z.snap();
+  assert.equal(Object.values(end.messages).filter(m => m.envelope.kind === 'ack').length, 33);
+  for (const [i, id] of ids.entries()) {
+    assert.equal(end.receipts[id]?.state === 'complete', !(i % 2));
+    assert.equal(!!end.messageIds?.[id]?.confirmation, !(i % 2));
+  }
+  assert.ok(Buffer.byteLength(serialize(end)) + completionReserve(end) <= MAX_STATE_BYTES);
+  for (const id of syncBatchIds) {
+    const ack = end.receipts[id]!.ackMessageId!;
+    const claim = await z.bridge.claim(jarvis, { messageId: ack });
+    assert.equal((await complete(z.bridge, jarvis, ack, claim.claimId)).ackMessageId, null);
+  }
+});
+
+test('old writer debt with 411 actual originals drains a completed claim without losing an outbox copy', async t => {
+  // MemoryStore models the old admission limit here. Persist the post-claim
+  // state directly, without any new writer having reserved those bytes.
+  const f = await readyFixture();
+  const first = f.message(), ids = [first.id];
+  await f.bridge.sendMessage(jarvis, first);
+  for (let i = 1; i <= 410; i++) {
+    if (i % 10 === 0) f.advance(60001);
+    const item = f.message('jarvis', { text: 'a'.repeat(i === 410 ? 1 : 4096) });
+    await f.bridge.sendMessage(jarvis, item); ids.push(item.id);
+  }
+  const c = await f.bridge.claim(friday, { messageId: first.id });
+  const seeded = f.store.snapshot(); seeded.padding = '';
+  seeded.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(seeded)) - 655);
+  const { db, store } = sqlite(); t.after(() => db.close());
+  store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
+  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const args = { messageId: first.id, claimId: c.claimId, hostedEventId: 'x'.repeat(160), hostedTurnId: 'y'.repeat(160) };
+  const done = await bridge.complete(friday, args);
+  assert.ok(done.ackMessageId);
+  assert.equal((await bridge.complete(friday, args)).ackMessageId, done.ackMessageId);
+  await assert.rejects(bridge.sendMessage(jarvis, f.message()), /bridge_store_capacity_reached/);
+  const raw = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
+  const sample = ids[1]!;
+  assert.ok('envelopeRef' in raw.senderOutbox![sample]!);
+  raw.senderOutbox![sample]!.hash = '0'.repeat(64);
+  assert.throws(() => expandOutbox(raw), /storage_version_mismatch/);
+  await store.transaction(s => {
+    assert.equal(Object.keys(s.senderOutbox!).length, 410);
+    for (const id of ids.slice(1)) assert.deepEqual(s.senderOutbox![id], seeded.senderOutbox![id]);
+    assert.equal(s.messageIds![first.id]!.confirmation!.ackId, done.ackMessageId);
+    assert.equal(Object.values(s.messages).filter(m => m.envelope.kind === 'ack').length, 1);
+  });
+  f.advance(25 * 3600000);
+  await store.transaction(s => retainMessages(s, f.clock()));
+  await store.transaction(s => {
+    for (const id of ids.slice(1)) assert.deepEqual(s.senderArchive![id]!.envelope, seeded.senderOutbox![id]!.envelope);
+  });
+});
+
+test('last available bytes stay reserved during a simultaneous send, cut and completion', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const queued = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, queued);
+  const first = await z.bridge.sendMessage(jarvis, z.message());
+  const next = z.message('jarvis', { text: 'a'.repeat(4096) });
+  await z.bridge.prepareMessageSend(jarvis, next);
+  const c = await z.bridge.claim(friday, { messageId: first.messageId });
+  await z.fill();
+  const [, batch, done] = await Promise.all([
+    assert.rejects(z.store.transaction(s => z.bridge.stageMessage(s, jarvis, next)), /bridge_store_capacity_reached/),
+    z.flush(), complete(z.bridge, friday, first.messageId, c.claimId)
+  ]);
+  assert.ok(done.ackMessageId); assert.deepEqual(batch!.syncBatch.itemIds, [queued.id]);
+  const messageId = batch!.envelope.id;
+  await z.fill();
+  await z.bridge.read(friday, { messageId });
+  const claim = await z.bridge.claim(friday, { messageId });
+  const result = await complete(z.bridge, friday, messageId, claim.claimId);
+  const final = z.snap();
+  assert.ok(result.ackMessageId);
+  assert.equal(final.receipts[queued.id]?.batchAckMessageId, result.ackMessageId);
+  assert.ok(!final.messages[next.id] && !final.messageIds?.[next.id] && !final.senderOutbox?.[next.id]);
+  assert.equal(Object.values(final.messages).filter(m => m.envelope.kind === 'ack').length, 2);
 });

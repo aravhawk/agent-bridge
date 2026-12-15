@@ -10,7 +10,7 @@
 // with a controlled clock; the Workers then run on the real clock.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { sqlite } from './fixtures/sqlite.ts';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { mkdtemp, readFile, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,13 +26,12 @@ import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
 import { createEffectHandler } from '../cloudflare/effects.ts';
 import { QSTASH_TICK_BODY } from '../src/qstash.ts';
 import { TOPIC } from '../src/queue.ts';
-import { SQLiteStore, keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { keyIdentity, makeTransfer, MAX_STATE_BYTES } from '../cloudflare/sqlite-store.ts';
 import { TaskKernel } from '../src/tasks.ts';
 import { emptyState } from '../src/store.ts';
 import { LegacyCarriers } from './fixtures/legacy-carriers.ts';
 import { nextFlushBoundary } from '../src/sync.ts';
 import { MESSAGE_PROTOCOL } from '../src/messages.ts';
-import type { TransactionStorage } from '../cloudflare/sqlite-store.ts';
 import type { QueuePayload, QueueMetadata } from '../src/queue.ts';
 import type { Fetcher } from '../cloudflare/protocol.ts';
 import type { BridgeState, VerifiedPrincipal } from '../src/types.ts';
@@ -52,15 +51,6 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const iso = (ms: number) => new Date(ms).toISOString();
 const peer = (role: string) => role === 'jarvis' ? 'friday' : 'jarvis';
 
-function sqlite(file = ':memory:') {
-  const db = new DatabaseSync(file);
-  const storage: TransactionStorage = { sql: { exec(sql, ...values) {
-    const statement = db.prepare(sql);
-    if (/^\s*(SELECT|PRAGMA)/i.test(sql)) return { toArray: () => statement.all(...values) };
-    statement.run(...values); return { toArray: () => [] };
-  } }, transactionSync(fn) { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
-  return { db, store: new SQLiteStore(storage, 'test:postgres') };
-}
 async function candidateBundle() {
   // The options of scripts/build-cloudflare.ts.
   const out = await build({ entryPoints: ['cloudflare/worker.ts'], bundle: true, write: false, format: 'esm', platform: 'node', target: 'es2024',
@@ -545,7 +535,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), 'da7e5759e847bb71612a5a66925195f6a34d6da75eb8b250e8606cb4c41e4fa6');
+  if (guarded) assert.equal(sha256(guarded), 'babef21a5c3f58fc608ddfb531da3b8020cdd5a223e338ee8008f3d3c9db7ee0');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -626,7 +616,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   const call = async (role: string, name: string, args: unknown): Promise<Out> => { const r = await frontend().fetch(new Request(resourceFor(role), { method: 'POST',
     headers: { authorization: 'Bearer ' + tokens[role], 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }));
     const body = await r.json() as Out; return body.result.isError ? { error: body.result.structuredContent.error } : body.result.structuredContent; };
-  const drain = async () => { let count = 0; while (publications.length) { assert.ok(++count < 300); const payload = publications.shift()!; if (Object.hasOwn(payload, 'cleanupMessageId')) continue;
+  const drain = async () => { let count = 0; while (publications.length) { assert.ok(++count < 1200); const payload = publications.shift()!; if (Object.hasOwn(payload, 'cleanupMessageId')) continue;
     const md: QueueMetadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1, messageId: 'q_' + randomUUID(), createdAt: new Date(now()), expiresAt: new Date(now() + HOUR) };
     await frontend().consume(payload, md); await frontend().consume(payload, md); } };
   const tick = async (jti: string) => { const secs = Math.floor(now() / 1000);
@@ -988,6 +978,154 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       assert.equal(Object.keys((await state()).senderOutbox ?? {}).length, 0);
     }
   };
+  // All swaps reopen one persisted Durable Object. Never import a clean
+  // snapshot across a release/rollback boundary.
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy') => {
+    reset();
+    let dir = await mkdtemp(join(tmpdir(), 'bridge-capacity-'));
+    const swap = async (script: string, ms: number) => {
+      await mf.dispose(); simulated = ms;
+      mf = worker('Date.now = () => ' + ms + ';\n' + script, dir, outbound);
+    };
+    const start = N + MINUTE, boundary = nextFlushBoundary(start + 3 * HOUR);
+    const pressure = mode === 'pressure' || mode === 'legacy';
+    const urgent = mode === 'urgent' || pressure;
+    const ids: string[] = [], drafts: Out[] = [];
+    const count = pressure ? 6 : urgent ? 105 : 101;
+    const install = async (initial: BridgeState, free: number) => {
+      initial.padding = '';
+      initial.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(JSON.stringify(initial)));
+      const transfer = makeTransfer(JSON.stringify(initial), 1, randomUUID(), keyIdentity(storageKey), 'test:cloudflare');
+      await admin({ operation: 'import', transfer });
+      await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
+    };
+    await swap(newScript, start);
+    await install(JSON.parse(cleanTransfer.document), pressure ? 64000 : MAX_STATE_BYTES - 8192);
+    for (let i = 0; i < count; i++) {
+      if (i && i % 10 === 0) await swap(newScript, now() + MINUTE + 5);
+      const id = randomUUID();
+      const draft = { protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'jarvis', to: 'friday',
+        kind: 'status', route: 'inbox', text: pressure && i ? 'a'.repeat(4096) : 'Qualification ' + i,
+        sentAt: iso(now()), expiresAt: iso(urgent ? now() + HOUR : boundary + (mode === 'live' ? 5 * HOUR : 30000)),
+        class: urgent ? 'wake' : 'sync' };
+      const send = await call('jarvis', 'bridge_message_send', draft);
+      if (pressure && send.error) {
+        assert.equal(send.error, 'bridge_store_capacity_reached');
+        const failed = await state();
+        assert.ok(!failed.messages[id] && !failed.messageIds?.[id] && !failed.senderOutbox?.[id]);
+        assert.ok(!Object.values(failed.jobs).some(job => job.messageId === id));
+        // A prearmed callback for a failed insertion retries without waking anyone.
+        const index = publications.findIndex(p => p.dispatchMessageId === id);
+        if (index >= 0) {
+          await assert.rejects(frontend().consume(publications.splice(index, 1)[0]!, { topicName: TOPIC, region: 'iad1',
+            deliveryCount: 1, messageId: 'q_' + randomUUID(), createdAt: new Date(now()), expiresAt: new Date(now() + HOUR) }),
+          { code: 'backend_queue_retry' });
+          assert.equal(notified.length, 0);
+        }
+        break;
+      }
+      assert.equal(send.messageId, id, send.error); assert.equal(send.duplicate, false);
+      ids.push(id); drafts.push(draft);
+    }
+    const admitted = await state();
+    assert.equal(Object.keys(admitted.senderOutbox!).length, ids.length);
+    assert.ok(ids.every(id => admitted.messages[id] && !admitted.receipts[id]));
+    if (urgent) {
+      const messageId = ids[0]!;
+      const payload = publications.find(p => p.dispatchMessageId === messageId);
+      assert.ok(payload);
+      await frontend().consume(payload, { topicName: TOPIC, region: 'iad1', deliveryCount: 1, messageId: 'q_' + randomUUID(),
+        createdAt: new Date(now()), expiresAt: new Date(now() + HOUR) });
+      const c = await call('friday', 'bridge_receipt_claim', { messageId });
+      assert.ok(c.claimId, c.error);
+      await work(messageId, 'friday'); cursor = 1;
+      if (pressure) {
+        assert.ok(ids.length >= 3 && ids.length < count);
+        if (mode === 'legacy') {
+          // Reconstruct the old writer's post-claim debt on a fresh fixture.
+          // From this point both builds must share the same persisted row.
+          const previous = await state();
+          await mf.dispose();
+          dir = await mkdtemp(join(tmpdir(), 'legacy-debt-'));
+          mf = worker('Date.now = () => ' + now() + ';\n' + newScript, dir, outbound);
+          await install(previous, 655);
+        }
+        await swap(rollback, now() + 1000);
+        const args = { messageId, claimId: c.claimId, hostedEventId: 'a'.repeat(160), hostedTurnId: 'b'.repeat(160) };
+        const done = await call('friday', 'bridge_receipt_complete', args);
+        assert.ok(done.ackMessageId, done.error);
+        await swap(newScript, now() + 1000);
+        const retry = await call('friday', 'bridge_receipt_complete', args);
+        assert.equal(retry.duplicate, true); assert.equal(retry.ackMessageId, done.ackMessageId);
+        const end = await state();
+        assert.ok(ids.slice(1).every(id => end.messages[id] && end.senderOutbox?.[id] && !end.receipts[id]));
+        assert.equal(end.messageIds?.[messageId]?.confirmation?.ackId, done.ackMessageId);
+        assert.equal(Object.values(end.messages).filter(m => m.envelope.kind === 'ack').length, 1);
+        assert.equal(handled.size, 1); assert.equal(duplicateEffects, 0);
+        await drain();
+        console.log('Worker', mode, ids.length, 'admitted, overflow refused, one committed ACK across rollback');
+        return;
+      }
+      await swap(rollback, now() + MINUTE + 1);
+      assert.equal((await call('friday', 'bridge_receipt_claim', { messageId })).error, 'receipt_reconciliation_required');
+      assert.equal((await call('jarvis', 'bridge_message_send', drafts[0])).duplicate, true);
+      // Retained history must not block an urgent arrival during rollback.
+      const extra = randomUUID();
+      const arrival = await call('jarvis', 'bridge_message_send', { ...drafts[0], id: extra,
+        sentAt: iso(now()), expiresAt: iso(now() + HOUR) });
+      assert.equal(arrival.messageId, extra, arrival.error);
+      await drain(); await handleWakes();
+      await swap(newScript, now() + MINUTE); await tick(randomUUID()); await handleWakes();
+      assert.equal((await call('jarvis', 'bridge_status', { messageId })).deliveryState, 'uncertain');
+      const end = await state();
+      assert.ok(ids.slice(1).every(id => end.receipts[id]?.state === 'complete'));
+      assert.equal(end.receipts[messageId]?.state, 'claimed');
+      assert.equal(end.receipts[extra]?.state, 'complete');
+      assert.equal(handled.size, count + 1); assert.equal(duplicateEffects, 0);
+      assert.equal(notified.filter(n => n.messageId === messageId).length, 1);
+      console.log('Worker urgent rollback, 106 effects, 105 confirmed, 1 uncertain');
+      return;
+    }
+    await drain();
+    await swap(rollback, boundary); await tick(randomUUID());
+    const cut = await state(), batches = Object.values(cut.messages).filter(m => m.syncBatch);
+    assert.equal(batches.length, 1);
+    const batch = batches[0]!, messageId = batch.envelope.id;
+    assert.equal(batch.syncBatch!.itemIds.length, 100);
+    assert.equal(Object.keys(cut.syncQueues!.friday!.pending).length, 1);
+    assert.equal(cut.messages[ids[100]!]!.sync?.state, 'pending');
+    if (mode === 'live') {
+      await handleWakes(); await swap(newScript, boundary + 2 * HOUR); await tick(randomUUID()); await handleWakes();
+      const end = await state();
+      assert.equal(handled.size, count); assert.equal(duplicateEffects, 0);
+      assert.ok(ids.every(id => end.receipts[id]?.state === 'complete' && end.receipts[id]?.batchAckMessageId));
+      console.log('Worker batch rollback, 101/101 confirmed across two windows');
+      return;
+    }
+    const read = await call('friday', 'bridge_read', { messageId });
+    assert.ifError(read.error);
+    const c = await call('friday', 'bridge_receipt_claim', { messageId });
+    assert.ok(c.claimId, c.error);
+    const items: Out[] = read.syncBatches.flatMap((b: Out) => b.items);
+    assert.equal(items.length, 100); assert.ok(items.every(i => !i.expired));
+    await work(items[0]!.messageId, 'friday');
+    const handledAt = iso(now());
+    await swap(mode === 'expire' ? rollback : newScript, boundary + 31000);
+    const args = { messageId, claimId: c.claimId, hostedEventId: null, hostedTurnId: null,
+      syncItemDispositions: items.map((i, idx) => ({ batchMessageId: messageId, messageId: i.messageId,
+        ...(idx === 0 ? { disposition: 'handled', handledAt } : { disposition: 'skipped_expired' }) })) };
+    const done = await call('friday', 'bridge_receipt_complete', args);
+    assert.ok(done.ackMessageId, done.error);
+    await drain(); await swap(newScript, now() + MINUTE);
+    assert.equal((await call('friday', 'bridge_receipt_complete', args)).ackMessageId, done.ackMessageId);
+    const end = await state();
+    assert.equal(end.receipts[messageId]?.state, 'complete');
+    assert.equal(ids.filter(id => end.receipts[id]?.state === 'complete').length, 0);
+    assert.equal(end.messageIds?.[items[0]!.messageId]?.confirmation?.ackId, done.ackMessageId);
+    assert.ok(ids.filter(id => id !== items[0]!.messageId).every(id => !end.messageIds?.[id]?.confirmation && end.senderOutbox?.[id]));
+    assert.equal(handled.size, 1); assert.equal(duplicateEffects, 0);
+    console.log('Worker', mode, '1 attested live effect, 99 explicit skips, 1 unconfirmed remainder');
+  };
   const template = await mkdtemp(join(tmpdir(), 'bridge-acceptance-template-'));
   try {
     await mf.dispose(); mf = worker(oldScript, template, outbound);
@@ -1007,6 +1145,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
+      for (const mode of ['pressure', 'legacy', 'expire', 'return', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);

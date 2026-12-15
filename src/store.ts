@@ -1,3 +1,4 @@
+import { commitDocument, expandOutbox } from './completion-capacity.ts';
 import { STATE_TABLE } from './release.ts';
 import { BridgeError } from './policy.ts';
 import type { BridgeState, Store, Transition } from './types.ts';
@@ -56,10 +57,11 @@ export class PostgresStore implements Store {
       await db.query("SET LOCAL lock_timeout = '5s'");
       const result = await db.query<{ document: BridgeState | undefined }>(`SELECT document FROM ${STATE_TABLE} WHERE id=1 FOR UPDATE`);
       const state = result.rows[0]?.document; checkState(state);
+      const previous = JSON.stringify(state);
+      expandOutbox(state);
       const output = operation(state);
       if ((output as { then?: unknown } | null | undefined)?.then) throw new BridgeError('async_storage_operation_forbidden', 503);
-      const serialized = JSON.stringify(state);
-      if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw new BridgeError('bridge_store_capacity_reached', 503);
+      const serialized = commitDocument(state, previous);
       await db.query(`UPDATE ${STATE_TABLE} SET document=$1, revision=revision+1 WHERE id=1`, [serialized]);
       await db.query('COMMIT');
       return output;
