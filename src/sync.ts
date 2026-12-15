@@ -65,15 +65,16 @@ export function wakeSyncRecipients(value: unknown): WakeSyncSetting {
 export const subjectKey = (subject: unknown): string | undefined => typeof subject === 'string'
   ? 's:' + subject.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase() : undefined;
 // Dedupe key for a subjectless queued item: a hash of its admitting owner,
-// kind, normalized text and ordered attachment IDs, so only an exact repeat
-// from the same principal collapses (text is compared, never interpreted).
+// thread, kind, normalized text and ordered attachment IDs, so only an exact
+// repeat from the same principal in the same thread collapses (text is
+// compared, never interpreted).
 // Items with an effective or due time, and handoff requests, are never
 // collapsed: each keeps its own 'id:' slot. Collapse happens only at
 // admission; a re-queued item keeps its own slot (see requeue).
 export function textKey(e: Envelope, owner: string): string | undefined {
   if (e.subject !== undefined || e.effectiveAt !== undefined || e.dueAt !== undefined || e.kind === 'handoff_request' ||
       typeof e.text !== 'string') return undefined;
-  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
+  return 't:' + createHash('sha256').update(JSON.stringify([owner, e.threadId, e.kind, e.text.normalize('NFC').trim().replace(/\s+/g, ' '),
     e.attachmentIds || []])).digest('hex');
 }
 
@@ -529,6 +530,7 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
     delete queue.pending[slotOf(message.sync!)];
     Object.assign(message.sync!, { state: 'delivered', batchId: id, deliveredAt: now, via: reason });
     delete message.sync!.slot;
+    message.retainUntil = Math.max(message.retainUntil as Millis, now + CONTENT_RETENTION_MS); // See retainMessages.
   }
   return state.messages[id] as BatchMessage;
 }

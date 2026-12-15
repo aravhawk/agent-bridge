@@ -24,5 +24,13 @@ jobs:
       - run: pnpm run build:cloudflare
       - run: pnpm run compile:check
       - run: pnpm test
+      # Worker release qualification: rebuild the live Worker's source (0e2dfb0)
+      # with its own lockfile, then run baseline -> candidate -> baseline in
+      # workerd. The test checks the baseline bundle's exact SHA-256.
+      - name: Worker rollback qualification
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/baseline" 0e2dfb060
+          (cd "$RUNNER_TEMP/baseline" && npm ci --ignore-scripts --no-audit --no-fund && node scripts/build-cloudflare.ts)
+          BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" node --test test/worker-rollback.test.ts
       - run: pnpm audit --audit-level moderate
       - run: python3 scripts/audit_repo.py

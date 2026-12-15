@@ -1,0 +1,407 @@
+// Release qualification: the exact live-baseline Worker bundle, then the
+// candidate, then the baseline again (rollback), all in real workerd on ONE
+// persisted SQLite Durable Object, through the unchanged Vercel frontend and
+// effects adapter. Synthetic keys, identities and traffic only.
+//
+// Needs BRIDGE_BASELINE_DIR: a checkout of the live Worker source with its own
+// dependencies and built bundle (CI builds it; see .github/workflows/ci.yml):
+//   git worktree add --detach <dir> 0e2dfb0 && cd <dir> && npm ci --ignore-scripts && node scripts/build-cloudflare.ts
+// Skipped when unset. Legacy history is written by the baseline's own source
+// with a controlled clock; the Workers then run on the real clock.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Webhook } from 'standardwebhooks';
+import { generateKeyPair, exportJWK, SignJWT } from 'jose';
+import { build } from 'esbuild';
+import { Miniflare, convertV4MiniflareOptions, Response as MFResponse } from 'miniflare';
+import { createAccessVerifier, authorizationPolicyId, SCOPES } from '../src/policy.ts';
+import { resourceFor } from '../src/resource.ts';
+import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
+import { createEffectHandler } from '../cloudflare/effects.ts';
+import { QSTASH_TICK_BODY } from '../src/qstash.ts';
+import { TOPIC } from '../src/queue.ts';
+import { SQLiteStore, keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { emptyState } from '../src/store.ts';
+import { MESSAGE_PROTOCOL } from '../src/messages.ts';
+import type { TransactionStorage } from '../cloudflare/sqlite-store.ts';
+import type { QueuePayload, QueueMetadata } from '../src/queue.ts';
+import type { Fetcher } from '../cloudflare/protocol.ts';
+import type { BridgeState, VerifiedPrincipal } from '../src/types.ts';
+
+// The live Worker's source (0e2dfb0; its Worker bundle equals beeec65's).
+const BASELINE_SHA256 = 'de54023ad676e0859a202ca36e61688d50db538b2b9d818ae670c6f3f4677931';
+const baseline = process.env.BRIDGE_BASELINE_DIR;
+const HOUR = 3600000, MINUTE = 60000;
+const gatewayKey = '1'.repeat(64), migrationKey = '2'.repeat(64), effectKey = '3'.repeat(64), storageKey = randomBytes(32);
+const environment = { BRIDGE_SUBSCRIPTION_STORAGE_KEY: storageKey.toString('base64'), BRIDGE_OAUTH_ISSUER: 'https://identity.jarvis-friday-bridge.aravhawk.com',
+  BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_DELIVERY_ENABLED: 'true', BRIDGE_SUBSCRIPTIONS_ENABLED: 'true',
+  FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/events', FRIDAY_WEBHOOK_KEY: 'fixture-webhook-key', FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
+  FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox', BRIDGE_RECEIVER_POLICY: 'inbox-v1', BRIDGE_WAKE_SYNC_RECIPIENTS: 'jarvis,friday',
+  QSTASH_CURRENT_SIGNING_KEY: 'sig_SYNTHETIC_CURRENT_123456', QSTASH_NEXT_SIGNING_KEY: 'sig_SYNTHETIC_NEXT_123456',
+  BRIDGE_QSTASH_DESTINATION_URL: 'https://jarvis-friday-bridge.aravhawk.com/api/cron' };
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const iso = (ms: number) => new Date(ms).toISOString();
+const peer = (role: string) => role === 'jarvis' ? 'friday' : 'jarvis';
+
+function sqlite() {
+  const db = new DatabaseSync(':memory:');
+  const storage: TransactionStorage = { sql: { exec(sql, ...values) {
+    const statement = db.prepare(sql);
+    if (/^\s*(SELECT|PRAGMA)/i.test(sql)) return { toArray: () => statement.all(...values) };
+    statement.run(...values); return { toArray: () => [] };
+  } }, transactionSync(fn) { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
+  return { db, store: new SQLiteStore(storage, 'test:postgres') };
+}
+async function candidateBundle() {
+  // The options of scripts/build-cloudflare.ts.
+  const out = await build({ entryPoints: ['cloudflare/worker.ts'], bundle: true, write: false, format: 'esm', platform: 'node', target: 'es2024',
+    external: ['cloudflare:workers', 'node:*'], alias: { pg: './cloudflare/no-postgres.ts' },
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire('/worker.js');" }, logLevel: 'warning' });
+  return out.outputFiles[0]!.text;
+}
+function worker(script: string, persist: string, outbound: Fetcher) {
+  const options = convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-11-16', compatibilityFlags: ['nodejs_compat', 'enable_nodejs_http_modules'],
+    cf: false, host: '127.0.0.1', inspectorHost: '127.0.0.1', durableObjects: { BRIDGE: { className: 'BridgeObject', useSQLite: true } }, durableObjectsPersist: persist,
+    bindings: { GATEWAY_KEY: gatewayKey, MIGRATION_KEY: migrationKey, EFFECT_KEY: effectKey, EFFECT_ENDPOINT: 'https://effects.example.test/api/bridge-effects',
+      STORE_IDENTITY: 'test:cloudflare', RUNTIME_ENV: JSON.stringify(environment) },
+    outboundService: async request => { const r = await outbound(request as unknown as Request);
+      return new MFResponse(await r.text(), { status: r.status, headers: Object.fromEntries(r.headers) }); } });
+  return new Miniflare({ ...options, resourcePersistencePath: join(persist, 'shared'), isolatedResourcePersistencePath: join(persist, 'isolated'),
+    enableDevRegistry: false, telemetry: { enabled: false } });
+}
+
+type Out = Record<string, any>;
+test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Object keeps reads, claims, ACKs, retention and retries bounded',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
+  const oldScript = await readFile(join(baseline!, 'dist-cloudflare/worker.js'), 'utf8'), newScript = await candidateBundle();
+  assert.equal(sha256(oldScript), BASELINE_SHA256, 'exact live baseline bundle');
+  console.log('candidate bundle sha256', sha256(newScript));
+  const Old = { bridge: await import(join(baseline!, 'src/bridge.ts')), policy: await import(join(baseline!, 'src/policy.ts')),
+    events: await import(join(baseline!, 'src/events.ts')), webhook: await import(join(baseline!, 'src/webhook.ts')) };
+
+  // Synthetic identities.
+  const { publicKey, privateKey } = await generateKeyPair('RS256'); const jwk = await exportJWK(publicKey); jwk.kid = 'synthetic'; jwk.alg = 'RS256';
+  const issuer = environment.BRIDGE_OAUTH_ISSUER, N = Date.now(), tokens: Record<string, string> = {}, real: Record<string, VerifiedPrincipal> = {};
+  for (const role of ['jarvis', 'friday']) {
+    tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') }).setProtectedHeader({ alg: 'RS256', kid: 'synthetic' })
+      .setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(N / 1000) + 86400).sign(privateKey);
+    real[role] = await createAccessVerifier({ issuer, audience: resourceFor(role), role, subject: 'fixture', keyResolver: () => Promise.resolve(publicKey) })(
+      new Request(resourceFor(role), { headers: { authorization: 'Bearer ' + tokens[role] } }));
+  }
+  const policies = Object.fromEntries(['jarvis', 'friday'].map(role => [role, authorizationPolicyId({ issuer, audience: resourceFor(role), role, subject: 'fixture' })]));
+
+  // ---- Legacy history written by the BASELINE source, ending 11.5h before now ----
+  // Per direction: X queued at T, rides WAKE W at T+1h (batch B1, never read),
+  // Y queued at T+10.5h, missed ticks, flush at T+12.5h cuts B2 (Y) and rehomes
+  // B1 into it. B1 lapses at T+13h; X expired at T+6h; X's content retention
+  // ends at T+24h, just before now, while B2 stays live until T+24h30m.
+  const T = N - 24 * HOUR - 2 * MINUTE;
+  let clock = T; const source = sqlite(); source.store.seedForTest(emptyState(), 1, keyIdentity(storageKey));
+  const oldWho = (role: string) => Object.defineProperty({ role, scopes: Object.values(Old.policy.SCOPES[role]), principalKey: real[role]!.principalKey },
+    Old.policy.VERIFIED_AUTHORIZATION, { value: { policyId: policies[role], expiresAt: N + 86400000 } });
+  const secret = 'whsec_' + randomBytes(32).toString('base64');
+  await new Old.events.NativeEvents({ store: source.store, protector: Old.webhook.createProtector(storageKey), policyId: policies.jarvis, clock: () => clock, enabled: true,
+    transport: async (_u: string, r: { body: string }) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(r.body).challenge }) }) })
+    .subscribe(oldWho('jarvis'), { name: Old.events.EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+      delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret } });
+  const seed = new Old.bridge.Bridge({ store: source.store, clock: () => clock, messagePolicyIds: policies, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'] });
+  const draft = (from: string, at: number, extra: Out = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from, to: peer(from), kind: 'status', route: 'inbox',
+    threadId: randomUUID(), text: 'Synthetic ' + randomUUID(), sentAt: iso(at), expiresAt: iso(at + HOUR), ...extra });
+  const legacy: Record<string, { x: string; w: string; y: string }> = {};
+  for (const from of ['jarvis', 'friday']) legacy[from] = { x: '', w: '', y: '' };
+  for (const from of ['jarvis', 'friday']) { const m = draft(from, T, { class: 'sync', subject: 'x-' + from, expiresAt: iso(T + 6 * HOUR) }); await seed.sendMessage(oldWho(from), m); legacy[from]!.x = m.id; }
+  clock = T + HOUR;
+  for (const from of ['jarvis', 'friday']) { const m = draft(from, clock, { kind: 'message' }); await seed.sendMessage(oldWho(from), m); legacy[from]!.w = m.id; }
+  clock = T + 10.5 * HOUR;
+  for (const from of ['jarvis', 'friday']) { const m = draft(from, clock, { class: 'sync', subject: 'y-' + from, expiresAt: iso(T + 16 * HOUR) }); await seed.sendMessage(oldWho(from), m); legacy[from]!.y = m.id; }
+  clock = T + 12.5 * HOUR; await seed.flushSync();
+
+  // ---- Synthetic Vercel side: effects adapter, queue and receivers ----
+  const publications: QueuePayload[] = [], notified: { to: string; messageId: string }[] = [], effectErrors: string[] = []; let unexpected = 0;
+  const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_topic, payload) => { publications.push(payload); } },
+    transport: async (url, r) => { const body = JSON.parse(r.body);
+      if (url === 'https://callback.example.test/events') { new Webhook(secret).verify(r.body, r.headers); notified.push({ to: 'jarvis', messageId: body.data?.messageId }); }
+      else { assert.equal(new Headers(r.headers).get('authorization'), 'Bearer fixture-webhook-key'); notified.push({ to: 'friday', messageId: body.data?.messageId || body.messageId }); }
+      return { status: 200, body: '' }; } });
+  const outbound: Fetcher = async request => { const u = new URL(request.url);
+    if (u.origin === issuer && u.pathname === '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
+    if (u.origin === 'https://effects.example.test') { const r = await effects(request); if (!r.ok) effectErrors.push(await r.clone().text()); return r; }
+    unexpected++; return new Response(null, { status: 503 }); };
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-worker-rollback-'));
+  let mf = worker(oldScript, dir, outbound);
+  const frontend = () => createCloudflareFrontend({ endpoint: 'https://gateway.example.test', key: gatewayKey, fetcher: async request => {
+    const r = await mf.dispatchFetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body: await request.text() });
+    return new Response(await r.text(), { status: r.status, headers: Object.fromEntries(r.headers) }); } });
+  const admin = async (command: unknown): Promise<Out> => (await mf.dispatchFetch('https://gateway.example.test/migration',
+    { method: 'POST', headers: { authorization: 'Bearer ' + migrationKey }, body: JSON.stringify(command) })).json() as Promise<Out>;
+  const state = async (): Promise<BridgeState> => { const { revision } = await admin({ operation: 'status' });
+    return JSON.parse((await admin({ operation: 'inspect', revision })).document as string) as BridgeState; };
+  const call = async (role: string, name: string, args: unknown): Promise<{ isError: boolean; out: Out }> => {
+    const r = await frontend().fetch(new Request(resourceFor(role), { method: 'POST', headers: { authorization: 'Bearer ' + tokens[role], 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }));
+    assert.equal(r.status, 200); const body = await r.json() as Out; assert.equal(body.error, undefined);
+    return { isError: !!body.result.isError, out: body.result.structuredContent as Out }; };
+  const rpc = async (role: string, name: string, args: unknown) => { const r = await call(role, name, args); assert.equal(r.isError, false, name + ' ' + JSON.stringify(r.out)); return r.out; };
+  // Every publication is consumed twice (at-least-once), which settles its job.
+  const drain = async () => { let n = 0; while (publications.length) { assert.ok(++n < 100); const payload = publications.shift()!;
+    if (Object.hasOwn(payload, 'cleanupMessageId')) continue;
+    const md: QueueMetadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1, messageId: 'q_' + randomUUID(), createdAt: new Date(), expiresAt: new Date(Date.now() + HOUR) };
+    await frontend().consume(payload, md); await frontend().consume(payload, md); } };
+  const signedTick = async (jti: string) => { const secs = Math.floor(Date.now() / 1000);
+    const signature = await new SignJWT({ iss: 'Upstash', sub: environment.BRIDGE_QSTASH_DESTINATION_URL, iat: secs, nbf: -1, exp: secs + 300, jti,
+      body: createHash('sha256').update(QSTASH_TICK_BODY).digest('base64url') }).setProtectedHeader({ alg: 'HS256' }).sign(new TextEncoder().encode(environment.QSTASH_CURRENT_SIGNING_KEY));
+    return async () => { const r = await frontend().fetch(new Request(environment.BRIDGE_QSTASH_DESTINATION_URL, { method: 'POST', headers: { 'upstash-signature': signature }, body: QSTASH_TICK_BODY }));
+      assert.equal(r.status, 200); const out = await r.json() as Out; await drain(); return out; }; };
+  const unsettled = (s: BridgeState) => Object.values(s.jobs).filter(j => j.state === 'pending' || j.state === 'leased').length;
+  // Read, claim, complete naming the batches this claim may handle; the replay returns the same ACK.
+  const handle = async (role: string, id: string) => {
+    const read = await rpc(role, 'bridge_read', { messageId: id }), claim = await rpc(role, 'bridge_receipt_claim', { messageId: id });
+    const syncBatchIds = ((read.syncBatches || []) as Out[]).map(b => b.messageId as string).filter(b => b === id || (claim.syncBatchIds as string[] | undefined)?.includes(b));
+    const args = { messageId: id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, ...(syncBatchIds.length ? { syncBatchIds } : {}) };
+    const done = await rpc(role, 'bridge_receipt_complete', args), again = await rpc(role, 'bridge_receipt_complete', args);
+    assert.equal(again.duplicate, true); assert.equal(again.ackMessageId, done.ackMessageId); assert.ok(done.ackMessageId);
+    return { read, ack: done.ackMessageId as string }; };
+  // The ACK reaches the original sender at once, names the original, and is terminal.
+  let acks = 0;
+  const confirmAck = async (ack: string, original: string, sender: string) => {
+    await drain(); assert.ok(notified.some(n => n.messageId === ack && n.to === sender), 'ACK delivered to ' + sender);
+    const read = await rpc(sender, 'bridge_read', { messageId: ack }); assert.equal(read.envelope.kind, 'ack'); assert.equal(read.envelope.correlationId, original);
+    const status = await rpc(sender, 'bridge_status', { messageId: original }); assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, ack);
+    const before = notified.length, c = await rpc(sender, 'bridge_receipt_claim', { messageId: ack });
+    const end = await rpc(sender, 'bridge_receipt_complete', { messageId: ack, claimId: c.claimId, hostedEventId: null, hostedTurnId: null });
+    assert.equal(end.ackMessageId, null); await drain(); assert.equal(notified.length, before); acks++; };
+  const wakeRoundTrip = async () => { for (const from of ['jarvis', 'friday']) {
+    const m = draft(from, Date.now(), { kind: 'message', class: 'wake' }); await rpc(from, 'bridge_message_send', m); await drain();
+    assert.ok(notified.some(n => n.messageId === m.id && n.to === peer(from)), 'immediate WAKE delivery');
+    await confirmAck((await handle(peer(from), m.id)).ack, m.id, from); } };
+  const b2Of = (s: BridgeState, from: string) => Object.values(s.messages).find(m => m.syncBatch?.itemIds.includes(legacy[from]!.y))!;
+  const b1Of = (s: BridgeState, from: string) => Object.values(s.messages).find(m => m.syncBatch?.itemIds.includes(legacy[from]!.x))!;
+
+  try {
+    // ======== Baseline Worker: activates the legacy document ========
+    const transfer = source.store.freeze(source.store.status().revision!, 'test:cloudflare');
+    assert.ok((await admin({ operation: 'import', transfer })).mode); await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
+    const legacyState = await state();
+    for (const from of ['jarvis', 'friday']) {
+      const b1 = b1Of(legacyState, from), b2 = b2Of(legacyState, from);
+      assert.ok(b1 && b2 && b1 !== b2, 'legacy B1/B2'); assert.ok(b2.syncBatchIds?.includes(b1.envelope.id), 'B1 rehomed into the live B2');
+    }
+    const revBaseline = (await admin({ operation: 'status' })).revision as number;
+    await mf.dispose();
+
+    // ======== Candidate Worker, same SQLite directory ========
+    mf = worker(newScript, dir, outbound);
+    assert.equal((await admin({ operation: 'status' })).revision, revBaseline, 'same document after the code swap');
+    // Real signed scheduled flush on the real clock: reclaims B1 (lapsed) and settles the legacy outbox.
+    const tickA = await signedTick('tick_A'), first = await tickA();
+    assert.equal((await tickA()).status, 'duplicate_tick'); let s = await state();
+    assert.equal(unsettled(s), 0, 'all delivery jobs settled after the flush and queue drain');
+    for (const from of ['jarvis', 'friday']) {
+      const x = s.messages[legacy[from]!.x]!, b1 = b1Of(s, from);
+      assert.equal(x.sync!.state, 'expired'); assert.ok(b1.syncBatch!.reclaimedAt);
+      // Retention a rolled-back Worker honors: X outlives the batch that presents it.
+      assert.ok((x.retainUntil as number) >= (b1.retainUntil as number), 'expired item retained as long as its batch');
+      const claim = await call(peer(from), 'bridge_receipt_claim', { messageId: x.envelope.id }); assert.equal(claim.isError, true); assert.equal(claim.out.error, 'sync_item_expired');
+      assert.equal((await rpc(from, 'bridge_status', { messageId: x.envelope.id })).sync.state, 'expired');
+    }
+    const jobsAfterA = Object.keys(s.jobs).length;
+    const tickB = await signedTick('tick_B'); await tickB(); s = await state();
+    assert.equal(Object.keys(s.jobs).length, jobsAfterA, 'a second flush with nothing due creates no delivery'); void first;
+    await wakeRoundTrip();
+    // Promoted digest: bounded like a promoted SYNC; within the bound it is an immediate WAKE.
+    const handoff = (hours: number) => draft('jarvis', Date.now(), { kind: 'handoff_request', class: 'digest', expiresAt: iso(Date.now() + hours * HOUR) });
+    const long = await call('jarvis', 'bridge_message_send', handoff(20)); assert.equal(long.isError, true); assert.equal(long.out.error, 'invalid_message_lifetime');
+    const short = handoff(11); const sent = await rpc('jarvis', 'bridge_message_send', short); assert.equal(sent.class, 'wake'); await drain();
+    assert.ok(notified.some(n => n.messageId === short.id && n.to === 'friday')); await confirmAck((await handle('friday', short.id)).ack, short.id, 'jarvis');
+    // Thread-scoped dedupe: the same subjectless line in two threads stays two items.
+    const text = 'Same routine line, two threads';
+    const t1 = draft('jarvis', Date.now(), { class: 'sync', text, expiresAt: iso(Date.now() + 6 * HOUR) }), t2 = draft('jarvis', Date.now(), { class: 'sync', text, expiresAt: iso(Date.now() + 6 * HOUR) });
+    await rpc('jarvis', 'bridge_message_send', t1); await rpc('jarvis', 'bridge_message_send', t2);
+    const inbox = await rpc('friday', 'bridge_inbox_read', {});
+    const items = (inbox.syncBatches as Out[]).flatMap(b => (b.items as Out[]).map(i => i.messageId as string));
+    assert.ok(items.includes(t1.id) && items.includes(t2.id), 'both threads delivered');
+    const tb = (inbox.syncBatches as Out[]).find(b => (b.items as Out[]).some(i => i.messageId === t1.id))!.messageId as string;
+    await confirmAck((await handle('friday', tb)).ack, tb, 'jarvis');
+    // Left for the baseline: a queued digest-lane item and a queued exact repeat.
+    const digest = draft('friday', Date.now(), { class: 'digest', subject: 'digest-left', expiresAt: iso(Date.now() + 23 * HOUR) });
+    assert.equal((await rpc('friday', 'bridge_message_send', digest)).delivery, 'batched');
+    const repeatThread = randomUUID(), repeats: string[] = [];
+    for (let i = 0; i < 2; i++) { const m = draft('friday', Date.now(), { class: 'sync', text: 'Queued repeat', threadId: repeatThread, expiresAt: iso(Date.now() + 6 * HOUR) });
+      await rpc('friday', 'bridge_message_send', m); repeats.push(m.id); }
+    s = await state(); assert.equal(s.messages[repeats[0]!]!.sync!.collapsedInto, repeats[1]); assert.equal(s.messages[repeats[1]!]!.sync!.repeatCount, 2);
+    const revCandidate = (await admin({ operation: 'status' })).revision as number;
+    await mf.dispose();
+
+    // ======== Baseline Worker again (rollback), same directory ========
+    mf = worker(oldScript, dir, outbound);
+    assert.equal((await admin({ operation: 'status' })).revision, revCandidate);
+    assert.equal((await (await signedTick('tick_B'))()).status, 'duplicate_tick', 'candidate-recorded tick honored after rollback');
+    const tickC = await signedTick('tick_C'); await tickC(); s = await state();       // baseline retention runs here
+    assert.equal(unsettled(s), 0);
+    for (const from of ['jarvis', 'friday']) {
+      const to = peer(from), b2 = b2Of(s, from).envelope.id;
+      assert.ok(s.messages[legacy[from]!.x], 'expired item survives baseline retention while its batch is presented');
+      // The still-live legacy batch reads, presents the expired item, and completes with one ACK.
+      const { read, ack } = await handle(to, b2);
+      const shown = (read.syncBatches as Out[]).flatMap(b => b.items as Out[]).find(i => i.messageId === legacy[from]!.x)!;
+      assert.equal(shown.expired, true); assert.equal(shown.text, '');
+      await confirmAck(ack, b2, from);
+      const refused = await call(to, 'bridge_receipt_claim', { messageId: legacy[from]!.x }); assert.equal(refused.isError, true, 'expired item stays unclaimable');
+    }
+    // Candidate-queued data (a digest-lane item and a collapsed repeat) rode the
+    // baseline's read of the legacy batch and was acknowledged with it.
+    s = await state();
+    const holder = s.messages[s.messages[digest.id]!.sync!.batchId!]!;
+    assert.ok(holder.syncBatch!.ackedAt, 'candidate-queued items acknowledged under the baseline');
+    assert.deepEqual([...holder.syncBatch!.itemIds].sort(), [digest.id, repeats[1]!].sort());
+    assert.equal(s.messages[repeats[0]!]!.sync!.state, 'superseded');
+    await wakeRoundTrip();
+    const jobsAfterC = Object.keys((await state()).jobs).length;
+    await (await signedTick('tick_D'))(); assert.equal(Object.keys((await state()).jobs).length, jobsAfterC, 'no retry storm after rollback');
+    assert.equal(unexpected, 0, 'no traffic leaves the synthetic harness'); assert.deepEqual(effectErrors, []);
+    assert.equal(acks, 8, 'every exact-correlation ACK check ran');
+  } finally { await mf.dispose(); source.db.close(); }
+});
+
+// ---- Controlled clock: the baseline's source and the candidate's take turns
+// on ONE state document (store.ts is identical in both), with every delivery
+// job settled by the delivery worker after each tick. ----
+const CC_START = Date.UTC(2026, 9, 19, 15, 30); // 10:30 CDT
+const ccPolicy = 'c'.repeat(64);
+type Ver = 'old' | 'new';
+async function crossVersionWorld() {
+  const New = { Bridge: (await import('../src/bridge.ts')).Bridge, policy: await import('../src/policy.ts'), events: await import('../src/events.ts'), webhook: await import('../src/webhook.ts') };
+  const Old = { Bridge: (await import(join(baseline!, 'src/bridge.ts'))).Bridge, policy: await import(join(baseline!, 'src/policy.ts')) };
+  const { MemoryStore } = await import('../src/store.ts'); const { DeliveryWorker } = await import('../src/worker.ts');
+  let now = CC_START, armed = false;
+  const store = new MemoryStore(emptyState()), clock = () => now;
+  // Invariant once the candidate has run: no stored batch ever lacks an item.
+  const missing = () => { const ms = store.state.messages; return Object.values(ms).flatMap(m => (m.syncBatch?.itemIds ?? []).filter(i => !ms[i]).map(i => m.envelope.id + '/' + i)); };
+  const checked = { transaction: async <T>(fn: (s: BridgeState) => T) => { const r = await store.transaction(fn); if (armed) assert.deepEqual(missing(), [], 'a stored batch lost an item'); return r; } };
+  const opts = { store: checked as never, clock, dailyEnabled: true, messagePolicyIds: { jarvis: ccPolicy, friday: ccPolicy }, wakeSync: () => ['jarvis', 'friday'] };
+  const bridges: Record<Ver, any> = { old: new Old.Bridge(opts), new: new New.Bridge(opts) };
+  const who = (v: Ver, role: string) => { const P = v === 'old' ? Old.policy : New.policy;
+    return Object.defineProperty({ role, scopes: Object.values(P.SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) }, P.VERIFIED_AUTHORIZATION,
+      { value: { policyId: ccPolicy, expiresAt: CC_START + 30 * 24 * HOUR } }); };
+  const protector = New.webhook.createProtector(randomBytes(32));
+  await new New.events.NativeEvents({ store, protector, clock, policyId: ccPolicy, enabled: true,
+    transport: async (_u: string, r: { body: string }) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(r.body).challenge }) }) })
+    .subscribe(who('new', 'jarvis') as unknown as VerifiedPrincipal, { name: New.events.EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+      delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
+  const deliveries = new DeliveryWorker({ store, clock, enabled: true, policyId: ccPolicy, messagePolicyIds: { jarvis: ccPolicy, friday: ccPolicy }, protector,
+    accessAllowed: async () => true, webhookSender: async () => ({ status: 200 }), transport: async () => ({ status: 200 }) } as never);
+  const settle = async () => { for (const [id, job] of Object.entries(store.state.jobs)) if (job.state === 'pending') await deliveries.run(id); };
+  const draft = (from: string, extra: Out = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from, to: peer(from), kind: 'status', route: 'inbox',
+    threadId: randomUUID(), text: 'Synthetic ' + randomUUID(), sentAt: iso(now), expiresAt: iso(now + HOUR), ...extra });
+  const sync = (from: string, extra: Out = {}) => draft(from, { class: 'sync', expiresAt: iso(now + 6 * HOUR), ...extra });
+  const send = async (v: Ver, d: Out) => { const r = await bridges[v].sendMessage(who(v, d.from), d); await settle(); return r; };
+  const tick = async (v: Ver) => { const r = await bridges[v].flushSync(); await settle(); if (r.dispatch.length) await bridges[v].markSyncDispatched(r.dispatch); return r; };
+  const at = (ms: number) => { now = CC_START + ms; };
+  const liveReads = async (v: Ver, role: string) => { const out: string[] = [];
+    for (const m of Object.values(store.snapshot().messages)) if (m.envelope.to === role && m.envelope.kind !== 'ack' && Date.parse(m.envelope.expiresAt as string) > now)
+      out.push(await bridges[v].read(who(v, role), { messageId: m.envelope.id }).then(() => 'ok', (e: { code: string }) => e.code)); return out; };
+  return { store, bridges, who, draft, sync, send, tick, at, liveReads, arm: () => { armed = true; }, clock };
+}
+
+test('Worker release, controlled clock: items ended by the candidate stay presentable after rollback, whichever version cut their batch',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const from of ['jarvis', 'friday']) for (const [cut, reader] of [['old', 'old'], ['new', 'old'], ['old', 'new'], ['new', 'new']] as Ver[][]) {
+    const w = await crossVersionWorld(), to = peer(from);
+    const x = w.sync(from); await w.send(cut!, x);                                     // expires T+6h
+    w.at(HOUR); await w.send(cut!, w.draft(from, { kind: 'message' }));                // carrier B1, never read
+    w.at(10.5 * HOUR); await w.send(cut!, w.sync(from, { expiresAt: iso(w.clock() + 5.5 * HOUR) }));
+    w.at(12.5 * HOUR); await w.tick(cut!);                                             // B2 rehomes B1
+    w.arm(); w.at(13 * HOUR); await w.tick('new');                                     // candidate ends X
+    assert.equal(w.store.state.messages[x.id]!.sync!.state, 'expired');
+    for (const t of [24 * HOUR + MINUTE, 24.4 * HOUR]) { w.at(t); await w.tick(reader!); assert.deepEqual((await w.liveReads(reader!, to)).filter(r => r !== 'ok'), [], `${from} ${cut}->${reader}`); }
+  }
+});
+
+test('Worker release, controlled clock: a live digest requeued from a lapsed batch and handled elsewhere stays presentable to both versions',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const reader of ['old', 'new'] as Ver[]) {
+    const w = await crossVersionWorld(); w.arm();
+    const x = w.draft('jarvis', { class: 'digest', expiresAt: iso(w.clock() + 24 * HOUR) }); await w.send('new', x);
+    w.at(HOUR); await w.send('new', w.draft('jarvis', { kind: 'message' }));
+    w.at(10.5 * HOUR); await w.send('new', w.sync('jarvis', { expiresAt: iso(w.clock() + 5.5 * HOUR) }));
+    w.at(12.5 * HOUR); await w.tick('new'); w.at(13.1 * HOUR); await w.tick('new');
+    const inbox = await w.bridges.new.inboxRead(w.who('new', 'friday'));
+    const b3 = inbox.syncBatches.find((b: Out) => b.items.some((i: Out) => i.messageId === x.id)).messageId;
+    const as = w.who('new', 'friday'), claim = await w.bridges.new.claim(as, { messageId: b3 });
+    await w.bridges.new.complete(as, { messageId: b3, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [b3] });
+    w.at(24 * HOUR + MINUTE); await w.tick(reader);
+    assert.deepEqual((await w.liveReads(reader, 'friday')).filter(r => r !== 'ok'), [], reader);
+  }
+});
+
+test('Worker release, controlled clock: after rollback the baseline completes a live carrier holding candidate-ended items (skipped and live-presented) with one ACK and no item receipt',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const presentLive of [false, true]) {
+    const w = await crossVersionWorld(); w.arm(); const friday = w.who('new', 'friday');
+    let carrier: string, x: Out;
+    if (presentLive) {
+      // A 24h digest shown live in B0, requeued live when B0 lapses, re-sent
+      // unread in B1, rehomed into B2; then it expires and B1 lapses.
+      x = w.draft('jarvis', { class: 'digest', expiresAt: iso(w.clock() + 24 * HOUR) }); await w.send('new', x);
+      w.at(0.5 * HOUR); const w0 = w.draft('jarvis', { kind: 'message' }); await w.send('new', w0);
+      await w.bridges.new.read(friday, { messageId: w0.id });                            // X shown live in B0
+      w.at(12.6 * HOUR); await w.send('new', w.draft('jarvis', { kind: 'message' }));    // B0 reclaimed; X rides B1, never read
+      w.at(23 * HOUR); await w.send('new', w.sync('jarvis', { expiresAt: iso(w.clock() + 11 * HOUR) }));
+      w.at(23.5 * HOUR); await w.tick('new');                                            // B2 rehomes B1
+      w.at(24.7 * HOUR); await w.tick('new');                                            // B1 lapses; X ends expired
+    } else {
+      x = w.sync('jarvis'); await w.send('new', x);                                       // expires T+6h
+      w.at(HOUR); await w.send('new', w.draft('jarvis', { kind: 'message' }));            // B1, never read
+      w.at(10.5 * HOUR); await w.send('new', w.sync('jarvis', { expiresAt: iso(w.clock() + 11 * HOUR) }));
+      w.at(12.5 * HOUR); await w.tick('new'); w.at(13 * HOUR); await w.tick('new');      // B2 rehomes B1; X ends expired
+      w.at(24 * HOUR + MINUTE);
+    }
+    carrier = Object.values(w.store.state.messages).find(m => m.syncBatch && (m.syncBatchIds ?? []).length && Date.parse(m.envelope.expiresAt as string) > w.clock())!.envelope.id;
+    assert.equal(w.store.state.messages[x.id]!.sync!.state, 'expired');
+    await w.tick('old');                                                                // rollback; baseline retention runs
+    const as = w.who('old', 'friday'), read = await w.bridges.old.read(as, { messageId: carrier });
+    const shown = read.syncBatches.flatMap((b: Out) => b.items.map((i: Out) => ({ ...i, batch: b.messageId }))).find((i: Out) => i.messageId === x.id);
+    assert.equal(shown.disposition, presentLive ? 'requires_disposition' : 'skipped_expired'); assert.equal(shown.text, '');
+    const claim = await w.bridges.old.claim(as, { messageId: carrier });
+    const args = { messageId: carrier, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
+      syncBatchIds: read.syncBatches.map((b: Out) => b.messageId).filter((b: string) => b === carrier || claim.syncBatchIds?.includes(b)) };
+    // The lapsed batch that shows X is not this claim's to acknowledge, so no disposition is due or accepted for X.
+    assert.equal(args.syncBatchIds.includes(shown.batch), false);
+    const disposed = await w.bridges.old.complete(as, { ...args, syncItemDispositions: [{ batchMessageId: shown.batch, messageId: x.id, disposition: 'skipped_expired' }] })
+      .then(() => 'accepted', (e: { code: string }) => e.code);
+    assert.equal(disposed, 'invalid_sync_item_disposition');
+    const done = await w.bridges.old.complete(as, args), again = await w.bridges.old.complete(as, args);
+    assert.ok(done.ackMessageId); assert.equal(again.ackMessageId, done.ackMessageId);
+    const acks = Object.values(w.store.state.messages).filter(m => m.envelope.kind === 'ack' && m.envelope.correlationId === carrier);
+    assert.equal(acks.length, 1); assert.equal(w.store.state.receipts[x.id], undefined, 'no receipt for the ended item');
+  }
+});
+
+test('Worker release, controlled clock: receipt recovery is bounded on the candidate, and a rollback is never worse than the baseline alone',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const from of ['jarvis', 'friday']) {
+    const run = async (version: (t: number) => Ver) => {
+      const w = await crossVersionWorld(), to = peer(from); if (version(0) === 'new') w.arm();
+      await w.send(version(0), w.sync(from));
+      let recoveries = 0, flushes = 0;
+      for (let t = 1.5 * HOUR; t <= 4 * 24 * HOUR; t += 15 * MINUTE) {
+        w.at(t); const r = (await w.tick(version(t))).results.filter((x: Out) => x.recipient === to);
+        recoveries += r.filter((x: Out) => x.outcome === 'receipt_recovery').length; flushes += r.filter((x: Out) => x.outcome === 'flushed').length;
+      }
+      const jobs = Object.keys(w.store.state.jobs).length; w.at(5 * 24 * HOUR); await w.tick(version(5 * 24 * HOUR));
+      return { recoveries, flushes, quiet: Object.keys(w.store.state.jobs).length === jobs };
+    };
+    const candidate = await run(() => 'new'), baselineOnly = await run(() => 'old');
+    const rolledBack = await run(t => t < 7 * HOUR ? 'new' : 'old'), lateRollback = await run(t => t < 14 * HOUR ? 'new' : 'old');
+    console.log(from, { candidate, baselineOnly, rolledBack, lateRollback });
+    assert.deepEqual([candidate.flushes, candidate.recoveries <= 4, candidate.quiet], [1, true, true]);
+    for (const r of [rolledBack, lateRollback]) {
+      assert.ok(r.flushes <= baselineOnly.flushes && r.recoveries <= baselineOnly.recoveries && (r.quiet || !baselineOnly.quiet), 'rollback is never worse than the baseline alone');
+    }
+  }
+});

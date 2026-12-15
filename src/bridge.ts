@@ -1,4 +1,4 @@
-import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS } from './messages.ts';
+import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, validateEnvelope, SCOPES } from './policy.ts';
 import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys, wakeCounts } from './events.ts';
@@ -14,7 +14,7 @@ import type { ActiveSubscription } from './access.ts';
 import type { JobOptions, WakeCounts } from './events.ts';
 import type { CanaryConfig } from './canary.ts';
 import type { FlushResult, SyncClassification, SyncItemDisposition } from './sync.ts';
-import type { BridgeState, CanaryReservation, Envelope, FirstTransportOutcome, JobState, MessageAuthorization, Millis, PolicyIds, Principal,
+import type { BridgeState, CanaryReservation, DailyEnvelope, Envelope, FirstTransportOutcome, JobState, MessageAuthorization, Millis, PolicyIds, Principal,
   Role, Store, StoredMessage, SyncBatchOutcome } from './types.ts';
 
 /** Message tool input as read before validation: optional-chained reads only (any value is safe there). */
@@ -138,6 +138,12 @@ function batchAckWindow(state: BridgeState, batch: StoredMessage, policyIds: Pol
 function requireBatchAckPath(state: BridgeState, batch: StoredMessage, policyIds: PolicyIds | null | undefined, now: Millis,
   margin: number): Millis {
   return batchAckWindow(state, batch, policyIds, now, margin) ?? fail('return_subscription_required', 503);
+}
+// A digest delivered as WAKE (promoted, or to a recipient without batching)
+// keeps the SYNC lifetime bound, so it cannot outlive the batches it carries.
+function digestBound(envelope: DailyEnvelope, routing: Routing | undefined): void {
+  if (envelope.class === 'digest' && routing?.class !== 'digest' &&
+      Date.parse(envelope.expiresAt) - Date.parse(envelope.sentAt) > SYNC_MESSAGE_TTL_MS) fail('invalid_message_lifetime');
 }
 // Only a non-empty batch is acknowledged with an ACK message.
 const batchHasItems = (state: BridgeState, batch: StoredMessage): boolean => batch.syncBatch!.itemIds.some(id => state.messages[id]);
@@ -337,6 +343,7 @@ export class Bridge {
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
       if (!prior) {
         const authorization = verifiedMessageAuthorization(principal, validated.envelope, this.clock(), this.deliveryUntil);
+        digestBound(validated.envelope, this.routing(validated.envelope, this.clock()));
         requireAckPath(state, validated.envelope, authorization, this.messagePolicyIds, this.clock(), this.canary?.subscriptionId);
         this.attachmentAdmission(state, validated.envelope, principal, this.clock());
         checkMessageCapacity(state);
@@ -375,7 +382,9 @@ export class Bridge {
     requireAckPath(state, envelope, authorization, this.messagePolicyIds, now, this.canary?.subscriptionId);
     this.attachmentAdmission(state, envelope, principal, now);
     delete state.messagePreparations?.[envelope.id];
-    return insert(state, envelope, hash, now, authorization, this.canary ? { maxAttempts: 1 } : undefined, this.routing(envelope, now));
+    const routing = this.routing(envelope, now);
+    digestBound(envelope, routing);
+    return insert(state, envelope, hash, now, authorization, this.canary ? { maxAttempts: 1 } : undefined, routing);
   }
   async sendMessage(principal: Principal, input: unknown): Promise<SendResult> {
     await this.prepareMessageSend(principal, input);

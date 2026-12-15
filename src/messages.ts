@@ -113,15 +113,19 @@ export const SYNC_HOLD_MS = 6 * 86400000;
 function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   if (!(m.storedAt + SYNC_HOLD_MS > now)) return false;
   if (m.sync?.state === 'pending') return true;
-  // Ended (expired or superseded) after delivery in a batch: kept while that
-  // batch is stored, so a carrier still presenting it never finds an item missing.
-  if ((m.sync?.state === 'expired' || m.sync?.state === 'superseded') && m.sync.batchId) return !!state.messages[m.sync.batchId];
   // Re-sent natively after a rollback: held until completed or recovered.
   if (m.sync?.state === 'delivered' && m.sync.via === 'native') return state.receipts[m.envelope.id]?.state !== 'complete';
   const batch = m.syncBatch ? m : m.sync?.state === 'delivered' && m.sync.batchId ? state.messages[m.sync.batchId] : null;
   return !!batch?.syncBatch && !batch.syncBatch.ackedAt && !batch.syncBatch.reclaimedAt;
 }
 export function retainMessages(state: BridgeState, now: Millis): void {
+  // A stored batch never outlives its items, whatever state they end in. The
+  // bound is persisted in retainUntil, which every Worker version honors, so a
+  // rollback keeps it too; batches cut by an earlier version are healed here.
+  for (const batch of Object.values(state.messages)) for (const id of batch.syncBatch?.itemIds ?? []) {
+    const item = state.messages[id];
+    if (item && (batch.retainUntil as Millis) > (item.retainUntil as Millis)) item.retainUntil = batch.retainUntil as Millis;
+  }
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {

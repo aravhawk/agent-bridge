@@ -2629,8 +2629,11 @@ test('runtime: BRIDGE_QUIET_WEBHOOK_ACKS=true is read per completion and reporte
 // --- Text-hash dedupe of subjectless queued items ---------------------------------
 test('dedupe: exact subjectless repeats collapse into the newest, with repeatCount and collapsedInto recorded', async () => {
   const f = await fixture();
-  const a = f.sync('jarvis', { text: 'Build green.' }), b = f.sync('jarvis', { text: '  Build   green. ' }), c = f.sync('jarvis', { text: 'Build green.' });
+  const threadId = randomUUID();
+  const a = f.sync('jarvis', { text: 'Build green.', threadId }), b = f.sync('jarvis', { text: '  Build   green. ', threadId }), c = f.sync('jarvis', { text: 'Build green.', threadId });
   for (const m of [a, b, c]) { assert.equal((await f.send(m)).delivery, 'batched'); f.advance(MINUTE); }
+  // The same line in another thread is a separate item: dedupe is thread-scoped.
+  const other = f.sync('jarvis', { text: 'Build green.' }); await f.send(other);
   const s = f.snapshot();
   assert.equal(s.messages[c.id]!.sync!.queuedAt, start, 'the earliest queue time is kept: repeats never postpone a flush');
   assert.deepEqual([a, b].map(m => [s.messages[m.id]!.sync!.state, s.messages[m.id]!.sync!.collapsedInto]), [['superseded', b.id], ['superseded', c.id]],
@@ -2639,7 +2642,7 @@ test('dedupe: exact subjectless repeats collapse into the newest, with repeatCou
   const status = await f.bridge.status(jarvis, { messageId: a.id });
   assert.equal(status.sync!.collapsedInto, b.id);
   const read = await f.bridge.inboxRead(friday);
-  assert.deepEqual(read.syncBatches[0]!.items.map(i => [i.messageId, i.repeatCount]), [[c.id, 3]]);
+  assert.deepEqual(read.syncBatches[0]!.items.map(i => [i.messageId, i.repeatCount]), [[c.id, 3], [other.id, undefined]]);
 });
 test('dedupe: different text or kind, effective/due times, subjects and WAKE sends never collapse by text', async () => {
   const f = await fixture();
@@ -2789,14 +2792,34 @@ test('digest class: queued without a wake, read by bridge_inbox_read, and an all
 test('digest class: replacing routine SYNC data keeps it routine, with the earlier queue time', async () => {
   const f = await fixture();
   const s = f.sync('jarvis', { text: 'Same words.' }); await f.send(s);
-  f.advance(MINUTE); const d = f.message('jarvis', { class: 'digest', text: 'Same words.', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  f.advance(MINUTE); const d = f.message('jarvis', { class: 'digest', text: 'Same words.', threadId: s.threadId, expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
   assert.deepEqual([f.snapshot().messages[d.id]!.sync!.lane, f.snapshot().messages[d.id]!.sync!.queuedAt], [undefined, start]);
   f.set(noon + 5000); assert.equal((await f.bridge.flushSync()).results[0]!.reason, 'scheduled');
 });
-test('digest class: a recipient without wake/sync gets it as an ordinary WAKE', async () => {
+test('digest class: a recipient without wake/sync gets it as an ordinary WAKE, within the SYNC lifetime bound', async () => {
   const f = await fixture({ recipients: [] });
-  const sent = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }));
+  await assert.rejects(f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) })), { message: 'invalid_message_lifetime' });
+  const sent = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 12 * HOUR) }));
   assert.equal(sent.jobIds.length, 1); assert.equal(sent.delivery, undefined);
+});
+// A digest delivered as WAKE could otherwise live 24h and outlive the content
+// retention of the batches it carries; it keeps the 12h bound of a promoted SYNC.
+test('digest class: promoted to WAKE, over 12h is refused before any preparation; within 12h it is a WAKE and replays', async () => {
+  const f = await fixture();
+  for (const extra of [{ kind: 'handoff_request' }, { attachmentIds: [randomUUID()] }, { dueAt: iso(start + 3 * HOUR) }, { effectiveAt: iso(start + 3 * HOUR) }]) {
+    const long = f.message('jarvis', { class: 'digest', expiresAt: iso(start + 12 * HOUR + MINUTE), ...extra });
+    const before = f.snapshot();
+    await assert.rejects(f.send(long), { message: 'invalid_message_lifetime' });
+    const after = f.snapshot();
+    assert.equal(after.messages[long.id], undefined); assert.deepEqual(after.messagePreparations ?? {}, before.messagePreparations ?? {});
+    assert.equal(Object.keys(after.jobs).length, Object.keys(before.jobs).length);
+    if ('attachmentIds' in extra) continue; // Within the bound it still needs a real attachment.
+    const ok = { ...long, id: randomUUID(), expiresAt: iso(start + 12 * HOUR) };
+    const sent = await f.send(ok); assert.equal(sent.class, 'wake'); assert.equal(sent.jobIds.length, 1);
+    assert.equal((await f.send(ok)).duplicate, true);
+  }
+  // An unpromoted digest keeps its 24h lifetime.
+  assert.equal((await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }))).class, 'digest');
 });
 
 // An unacknowledged batch whose items expired is never re-sent: before this,
