@@ -1,3 +1,4 @@
+import { slotSnapshot } from '../cloudflare/slots.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -606,4 +607,194 @@ test('last available bytes stay reserved during a simultaneous send, cut and com
   assert.equal(final.receipts[queued.id]?.batchAckMessageId, result.ackMessageId);
   assert.ok(!final.messages[next.id] && !final.messageIds?.[next.id] && !final.senderOutbox?.[next.id]);
   assert.equal(Object.values(final.messages).filter(m => m.envelope.kind === 'ack').length, 2);
+});
+
+test('each bounded batch recovery can commit at capacity without consuming completion space', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const item = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, item);
+  await z.fill();
+  z.advance(2 * 3600000);
+  const [messageId] = (await z.bridge.flushSync()).dispatch;
+  assert.ok(messageId);
+  const dispatch = async () => {
+    await z.bridge.markSyncDispatched([messageId]);
+    const job = z.snap().messages[messageId]!.jobIds.at(-1)!;
+    assert.ok((await z.worker.run(job)).transportAccepted);
+    assert.equal((await z.worker.run(job)).attempted, false);
+  };
+  await dispatch();
+  for (let generation = 1; generation <= 4; generation++) {
+    await z.fill();
+    await assert.rejects(z.bridge.sendMessage(jarvis, z.message()), /bridge_store_capacity_reached/);
+    z.advance(5 * 60000 * 2 ** (generation - 1) + 1);
+    const result = await z.bridge.flushSync();
+    assert.deepEqual(result.dispatch, [messageId]);
+    const s = z.snap();
+    assert.equal(s.messages[messageId]!.syncBatch!.recovery?.generation, generation);
+    assert.equal(s.messages[messageId]!.jobIds.length, generation + 1);
+    assert.ok(!s.receipts[item.id] && !s.messageIds?.[item.id]?.confirmation);
+    assert.ok(Buffer.byteLength(serialize(s)) + completionReserve(s) <= MAX_STATE_BYTES);
+    await dispatch();
+  }
+  await z.fill();
+  z.advance(80 * 60000 + 1);
+  assert.deepEqual((await z.bridge.flushSync()).dispatch, []);
+  assert.equal(z.hits.length, 5);
+  await z.bridge.read(friday, { messageId });
+  const claim = await z.bridge.claim(friday, { messageId });
+  const done = await complete(z.bridge, friday, messageId, claim.claimId);
+  assert.ok(done.ackMessageId);
+  assert.equal((await complete(z.bridge, friday, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
+  const final = z.snap();
+  assert.equal(final.messageIds?.[item.id]?.confirmation?.ackId, done.ackMessageId);
+  assert.equal(Object.values(final.messages).filter(m => m.envelope.kind === 'ack').length, 1);
+});
+
+test('stranded inbox pointer and repeated pre-dispatch urgent recovery each fit at capacity', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const urgent = await z.bridge.sendMessage(jarvis, z.message());
+  const denied = new DeliveryWorker({ store: z.store, clock: z.clock, enabled: true, accessAllowed: async () => false,
+    messagePolicyIds: { jarvis: policy, friday: policy }, webhookSender: async () => assert.fail('no transport before authorization') });
+  const refuse = async () => {
+    const job = z.snap().messages[urgent.messageId]!.jobIds.at(-1)!;
+    await denied.run(job);
+    assert.equal(z.snap().jobs[job]?.state, 'dead');
+  };
+  await refuse();
+  for (let generation = 1; generation <= 3; generation++) {
+    await z.fill(); z.advance(60001);
+    assert.deepEqual((await z.bridge.flushSync()).dispatch, [urgent.messageId]);
+    await z.bridge.markSyncDispatched([urgent.messageId]);
+    assert.equal(z.snap().senderOutbox![urgent.messageId]!.urgent?.generation, generation);
+    if (generation < 3) await refuse();
+  }
+  await z.worker.run(z.snap().messages[urgent.messageId]!.jobIds.at(-1)!);
+  assert.deepEqual(z.hits, [urgent.messageId]);
+  z.advance(60001); await z.bridge.flushSync();
+  assert.equal(z.snap().messages[urgent.messageId]!.reconciliation, 'urgent');
+  assert.ok(!z.snap().receipts[urgent.messageId]);
+  await z.store.transaction(s => { delete s.padding; });
+  const source = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, source);
+  await z.bridge.inboxRead(friday);
+  const batch = z.snap().messages[source.id]!.sync!.batchId!;
+  assert.equal(z.snap().messages[batch]!.jobIds.length, 0);
+  await z.fill(); z.advance(2 * 3600000);
+  assert.ok((await z.bridge.flushSync()).dispatch.includes(batch));
+  assert.equal(z.snap().messages[batch]!.jobIds.length, 1);
+  assert.equal(z.snap().receipts[source.id], undefined);
+});
+
+test('100 live digests survive expiry and requeue at the limit, including legacy claim before read', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const item = z.message('jarvis', { class: 'digest', text: 'long ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(jarvis, item); ids.push(item.id);
+  }
+  await z.fill();
+  const original = await z.flush();
+  assert.equal(original?.syncBatch.itemIds.length, 100);
+  await z.fill();
+  z.advance(12 * 3600000 + 1);
+  await z.bridge.read(friday, { messageId: ids[0] });
+  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 100);
+  await z.fill();
+  const replacement = await z.flush();
+  const messageId = replacement!.envelope.id;
+  assert.deepEqual([...replacement!.syncBatch.itemIds].sort(), [...ids].sort());
+  await z.store.transaction(s => { delete s.messages[messageId]!.syncBatch!.rollbackRetention; });
+  const claim = await z.bridge.claim(friday, { messageId });
+  await z.fill();
+  await z.bridge.read(friday, { messageId });
+  const result = await complete(z.bridge, friday, messageId, claim.claimId);
+  assert.ok(result.ackMessageId);
+  const end = z.snap();
+  assert.ok(ids.every(id => end.receipts[id]?.batchAckMessageId === result.ackMessageId));
+  assert.ok(!end.receipts[original!.envelope.id]);
+});
+
+test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cannot take every slot', async t => {
+  for (const native of [true, false]) {
+    const z = await durableFixture(); t.after(() => z.db.close());
+    for (let i = 0; i < 100; i++) {
+      if (i && i % 10 === 0) z.advance(60001);
+      const from = native ? 'jarvis' : 'friday';
+      await z.bridge.sendMessage(native ? jarvis : friday, z.message(from, { text: 'work ' + i,
+        ...(native ? { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() } : {}) }));
+    }
+    z.advance(60001);
+    if (native) {
+      z.bridge.wakeSync = () => [];
+      assert.equal((await z.bridge.flushSync()).dispatch.length, 100);
+    }
+    const urgent = await z.bridge.sendMessage(jarvis, z.message());
+    assert.ok((await z.worker.run(urgent.jobIds[0]!)).transportAccepted);
+    assert.deepEqual(z.hits, [urgent.messageId]);
+  }
+});
+
+test('legacy space debt rejects new prearms and protects prior claims during other writes', async t => {
+  const f = await readyFixture();
+  const a = await f.bridge.sendMessage(jarvis, f.message());
+  const b = await f.bridge.sendMessage(jarvis, f.message());
+  const c = await f.bridge.claim(friday, { messageId: a.messageId });
+  const seeded = f.store.snapshot();
+  seeded.padding = '';
+  const headroom = completionReserve(seeded, true);
+  const compact = structuredClone(seeded);
+  for (const [id, entry] of Object.entries(compact.senderOutbox!))
+    Object.assign(entry, { envelope: undefined, envelopeRef: id });
+  seeded.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(compact)) - headroom);
+  const { db, store } = sqlite(); t.after(() => db.close());
+  store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
+  let published = 0;
+  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy },
+    prepareMessage: async () => { published++; } });
+  await assert.rejects(bridge.sendMessage(jarvis, f.message()), /bridge_store_capacity_reached/);
+  assert.equal(published, 0);
+  await assert.rejects(store.transaction(s => {
+    const j = s.jobs[b.jobIds[0]!]!;
+    j.state = 'accepted'; j.acceptedAt = f.clock();
+  }), /bridge_store_capacity_reached/);
+  assert.equal(store.status().revision, 1);
+  const result = await complete(bridge, friday, a.messageId, c.claimId);
+  assert.ok(result.ackMessageId);
+  assert.equal((await complete(bridge, friday, a.messageId, c.claimId)).ackMessageId, result.ackMessageId);
+  assert.equal(await store.transaction(s => s.jobs[b.jobIds[0]!]!.state), 'pending');
+});
+
+test('slot counts distinguish live batch item leases from expired reconciliation holds', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const m = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, m);
+  const batch = await z.flush();
+  await z.bridge.claim(friday, { messageId: batch!.envelope.id });
+  const s = z.snap();
+  assert.equal(slotSnapshot(s, 1, z.clock()).counts.claimed, 2);
+  assert.equal(slotSnapshot(s, 1, z.clock()).counts.uncertain, 0);
+  assert.equal(slotSnapshot(s, 1, z.clock() + 60001).counts.uncertain, 2);
+});
+
+test('a partial overflow cut keeps room through both clock-skew digest expiries', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  for (let i = 0; i < 101; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const sent = z.clock() + 240000;
+    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'digest', text: 'extended ' + i,
+      sentAt: new Date(sent).toISOString(), expiresAt: new Date(sent + 24 * 3600000).toISOString() }));
+  }
+  await z.fill();
+  const first = await z.flush();
+  assert.equal(first!.syncBatch.itemIds.length, 100);
+  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 1);
+  await z.fill(); z.advance(12 * 3600000 + 1);
+  const next = await z.flush();
+  assert.equal(next!.syncBatch.itemIds.length, 100);
+  await z.fill(); z.advance(12 * 3600000 + 1);
+  const last = await z.flush();
+  assert.ok(last && last.syncBatch.itemIds.length > 1);
+  assert.equal(Object.keys(z.snap().receipts).length, 0);
 });

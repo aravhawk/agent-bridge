@@ -17,17 +17,25 @@ import type { BridgeState, Job, Millis, PolicyIds, Role, SealedCallback, Store, 
 // ACKs and batch pointers must be able to drain independently of direct work.
 function waitsForCapacity(state: BridgeState, message: StoredMessage, now: Millis, policies: PolicyIds | undefined): boolean {
   if (!directWork(message)) return false;
-  let ahead = 0;
-  for (const other of Object.values(state.messages)) {
-    if (other.storedAt > message.storedAt ||
-        (other.storedAt === message.storedAt && other.envelope.id >= message.envelope.id) ||
-        !directWork(other) || confirmed(state, other.envelope.id) || !messageAccessAllowed(state, other, policies, now)) continue;
-    if (other.jobIds.some(id => {
+  // Urgent work precedes native FYIs. Share one global window evenly
+  // between backlogged peers and lend idle places to the busier peer.
+  const eligible = Object.values(state.messages).filter(other => directWork(other) &&
+    !confirmed(state, other.envelope.id) && messageAccessAllowed(state, other, policies, now) &&
+    other.jobIds.some(id => {
       const job = state.jobs[id];
       return job?.state === 'pending' || job?.state === 'leased';
-    }) && ++ahead >= 100) return true;
-  }
-  return false;
+    }));
+  if (eligible.length <= 100) return false;
+  const urgent = eligible.filter(m => !m.sync);
+  const pool = message.sync ? eligible.filter(m => m.sync) : urgent;
+  const room = message.sync ? 100 - urgent.length : 100;
+  if (room <= 0) return true;
+  const same = pool.filter(m => m.envelope.to === message.envelope.to);
+  const half = Math.floor(room / 2);
+  const share = half + (message.envelope.to === EVENTS_PEER ? room % 2 : 0);
+  const limit = Math.max(share, room - (pool.length - same.length));
+  return same.filter(m => m.storedAt < message.storedAt ||
+    (m.storedAt === message.storedAt && m.envelope.id < message.envelope.id)).length >= limit;
 }
 
 /** Adapter evidence under DELIVERY_TRANSPORT_OUTCOME (restricted adapters mark one-shot sends terminal). */

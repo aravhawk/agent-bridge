@@ -1,6 +1,7 @@
 import { EVENTS_PEER } from './config.ts';
 import { BridgeError } from './policy.ts';
-import type { BridgeState } from './types.ts';
+import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES } from './sync.ts';
+import type { BridgeState, SyncInfo } from './types.ts';
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
@@ -11,6 +12,8 @@ const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
 // job. Job IDs and the signed event data are fixed size. Charge every
 // subscription, even inactive ones, so reactivation cannot eat a reservation.
 const JOB = 1536;
+const JOB_WITH_KEYS = JOB + 160; // job map key and carrier jobIds entry
+const RECOVERY_METADATA = 512; // timestamps, undispatched ID, day and wake counters
 const RECEIPT = 1024;
 const CLAIM = 512;
 const ACK = 2048; // envelope, authorization, hash, replay ID and confirmation
@@ -20,11 +23,27 @@ const ITEM = 2048;
 const BATCH = 3072; // fixed carrier metadata, attached evidence and wake counters
 const PRESENT = 256; // per item, presentation, retention and reconciliation
 
+// Each replacement may straddle a partial and a full cut. A 24h digest
+// with five minutes of sender skew can cross two 12h expiries. A native
+// attempt returning to the queue did not consume a batch lifetime.
+const cuts = (remaining: number) => 2 ** (remaining + 1) - 1;
+const lapsesOf = (s: SyncInfo) => Math.max(0, (s.redeliveries ?? 0) - Number(!!s.nativeFailed));
+const REQUEUE = 1024; // queue key, redelivery count and batch links
+
 // Recompute under the existing writer lock, including work admitted by older
 // versions. No counters to migrate, double-release on retry, or lose on restart.
 export function completionReserve(state: BridgeState, claimsOnly = false): number {
   const subscriptions = Math.max(1, Object.keys(state.subscriptions).length);
   const paths = (role: string) => role === EVENTS_PEER ? subscriptions : 1;
+  // A lost notification may require all four offers. Each committed
+  // generation replaces one allowance with real jobs (including their
+  // lease/result budget below). Never borrow from the final ACK.
+  const retries = (to: string, spent = 0) => Math.max(0, MAX_SYNC_RECEIPT_RECOVERIES - spent) *
+    (RECOVERY_METADATA + JOB_WITH_KEYS * paths(to));
+  // Every full cut consumes 100 shares. A shorter cut consumes the
+  // remainder of at least one owner/window, even on a delayed tick.
+  // An expired batch returns as one already-due group, never N singletons.
+  const windows = new Set<string>();
   let reserve = 0;
   if (!claimsOnly) for (const job of Object.values(state.jobs)) {
     // Lease and transport result growth spends the same job budget.
@@ -40,24 +59,70 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
     }
     // Include the terminal ACK receipt and the ACK's return jobs. Budget
     // a subscription's ID in both the job map and the ACK's jobIds list.
-    const completion = RECEIPT + ACK + CLAIM + RECEIPT + (JOB + 160) * paths(e.from);
+    const completion = RECEIPT + ACK + CLAIM + RECEIPT + JOB_WITH_KEYS * paths(e.from);
+    const dispatch = RECOVERY_METADATA + JOB_WITH_KEYS * paths(e.to);
+    const carrier = completion + BATCH + CLAIM + 6144 + dispatch + retries(e.to);
+    const native = completion + CLAIM + dispatch + 512;
     if (m.syncBatch) {
       const b = m.syncBatch;
       if (b.ackedAt || b.reclaimedAt) continue;
-      // Reading and claiming are separate writes in either order.
-      if (b.offeredAt === undefined) reserve += 512 + 128 * b.itemIds.length;
-      // A carrier may release a held batch without clearing its original
-      // item fences. That does not make the batch claimable a second time.
+      if (b.offeredAt === undefined) reserve += 512 + 192 * b.itemIds.length;
       const unclaimed = claim && !b.itemIds.some(key => state.messages[key]?.reconciliation);
+      if (unclaimed) {
+        reserve += retries(e.to, b.recovery?.generation);
+        if (!m.jobIds.length) reserve += dispatch;
+        if (!b.rehomedTo) reserve += 256;
+        // On expiry the item and presentation allowances transfer back
+        // to the pending queue. Budget the carrier(s), native option and
+        // queue links only for originals that can outlive this batch.
+        const end = Date.parse(e.expiresAt as string);
+        const groups = new Set<number>();
+        for (const key of b.itemIds) {
+          const original = state.messages[key];
+          if (!original?.sync || !(Date.parse(original.envelope.expiresAt as string) > end)) continue;
+          const remaining = Math.max(0, 1 - lapsesOf(original.sync));
+          const budget = cuts(remaining) * carrier;
+          if (!groups.has(remaining)) { groups.add(remaining); reserve += budget; }
+          reserve += native + (remaining + 1) * REQUEUE + 384 + Math.ceil(budget / MAX_SYNC_ITEMS);
+        }
+      }
       reserve += completion + BATCH + (unclaimed ? CLAIM : 0) +
         b.itemIds.length * (ITEM + (unclaimed ? PRESENT : 0));
-    } else if (m.sync && m.sync.via !== 'native') {
-      // Once cut, the carrier pays for ALL originals. A pending item may
-      // need a carrier of its own, including both directions of fan-out.
-      if (m.sync.state === 'pending') reserve += completion + BATCH + CLAIM + ITEM + PRESENT +
-        5120 + (JOB + 160) * paths(e.to);
-    } else {
-      reserve += completion + claim + (m.reconciliation ? 0 : 256);
+      continue;
+    }
+    const sync = m.sync;
+    const viaNative = sync?.via === 'native';
+    if (sync && !viaNative && sync.state !== 'pending') continue;
+    if (sync && !r && !m.reconciliation) {
+      // A native rollback can fail before dispatch and return to the
+      // same queue. Its native jobs and the future batch are independent.
+      const lapses = lapsesOf(sync);
+      const hour = lapses ? 'due' : Math.floor((sync.queuedAt ?? m.storedAt) / 3600000);
+      const key = JSON.stringify([e.to, m.authorization.owner, hour, lapses]);
+      const remaining = Math.max(0, 2 - lapses);
+      const budget = carrier * cuts(remaining);
+      if (!windows.has(key)) { windows.add(key); reserve += budget; }
+      reserve += ITEM + PRESENT + (remaining + 1) * REQUEUE + Math.ceil(budget / MAX_SYNC_ITEMS);
+      if (!viaNative && !sync.nativeFailed) reserve += native;
+    }
+    if (sync && !viaNative) continue;
+    reserve += completion + claim + (m.reconciliation ? 0 : 256);
+    const timer = state.senderOutbox?.[id]?.urgent;
+    if (timer && !r && !m.reconciliation) {
+      // Urgent retries replace the last generation. Keep its full job
+      // budget even when a pre-dispatch attempt dies and can be retried.
+      let paid = 0, jobs = 0;
+      for (const key of m.jobIds) {
+        const job = state.jobs[key];
+        if (!job?.urgentRecovery) continue;
+        jobs++;
+        paid += job.state === 'pending' || job.state === 'leased' ? JOB : Math.min(JOB, bytes(job));
+      }
+      // Each retry advances the deadline by at least a minute. Pay for
+      // the queue pointer and date/counter growth even on later attempts.
+      const attempts = Math.max(0, Math.ceil((m.authorization.expiresAt - timer.nextAt) / 60000));
+      reserve += Math.max(0, JOB * paths(e.to) - paid) + Math.max(0, paths(e.to) - jobs) * 160 +
+        (timer.generation ? 0 : RECOVERY_METADATA) + 128 * attempts;
     }
   }
   return reserve;
@@ -98,18 +163,27 @@ export function commitDocument(state: BridgeState, previous: string): string {
   // Backpressure before admitting anything new. Never use the emergency
   // representation to extend the admission limit on a healthy writer.
   const old = JSON.parse(previous) as BridgeState;
-  const prior = Buffer.byteLength(previous) + completionReserve(old);
+  const oldReserve = completionReserve(old);
   const folded = Object.values(old.senderOutbox ?? {}).some(entry => 'envelopeRef' in entry);
-  if ((folded || prior > MAX_STATE_BYTES) && !Object.keys(state.messages).some(id =>
-      !old.messages[id] && !state.messages[id]!.syncBatch && state.messages[id]!.envelope.kind !== 'ack')) {
+  const added = (before: object = {}, after: object = {}) =>
+    Object.keys(after).some(key => !Object.hasOwn(before, key));
+  if ((folded || Buffer.byteLength(previous) + oldReserve > MAX_STATE_BYTES) &&
+      !added(old.messagePreparations, state.messagePreparations) &&
+      !added(old.subscriptions, state.subscriptions) &&
+      !added(old.attachments?.records, state.attachments?.records) &&
+      !added(old.collaboration?.tasks, state.collaboration?.tasks) &&
+      !Object.keys(state.messages).some(id =>
+        !old.messages[id] && !state.messages[id]!.syncBatch && state.messages[id]!.envelope.kind !== 'ack')) {
     const compact = compactDocument(state);
     const used = Buffer.byteLength(compact);
-    // Debt can only decrease. An old backlog drains in place, and a new
-    // lease must leave space to finish every currently outstanding lease.
-    const claiming = Object.entries(state.receipts).some(([id, r]) =>
-      r.state === 'claimed' && r.claimId !== old.receipts[id]?.claimId);
-    if (used <= MAX_STATE_BYTES && used + reserve <= Math.max(MAX_STATE_BYTES, prior) &&
-        (!claiming || used + completionReserve(state, true) <= MAX_STATE_BYTES)) return compact;
+    // Compare identical representations, including on the very first
+    // upgrade write. Every transition protects outstanding leases. If a
+    // previous writer already overspent, allow only a drain or a no-op.
+    const before = Buffer.byteLength(compactDocument(old));
+    const priorClaims = completionReserve(old, true);
+    const claims = completionReserve(state, true);
+    if (used <= MAX_STATE_BYTES && used + reserve <= Math.max(MAX_STATE_BYTES, before + oldReserve) &&
+        (used + claims <= MAX_STATE_BYTES || (used <= before && claims <= priorClaims))) return compact;
   }
   throw new BridgeError('bridge_store_capacity_reached', 503);
 }

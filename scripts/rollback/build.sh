@@ -23,6 +23,6 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 const digest = createHash('sha256').update(readFileSync('dist-cloudflare/worker.js')).digest('hex');
-assert.equal(digest, 'babef21a5c3f58fc608ddfb531da3b8020cdd5a223e338ee8008f3d3c9db7ee0');
+assert.equal(digest, 'ee4a1acfc4cefea85b5c06a104ccaf600821cd5ab0eb0bbc4a0dce86b42d05fe');
 console.log('Verified rollback Worker', digest);
 JS

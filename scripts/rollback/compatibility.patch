@@ -213,7 +213,7 @@ index a6554ce..2c1ddaa 100644
        (batch.syncBatchIds ||= []).push(other.envelope.id);
        Object.assign(other.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });
 diff --git a/src/worker.ts b/src/worker.ts
-index db5c271..126cc2b 100644
+index db5c271..dd5de78 100644
 --- a/src/worker.ts
 +++ b/src/worker.ts
 @@ -4,7 +4,7 @@ import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
@@ -225,7 +225,7 @@ index db5c271..126cc2b 100644
  import { syncReceiptRecoveryAllowed } from './sync.ts';
  import type { DenialView } from './access.ts';
  import type { Protector, TransportRequest } from './webhook.ts';
-@@ -12,6 +12,24 @@ import type { WebhookSend } from './webhook-sender.ts';
+@@ -12,6 +12,32 @@ import type { WebhookSend } from './webhook-sender.ts';
  import type { BridgeState, Job, Millis, PolicyIds, Role, SealedCallback, Store, StoredMessage, Subscription,
    TransportOutcome } from './types.ts';
 
@@ -234,23 +234,31 @@ index db5c271..126cc2b 100644
 +// ACKs and batch pointers must be able to drain independently of direct work.
 +function waitsForCapacity(state: BridgeState, message: StoredMessage, now: Millis, policies: PolicyIds | undefined): boolean {
 +  if (!directWork(message)) return false;
-+  let ahead = 0;
-+  for (const other of Object.values(state.messages)) {
-+    if (other.storedAt > message.storedAt ||
-+        (other.storedAt === message.storedAt && other.envelope.id >= message.envelope.id) ||
-+        !directWork(other) || confirmed(state, other.envelope.id) || !messageAccessAllowed(state, other, policies, now)) continue;
-+    if (other.jobIds.some(id => {
++  // Urgent work precedes native FYIs. Share one global window evenly
++  // between backlogged peers and lend idle places to the busier peer.
++  const eligible = Object.values(state.messages).filter(other => directWork(other) &&
++    !confirmed(state, other.envelope.id) && messageAccessAllowed(state, other, policies, now) &&
++    other.jobIds.some(id => {
 +      const job = state.jobs[id];
 +      return job?.state === 'pending' || job?.state === 'leased';
-+    }) && ++ahead >= 100) return true;
-+  }
-+  return false;
++    }));
++  if (eligible.length <= 100) return false;
++  const urgent = eligible.filter(m => !m.sync);
++  const pool = message.sync ? eligible.filter(m => m.sync) : urgent;
++  const room = message.sync ? 100 - urgent.length : 100;
++  if (room <= 0) return true;
++  const same = pool.filter(m => m.envelope.to === message.envelope.to);
++  const half = Math.floor(room / 2);
++  const share = half + (message.envelope.to === EVENTS_PEER ? room % 2 : 0);
++  const limit = Math.max(share, room - (pool.length - same.length));
++  return same.filter(m => m.storedAt < message.storedAt ||
++    (m.storedAt === message.storedAt && m.envelope.id < message.envelope.id)).length >= limit;
 +}
 +
  /** Adapter evidence under DELIVERY_TRANSPORT_OUTCOME (restricted adapters mark one-shot sends terminal). */
  interface AdapterOutcome { terminal?: boolean; error?: string }
  /** Optional native authorizer; called with the job's current owner/recipient facts. */
-@@ -100,6 +118,11 @@ export class DeliveryWorker {
+@@ -100,6 +126,11 @@ export class DeliveryWorker {
        if (dispatchHeld(state, message, job)) {
          job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
        }
