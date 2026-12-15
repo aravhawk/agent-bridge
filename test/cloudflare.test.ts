@@ -32,7 +32,7 @@ import { emptyState, MemoryStore } from '../src/store.ts';
 import { Bridge } from '../src/bridge.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES } from '../src/policy.ts';
 import { MESSAGE_PROTOCOL } from '../src/messages.ts';
-import type { VerifiedPrincipal, Store } from '../src/types.ts';
+import type { VerifiedPrincipal, Store, StoredMessage } from '../src/types.ts';
 
 test('Vercel routes paused and unavailable Cloudflare deployments without a Postgres fallback', async () => {
   const original = 'https://bridge.example.test/api/cron';
@@ -134,6 +134,67 @@ async function worker(persist?: string, outbound?: Fetcher, runtimeEnvironment: 
   return new Miniflare({...options, ...(persist?{resourcePersistencePath:join(persist,'shared'),isolatedResourcePersistencePath:join(persist,'isolated')}:{}),enableDevRegistry:false,telemetry:{enabled:false}});
 }
 async function admin(mf:Miniflare, command:unknown) {return mf.dispatchFetch('https://gateway.example.test/migration',{method:'POST',headers:{authorization:'Bearer '+migrationKey},body:JSON.stringify(command)});}
+test('slot inventory is a pure SELECT even before initialization and with overdue cleanup', () => {
+  const { db, store } = sqlite();
+  try {
+    assert.throws(() => store.slots());
+    assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='bridge_state'").get()!.n, 0);
+    const state = emptyState(), now = Date.now(), marker = randomUUID();
+    for (const kind of ['acked', 'claimed', 'uncertain', 'pending', 'delivered', 'terminal', 'failed', 'ack', 'probe']) {
+      const id = randomUUID();
+      state.messages[id] = { envelope: { protocol: MESSAGE_PROTOCOL, id, from: 'friday', to: 'jarvis', text: marker,
+        kind: kind === 'ack' || kind === 'probe' ? kind : 'status', ...(kind === 'probe' ? { protocol: undefined } : {}) },
+        storedAt: now - 10000, retainUntil: now - 1, jobIds: [], authorization: { expiresAt: now + 60000 } } as unknown as StoredMessage;
+      const m = state.messages[id]!;
+      if (kind === 'acked') (state.messageIds ??= {})[id] = { hash: marker, kind: 'status', until: now + 60000,
+        confirmation: { sender: 'friday', ackId: randomUUID(), batch: false, at: now } };
+      if (kind === 'claimed') state.receipts[id] = { state: 'claimed', leaseUntil: now + 60000 } as typeof state.receipts[string];
+      if (kind === 'uncertain') m.reconciliation = 'urgent';
+      if (kind === 'terminal') m.authorization.expiresAt = now - 1;
+      if (kind === 'pending' || kind === 'delivered') m.sync = { state: kind };
+      if (kind === 'failed') { m.jobIds.push(id); state.jobs[id] = { state: 'dead', body: marker } as typeof state.jobs[string]; }
+    }
+    store.seedForTest(state, 7, keyId);
+    db.exec('PRAGMA query_only=ON');
+    const result = store.slots(7);
+    assert.deepEqual(result.counts, { pending: 1, delivered: 1, claimed: 1, acked: 1, terminal: 1, failed: 1, uncertain: 1 });
+    assert.equal(result.total, 7);
+    assert.equal(JSON.stringify(result).includes(marker), false);
+    assert.throws(() => store.slots(6), /migration_revision_conflict/);
+    assert.equal(db.prepare('SELECT revision FROM bridge_state').get()!.revision, 7);
+    assert.ok(db.prepare('SELECT document FROM bridge_state').get()!.document === JSON.stringify(state));
+  } finally { db.close(); }
+});
+
+test('slots uses migration auth and only returns allowlisted metadata, without pruning expired records', async () => {
+  const mf = await worker(), source = sqlite(), id = randomUUID(), marker = randomUUID(), state = emptyState();
+  try {
+    state.messages[id] = { envelope: { id, protocol: MESSAGE_PROTOCOL, kind: 'message', from: 'jarvis', to: 'friday',
+      text: marker, subject: marker, threadId: marker, attachmentIds: [marker] }, storedAt: 1, retainUntil: 2,
+      authorization: { expiresAt: 2 }, hash: marker, jobIds: [], reconciliation: 'urgent' } as unknown as StoredMessage;
+    source.store.seedForTest(state, 7, keyIdentity(storageKey));
+    const transfer = source.store.freeze(7, 'test:cloudflare');
+    const command = { operation: 'slots' };
+    assert.equal((await mf.dispatchFetch('https://gateway.example.test/migration', { method: 'POST',
+      headers: { authorization: 'Bearer ' + gatewayKey }, body: JSON.stringify(command) })).status, 401);
+    assert.equal((await admin(mf, { operation: 'import', transfer })).status, 200);
+    assert.equal((await admin(mf, command)).status, 503);
+    assert.equal((await admin(mf, { operation: 'activate', handoff: transfer.handoff, revision: 7 })).status, 200);
+    for (const request of [command, { ...command, revision: 8 }]) {
+      const response = await admin(mf, request);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const raw = await response.text();
+      assert.equal(raw.includes(marker), false);
+      const result = JSON.parse(raw);
+      assert.deepEqual(result, { asOf: result.asOf, revision: 8, total: 1,
+        counts: { pending: 0, delivered: 0, claimed: 0, acked: 0, terminal: 0, failed: 0, uncertain: 1 },
+        slots: [{ id, from: 'jarvis', to: 'friday', state: 'uncertain', legacy: true, batch: false,
+          ageMs: result.asOf - 1, retainUntil: 2 }] });
+    }
+  } finally { source.db.close(); await mf.dispose(); }
+});
+
 test('Cloudflare real workerd: gateway auth before DO, SQLite import/activation/freeze and durable eviction/restart', async()=>{
  const directory=await mkdtemp(join(tmpdir(),'bridge-cf-workerd-'));let mf=await worker(directory);
  try {

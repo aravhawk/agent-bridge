@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { slotSnapshot } from './slots.ts';
 import { BridgeError } from '../src/policy.ts';
 import type { BridgeState, Store, Transition } from '../src/types.ts';
 
@@ -57,6 +58,14 @@ export class SQLiteStore implements Store {
     const row=this.row();if(!row||row.mode!=='active'||row.revision!==revision)return fail('migration_revision_conflict');
     return {document:row.document,revision};
   }); }
+  slots(revision?: number) {
+    // A single SELECT gives a consistent document and revision. row() runs
+    // DDL and transaction() rewrites the document even for a no-op.
+    const row = this.storage.sql.exec("SELECT document,revision FROM bridge_state WHERE id=1 AND mode='active'").toArray()[0];
+    if (!row || typeof row.document !== 'string' || typeof row.revision !== 'number' ||
+        (revision !== undefined && row.revision !== revision)) return fail('migration_revision_conflict');
+    return slotSnapshot(JSON.parse(row.document) as BridgeState, row.revision, Date.now());
+  }
   async validateCapacity(document:string) { let state:BridgeState;try{state=JSON.parse(document);}catch{fail('migration_invalid');}serialize(state!); }
   async transaction<T>(operation: Transition<T>): Promise<T> {
     return this.storage.transactionSync(() => {

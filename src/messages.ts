@@ -112,7 +112,7 @@ function classification(input: In): Classification {
 // past content retention (bounded by SYNC_HOLD_MS and capacity backpressure)
 // so queued context is never silently purged before the recipient has it.
 export const SYNC_HOLD_MS = 6 * 86400000;
-function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
+export function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   if (!(m.storedAt + SYNC_HOLD_MS > now)) return false;
   if (m.sync?.state === 'pending') return true;
   // Re-sent natively after a rollback: held until completed or recovered.
