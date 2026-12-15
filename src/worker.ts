@@ -1,4 +1,4 @@
-import { directWork, held } from './reconciliation.ts';
+import { directWork, dispatchHeld } from './reconciliation.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
@@ -97,7 +97,7 @@ export class DeliveryWorker {
           message.envelope.to !== job.recipient || !message.jobIds.includes(jobId)) {
         job.state = 'dead'; job.lastError = 'message_authorization_inactive'; return null;
       }
-      if (held(state, message)) {
+      if (dispatchHeld(state, message, job)) {
         job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
       }
       if (directWork(message)) job.beforeDispatch = true;
@@ -129,7 +129,8 @@ export class DeliveryWorker {
               message!.envelope.to !== activeJob!.recipient || !message!.jobIds.includes(jobId) ||
               (subscription && (activeJob!.recipient !== activeSub?.recipient ||
                 !subscriptionAccessAllowed(state, activeSub, this.policyId, this.clock())))) return null;
-          if (held(state, message)) return null;
+          if (dispatchHeld(state, message, activeJob!) ||
+              (directWork(message) && state.receipts[job.messageId]?.state === 'complete')) return null;
           // Commit before handing data to either transport. Even a crash
           // before the result transaction must fence a reclaimed lease.
           if (activeJob!.beforeDispatch) {
@@ -207,7 +208,7 @@ export class DeliveryWorker {
       }
       // Neither an HTTP status nor a transport error proves non-execution.
       // No native adapter currently provides a verified rejection contract.
-      if (message?.reconciliation === 'urgent') retry = false;
+      if (message?.reconciliation === 'urgent' && !activeJob.beforeDispatch) retry = false;
       activeJob.state = accepted ? 'accepted' : retry && activeJob.attempts < this.attemptLimit(activeJob) ? 'pending' : 'dead';
       activeJob.lastError = code; activeJob.lastStatus = status;
       activeJob.dueAt = completedAt + backoff(activeJob.attempts);

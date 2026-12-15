@@ -285,6 +285,25 @@ still count toward the shared 4 MiB storage limit. Full storage rejects sends.
 Expired, withdrawn and superseded copies require intervention and grant no
 permission to replay their content.
 
+### Reconciling a completed effect
+
+Leave `BRIDGE_RECEIPT_RECONCILIATION` unset during ordinary operation.
+After verifying a durable result for every original ID, an operator can
+authorize one expired claim through this server-only JSON setting. Set
+`outcome` to `handled`, `receiver` to the recipient role, `messageId` and
+`claimId` to the exact claimed pair, and `originalIds` to the direct message
+ID in an array or the batch's ordered list of item IDs. Use epoch
+milliseconds for `from` and `until`. The window starts at or after lease
+expiry and lasts at most five minutes. Remove the setting after use.
+
+The original claimant calls `bridge_receipt_complete` with the original
+claim and no additional batches or dispositions. The server checks the grant
+again at commit. It cannot renew a claim, authorize new work, restore expired
+authority, or cover attachments or replaced items. Without the original
+claim and verified evidence, keep the message unresolved.
+
+### Batch acknowledgements
+
 For an enabled recipient:
 
 - **ACKs as in v1, per handled source.** Completing a handled direct

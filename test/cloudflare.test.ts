@@ -275,7 +275,7 @@ test('Cloudflare SQLite/reference parity: expired claims, truthful batch outcome
  const at=Date.UTC(2026,10,16,15,30), policy='c'.repeat(64);
  const who=(role:string):VerifiedPrincipal=>({role,scopes:Object.values(SCOPES[role]!),principalKey:(role==='jarvis'?'a':'b').repeat(64),[VERIFIED_AUTHORIZATION]:{policyId:policy,expiresAt:at+86400000}});
  async function story(store:Store){
-  let now=at;const bridge=new Bridge({store,clock:()=>now,dailyEnabled:true,messagePolicyIds:{jarvis:policy,friday:policy},wakeSync:()=>['jarvis','friday']});
+  let now=at,grant:string|undefined;const bridge=new Bridge({store,clock:()=>now,dailyEnabled:true,messagePolicyIds:{jarvis:policy,friday:policy},wakeSync:()=>['jarvis','friday'],receiptReconciliation:()=>grant});
   const events=new NativeEvents({store,clock:()=>now,policyId:policy,enabled:true,protector:createProtector(storageKey),transport:async(_u,r)=>({status:200,body:JSON.stringify({challenge:JSON.parse(r.body).challenge})})});
   await events.subscribe(who('jarvis'),{name:EVENT_NAME,arguments:{recipient:'jarvis'},delivery:{mode:'webhook',url:'https://callback.example.test/events',secret:'whsec_'+randomBytes(32).toString('base64')},ttlMs:null});
   const id=randomUUID(),wake=randomUUID(),thread=randomUUID();
@@ -283,8 +283,10 @@ test('Cloudflare SQLite/reference parity: expired claims, truthful batch outcome
   const queued=await send(id,'sync');const immediate=await send(wake,'wake');assert.equal(queued.delivery,'batched');assert.equal(immediate.delivery,'immediate');
   const wc=await bridge.claim(who('friday'),{messageId:wake});now+=60001;
   await assert.rejects(bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null}));
-  const fresh=await bridge.claim(who('friday'),{messageId:wake});const done=await bridge.complete(who('friday'),{messageId:wake,claimId:fresh.claimId,hostedEventId:null,hostedTurnId:null});
-  const replay=await bridge.complete(who('friday'),{messageId:wake,claimId:fresh.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(replay.ackMessageId,done.ackMessageId);
+  await assert.rejects(bridge.claim(who('friday'),{messageId:wake}),/receipt_reconciliation_required/);
+  grant=JSON.stringify({outcome:'handled',messageId:wake,receiver:'friday',claimId:wc.claimId,originalIds:[wake],from:now,until:now+60000});
+  const done=await bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null});
+  const replay=await bridge.complete(who('friday'),{messageId:wake,claimId:wc.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(replay.ackMessageId,done.ackMessageId);
   const ac=await bridge.claim(who('jarvis'),{messageId:done.ackMessageId});const ack=await bridge.complete(who('jarvis'),{messageId:done.ackMessageId,claimId:ac.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(ack.ackMessageId,null);
   now=at+2*3600000;await bridge.flushSync();
   const state=await store.transaction(s=>s);

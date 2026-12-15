@@ -1,4 +1,4 @@
-import type { BridgeState, StoredMessage } from './types.ts';
+import type { BridgeState, Job, StoredMessage } from './types.ts';
 
 // A callback can be the first operation after cutover. Recognize legacy
 // direct work even before the retention pass records the unresolved IDs.
@@ -24,6 +24,21 @@ export function held(state: BridgeState, m: StoredMessage): boolean {
   });
 }
 
+// An event send creates one initial pointer per subscription. A sibling's
+// dispatch must not consume this destination's first attempt. The exception
+// ends at the first claim and never authorizes another recovery generation.
+export function dispatchHeld(state: BridgeState, m: StoredMessage, job: Job): boolean {
+  if (!held(state, m)) return false;
+  if (!directWork(m) || m.reconciliation !== 'urgent' || state.receipts[m.envelope.id] ||
+      !job.subscriptionId || job.syncRecoveryGeneration !== undefined ||
+      (job.attempts > 0 && !job.beforeDispatch)) return true;
+  return m.jobIds.length < 2 || m.jobIds.some(id => {
+    const other = state.jobs[id];
+    return !other || !other.subscriptionId || other.syncRecoveryGeneration !== undefined ||
+      (id !== job.id && other.subscriptionId === job.subscriptionId);
+  });
+}
+
 // Store evidence on the original items, even when a carrier owns the lease.
 // A missing reply, lease expiry or destruction of the batch cannot clear it.
 export function holdClaim(state: BridgeState, m: StoredMessage): void {
@@ -35,4 +50,38 @@ export function holdClaim(state: BridgeState, m: StoredMessage): void {
   } else if (directWork(m)) {
     m.reconciliation = 'urgent';
   }
+}
+
+// HTTP acceptance alone must not prevent the first receiver claim. An
+// expired execution lease, however, says nothing about the effect's outcome.
+// Check original items as well as the batch receipt (including released holds).
+export function claimUncertain(state: BridgeState, m: StoredMessage): boolean {
+  if (m.syncBatch) return held(state, m);
+  return directWork(m) && state.receipts[m.envelope.id]?.state === 'claimed';
+}
+
+// An operator can attest completed work for one exact, expired claim. This
+// is trusted server configuration, never an MCP argument. It grants no lease,
+// no additional batches and no authority over expired or replaced items.
+export function reconciledCompletion(state: BridgeState, m: StoredMessage, configured: string | undefined,
+  ackIds: readonly string[], now: number): boolean {
+  const id = m.envelope.id, r = state.receipts[id], b = m.syncBatch;
+  if (!configured || configured.length > 16384 || !r?.claimId || r.state !== 'claimed' ||
+      !Number.isSafeInteger(r.leaseUntil) || r.leaseUntil! > now || r.viaMessage ||
+      !claimUncertain(state, m) || ackIds.some(key => !b || key !== id)) return false;
+  const originals = b?.itemIds ?? [id];
+  if (!originals.length || b?.reclaimedAt || b?.ackedAt || (b && !b.presentedAt) ||
+      originals.some(key => {
+        const item = state.messages[key];
+        return !item || item.envelope.attachmentIds?.length || !(Date.parse(item.envelope.expiresAt!) > now) ||
+          (b && (item.sync?.batchId !== id || state.receipts[key] !== undefined));
+      })) return false;
+  try {
+    const grant = JSON.parse(configured);
+    return grant?.outcome === 'handled' && grant.messageId === id && grant.claimId === r.claimId &&
+      grant.receiver === m.envelope.to && Array.isArray(grant.originalIds) &&
+      grant.originalIds.length === originals.length && originals.every((key, i) => grant.originalIds[i] === key) &&
+      Number.isSafeInteger(grant.from) && Number.isSafeInteger(grant.until) &&
+      grant.from >= r.leaseUntil! && grant.from <= now && now < grant.until && grant.until - grant.from <= 300_000;
+  } catch { return false; }
 }

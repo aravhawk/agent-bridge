@@ -668,22 +668,22 @@ test('shared batch fence (c): a completion never overwrites a receipt owned by a
     assert.deepEqual(f.snapshot().receipts[x.id], itemClaim);
     assert.equal(f.snapshot().receipts[a.id], undefined);
   }
-  // A completion that does not name a held batch releases it for a direct claim at once.
+  // Releasing the attachment lease does not prove that no work ran.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
     const claimW = await f.bridge.claim(friday, { messageId: wake.id });
     await complete(wake.id, claimW.claimId);
     assert.equal(f.snapshot().receipts[batch], undefined);
-    assert.ok((await f.bridge.claim(friday, { messageId: batch })).claimId);
+    await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
   }
   // An expired W claim stops holding B; W then cannot complete or acknowledge anything.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
     const claimW = await f.bridge.claim(friday, { messageId: wake.id });
     f.advance(60000);
-    const claimB = await f.bridge.claim(friday, { messageId: batch });
+    await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
     await assert.rejects(complete(wake.id, claimW.claimId, [batch]), /stale_receipt_claim/);
-    assert.equal(f.snapshot().receipts[batch]!.claimId, claimB.claimId);
+    assert.equal(f.snapshot().receipts[batch]!.claimId, claimW.claimId);
   }
 });
 
@@ -897,12 +897,11 @@ test('item fence: a live pre-existing item claim blocks batch claim and completi
   await rejectsWith(f.bridge.claim(friday, { messageId: batch }), 'sync_batch_item_busy', { itemIds: [x.id] });
   // No automatic replay after a claim. Explicit reconciliation still uses the exact ID.
   assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
-  // After the item claim's 60 s lease lapses the batch is claimable and covers every item.
+  // Neither expired claim can be overwritten by a new callback.
   f.advance(60000);
-  const done = await f.handle(friday, batch, [batch]);
-  assert.deepEqual(done.syncBatchesAcked, [batch]);
-  for (const id of [x.id, z.id]) assert.equal(f.snapshot().receipts[id]!.viaBatch, batch);
-  assert.notEqual(f.snapshot().receipts[x.id]!.claimId, itemClaim.claimId);
+  await assert.rejects(f.handle(friday, batch, [batch]), /receipt_reconciliation_required/);
+  assert.equal(f.snapshot().receipts[batch]!.claimId, claimB.claimId);
+  assert.equal(f.snapshot().receipts[z.id], undefined);
   // An item completed by its own legacy claim counts as covered.
   const g = await fixture();
   const y = g.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }), z2 = g.sync('jarvis', { subject: 'still live' });
@@ -1873,12 +1872,11 @@ test('ACK (direct/urgent): a promoted WAKE is ACKed at completion only; an omitt
   assert.equal('syncBatchAcks' in done, false); assert.equal('syncBatchesAcked' in done, false);
   assert.deepEqual(ackOf(f.snapshot(), batch), [], 'omitted batch: no ACK');
   assert.equal(f.snapshot().receipts[batch], undefined, 'hold released, not acknowledged');
-  // Omitting a batch is not proof of rejection. Explicit reconciliation remains possible.
+  // Omitting a batch is not proof of rejection.
   assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
   assert.equal((await f.bridge.status(jarvis, { messageId: a.id })).reconciliation, 'batch');
-  const direct = await f.handle(friday, batch, [batch]);
-  assert.deepEqual(ackOf(f.snapshot(), batch).map(m => m.envelope.id), [direct.ackMessageId]);
-  assert.equal(acksIn(f.snapshot()).length, 2);
+  await assert.rejects(f.handle(friday, batch, [batch]), /receipt_reconciliation_required/);
+  assert.equal(acksIn(f.snapshot()).length, 1);
 });
 
 test('ACK (piggyback): the carrier ACK plus one separate ACK per handled attached batch; items share their batch ACK', async () => {
@@ -2460,13 +2458,12 @@ test('receipt recovery: live batch/item holds defer; completion, expiry and with
   f.advance(1); assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
   f.advance(60000); assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
   assert.equal((await f.bridge.status(jarvis, { messageId: item.id })).reconciliation, 'batch');
-  const fresh = await f.bridge.claim(friday, { messageId: batch });
+  await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
   await assert.rejects(f.bridge.complete(friday, { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }), /stale_receipt_claim/);
-  const done = await f.bridge.complete(friday, { messageId: batch, claimId: fresh.claimId, hostedEventId: null, hostedTurnId: null });
-  assert.ok(done.ackMessageId);
-  assert.equal(observed.length, 1); assert.equal(f.snapshot().receipts[item.id]!.state, 'complete');
+  assert.equal(observed.length, 1);
+  assert.equal(f.snapshot().receipts[item.id], undefined);
   await f.bridge.markSyncDispatched([batch]); f.advance(HOUR);
-  assert.deepEqual((await f.bridge.flushSync()).dispatch, [], 'a terminal receipt/ACK cannot create another recovery');
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
   // Independent legacy item holds also fence generation reservation.
   const g = await recoveryFixture(); g.f.set(noon + SYNC_RECEIPT_RECOVERY_MS);
   await g.f.store.transaction(s => { s.receipts[g.item.id] = { state:'claimed', claimId:randomUUID(), owner:friday.principalKey, leaseUntil:g.f.clock()+60000 }; });
@@ -3165,4 +3162,55 @@ test('100 superseded or expired copies leave the live queue without losing sende
   assert.equal((await f.send(f.message(), who('jarvis', f.clock() + HOUR))).duplicate, false);
   f.advance(2 * 86400000);
   assert.equal((await f.send(first)).duplicate, true, 'the archive prevents replay after its ordinary tombstone lapses');
+});
+
+for (const batch of [false, true]) test('duplicate ' + (batch ? 'direct batch' : 'urgent') +
+  ' callback after the lease cannot run an effect twice, including during reconciliation', async () => {
+  let grant: string | undefined, revokeOnPrepare = false;
+  const f = await fixture({ bridgeOptions: { receiptReconciliation: () => grant,
+    prepareReceipt: async () => { if (revokeOnPrepare) grant = undefined; } } });
+  const m = batch ? f.sync() : f.message();
+  const sent = await f.send(m);
+  if (batch) f.set(noon);
+  const messageId = batch ? (await f.bridge.flushSync()).dispatch[0]! : m.id;
+  const job = batch ? f.snapshot().messages[messageId]!.jobIds[0]! : sent.jobIds[0]!;
+  assert.ok((await recoveryWorker(f, []).run(job)).transportAccepted);
+  let effects = 0;
+  const handle = async () => {
+    await f.bridge.read(friday, { messageId });
+    const claim = await f.bridge.claim(friday, { messageId });
+    assert.ok(claim.claimId);
+    effects++; // Non-idempotent. Crash before the result record and ACK.
+    return claim.claimId;
+  };
+  const claimId = await handle();
+  const args = { messageId, claimId, hostedEventId: null, hostedTurnId: null };
+  await assert.rejects(handle(), /receipt_busy/);
+  f.advance(MINUTE);
+  await assert.rejects(handle(), /receipt_reconciliation_required/);
+  assert.equal(f.snapshot().receipts[messageId]!.claimId, claimId);
+  assert.equal((await f.bridge.status(jarvis, { messageId: m.id })).deliveryState, 'uncertain');
+  const authorization = { outcome: 'handled', receiver: 'friday', messageId, claimId,
+    originalIds: [m.id], from: f.clock(), until: f.clock() + MINUTE };
+  await assert.rejects(f.bridge.complete(friday, { ...args, reconciliation: authorization }), /invalid_params/);
+  for (const invalid of [{ outcome: 'unknown' }, { claimId: randomUUID() }, { receiver: 'jarvis' },
+    { messageId: randomUUID() }, { originalIds: [randomUUID()] }, { until: f.clock() }, { until: f.clock() + 6 * MINUTE }]) {
+    grant = JSON.stringify({ ...authorization, ...invalid });
+    await assert.rejects(f.bridge.complete(friday, args), /stale_receipt_claim/);
+  }
+  grant = JSON.stringify(authorization);
+  await assert.rejects(handle(), /receipt_reconciliation_required/);
+  revokeOnPrepare = true;
+  await assert.rejects(f.bridge.complete(friday, args), /stale_receipt_claim/);
+  assert.equal(ackOf(f.snapshot(), messageId).length, 0);
+  revokeOnPrepare = false;
+  grant = JSON.stringify(authorization);
+  const done = await f.bridge.complete(friday, args);
+  grant = undefined;
+  assert.ok(done.ackMessageId);
+  assert.equal((await f.bridge.complete(friday, args)).ackMessageId, done.ackMessageId);
+  assert.equal((await f.bridge.claim(friday, { messageId })).completed, true);
+  assert.equal((await f.bridge.status(jarvis, { messageId: m.id })).deliveryState, 'receiver_confirmed');
+  assert.equal(ackOf(f.snapshot(), messageId).length, 1);
+  assert.equal(effects, 1);
 });

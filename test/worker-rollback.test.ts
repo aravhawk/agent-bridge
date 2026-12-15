@@ -68,11 +68,11 @@ async function candidateBundle() {
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire('/worker.js');" }, logLevel: 'warning' });
   return out.outputFiles[0]!.text;
 }
-function worker(script: string, persist: string, outbound: Fetcher) {
+function worker(script: string, persist: string, outbound: Fetcher, grant?: string) {
   const options = convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-11-16', compatibilityFlags: ['nodejs_compat', 'enable_nodejs_http_modules'],
     cf: false, host: '127.0.0.1', inspectorHost: '127.0.0.1', durableObjects: { BRIDGE: { className: 'BridgeObject', useSQLite: true } }, durableObjectsPersist: persist,
     bindings: { GATEWAY_KEY: gatewayKey, MIGRATION_KEY: migrationKey, EFFECT_KEY: effectKey, EFFECT_ENDPOINT: 'https://effects.example.test/api/bridge-effects',
-      STORE_IDENTITY: 'test:cloudflare', RUNTIME_ENV: JSON.stringify(environment) },
+      STORE_IDENTITY: 'test:cloudflare', RUNTIME_ENV: JSON.stringify({ ...environment, BRIDGE_RECEIPT_RECONCILIATION: grant }) },
     outboundService: async request => { const r = await outbound(request as unknown as Request);
       return new MFResponse(await r.text(), { status: r.status, headers: Object.fromEntries(r.headers) }); } });
   return new Miniflare({ ...options, resourcePersistencePath: join(persist, 'shared'), isolatedResourcePersistencePath: join(persist, 'isolated'),
@@ -545,7 +545,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), '1e55ce763daf35a2ed75d39d9ed3874152c7969c18d94f1ad29d1c39231fdc78');
+  if (guarded) assert.equal(sha256(guarded), 'da7e5759e847bb71612a5a66925195f6a34d6da75eb8b250e8606cb4c41e4fa6');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -749,11 +749,41 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   const scenario = async (script: string, version: string, fault: string, rollback?: string) => {
     reset();
     const dir = await mkdtemp(join(tmpdir(), 'bridge-scenario-'));
-    // Only the test clock changes between restarts. Each step uses the
-    // same SQLite directory and the same unmodified bundle after the prelude.
-    const atTime = async (ms: number) => {
+    // Each restart uses the same SQLite directory. An operator grant is
+    // supplied only after the durable result has been checked for every ID.
+    const atTime = async (ms: number, grant?: string) => {
       await mf.dispose(); simulated = ms;
-      mf = worker('Date.now = () => ' + ms + ';\n' + script, dir, outbound);
+      mf = worker('Date.now = () => ' + ms + ';\n' + script, dir, outbound, grant);
+    };
+    const reconcile = async (to: string, messageId: string) => {
+      const stored = await state(), claimId = stored.receipts[messageId]!.claimId;
+      const originals = stored.messages[messageId]!.syncBatch?.itemIds ?? [messageId];
+      const duplicate = async () => {
+        await call(to, 'bridge_read', { messageId });
+        const c = await call(to, 'bridge_receipt_claim', { messageId });
+        assert.equal(c.error, 'receipt_reconciliation_required');
+        assert.equal(c.claimId, undefined);
+      };
+      await duplicate();
+      assert.ok(claimId);
+      const args = { messageId, claimId, hostedEventId: null, hostedTurnId: null };
+      assert.equal((await call(to, 'bridge_receipt_complete', args)).error, 'stale_receipt_claim');
+      if (!receiver) return; // No result evidence. Never infer an ACK.
+      const db = sqlite(receiver);
+      try {
+        const tasks = await db.store.transaction(s => s.collaboration!.tasks);
+        for (const id of originals) assert.equal(tasks[id]?.revision, 1);
+      } finally { db.db.close(); }
+      await atTime(now(), JSON.stringify({ outcome: 'handled', receiver: to, messageId, claimId,
+        originalIds: originals, from: now(), until: now() + MINUTE }));
+      await duplicate(); // The grant cannot issue another execution lease.
+      const done = await call(to, 'bridge_receipt_complete', args);
+      assert.ok(done.ackMessageId, done.error);
+      observed.add(messageId);
+      const again = await call(to, 'bridge_receipt_complete', args);
+      assert.equal(again.duplicate, true);
+      assert.equal(again.ackMessageId, done.ackMessageId);
+      await drain();
     };
     const boundary = nextFlushBoundary(N + 15 * MINUTE);
     await atTime(boundary - 10 * MINUTE);
@@ -898,12 +928,14 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
           const r = await call(peer(to), 'bridge_status', { messageId });
           assert.deepEqual([r.deliveryState, r.reconciliation, r.needsAttention, r.unacknowledged, r.nextRetryAt],
             ['uncertain', 'urgent', true, true, undefined]);
-          // The fixture knows the first receiver never worked, or re-enters
-          // the durable command by original ID. No additional wake is sent.
-          if (!urgentWork) assert.ok(!handled.has(messageId));
-          await handleOne(to, messageId, '');
+          if (urgentWork || lostClaim) await reconcile(to, messageId);
+          else await handleOne(to, messageId, ''); // First claim after a lost read.
         }
         await handleWakes();
+        if (lostClaim) {
+          assert.equal(await measure('head claim reply lost (held)', ids, false), 9);
+          return;
+        }
       }
       await checkSender('receiver_confirmed');
     }
@@ -915,13 +947,23 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       assert.equal(await measure('head automatic ' + fault, ids, false), 0);
       assert.equal(notified.length, 2);
       if (!receiver) assert.equal(handled.size, 0);
-      // Explicit reconciliation after checking the receiver, never an
-      // automatic second notification for work with an unknown outcome.
-      for (const n of notified.slice()) await handleOne(n.to, n.messageId, '');
+      for (const n of notified.slice()) await reconcile(n.to, n.messageId);
       await handleWakes();
+      if (!receiver) {
+        assert.equal(await measure('head unresolved ' + fault, ids, false), 0);
+        if (guardedRollback) {
+          await atTime(now() + 25 * HOUR); await tick(randomUUID());
+          script = newScript;
+          await atTime(now() + MINUTE);
+        }
+        await checkSender('uncertain');
+        assert.equal(notified.length, 2);
+        assert.equal(Object.values((await state()).messages).filter(m => m.envelope.kind === 'ack').length, 0);
+        return;
+      }
       await checkSender('receiver_confirmed');
     }
-    if (receiver && version === 'head') assert.equal(replays, 10);
+    if (receiver && version === 'head') assert.equal(replays, 0, 'reconciliation never invokes the effect');
     const count = await measure(version + (guardedRollback ? ' via guarded fallback ' : ' ') + fault, ids, version === 'head' && rollback !== oldScript);
     if (guardedRollback) {
       await atTime(now() + 25 * HOUR); await tick(randomUUID());
@@ -966,7 +1008,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     }
     if (guarded) {
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
-      for (const fault of ['claim rollback guarded', 'urgent after work', 'lost urgent dispatch'])
+      for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);
     }
     assert.equal(unexpected, 0);

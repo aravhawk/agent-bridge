@@ -30,6 +30,8 @@ test. An ACK reports handling of the message, never completion of an outside tas
   A reset, timeout, missing response, HTTP error or accepted wake without an
   ACK leaves the sender with `uncertain`, `unacknowledged: true`,
   `needsAttention: true` and `reconciliation: urgent`. No timer can clear it.
+  Each subscribed destination can receive its initial event pointer until
+  the first claim. All callbacks share one claim for the original work.
 - Group routine and digest messages on Chicago's fixed two-hour boundaries.
   Urgent sends leave that window alone. For a lost batch, try an earlier
   catch-up after five minutes and carry outstanding work forward. Waiting
@@ -69,12 +71,16 @@ An unknown outcome must remain visible without a second effect or false ACK.
 
 ## Reconciliation and rollback
 
+HTTP acceptance permits the first claim. Once a claim has committed, a lost
+reply or an expired lease cannot give a later callback permission to run the
+work again. This applies to direct urgent messages and direct batches too.
+
 Look up the receiver's durable result by original ID, including each item of
-a batch. If a provider supports a stable idempotency key, verify the same
-operation and inputs before re-entry. When evidence proves the work happened,
-complete the authorized receipt without repeating the effect. If evidence
-proves nothing ran, handle the original once. If the outcome remains unknown
-or authority expired, leave it unresolved. Never manufacture a receipt.
+a batch. If it proves the exact work happened, an operator may authorize the
+original claimant to finish that receipt without repeating any work. See
+[configuration](configuration.md#reconciling-a-completed-effect). This grants
+no execution lease. A lost claim ID, an unverified result or expired message
+authority leaves the work unresolved and visible to the sender.
 
 Each retention transaction checks for retained direct messages admitted by
 older code before pruning. It records unresolved original IDs, expiry and

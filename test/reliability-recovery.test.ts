@@ -29,7 +29,8 @@ function fixture() {
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
   const subscription = { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/FIXTURE', secret: 'whsec_' + randomBytes(32).toString('base64') } };
-  const subscribe = (expiresAt = start + 2 * hour) => events.subscribe(who('jarvis', expiresAt), subscription);
+  const subscribe = (expiresAt = start + 2 * hour, url = subscription.delivery.url) =>
+    events.subscribe(who('jarvis', expiresAt), { ...subscription, delivery: { ...subscription.delivery, url } });
   const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: policyIds });
   const message = () => ({ protocol: 'jarvis-friday/1', id: randomUUID(), threadId: randomUUID(),
     from: 'jarvis', to: 'friday', kind: 'message', route: 'inbox', text: 'Local synthetic regression data.',
@@ -49,6 +50,37 @@ function fixture() {
   return { store, protector, bridge, jarvis, friday, who, subscribe, message, complete, clock, queue, metadata, posts, published,
     advance: (ms: number) => { now += ms; }, offline: (value: boolean) => { offline = value; } };
 }
+
+for (const mode of ['serial', 'concurrent', 'claim during preflight']) test(
+  'initial event delivery per subscription and one shared execution claim: ' + mode, async () => {
+    const f = fixture(), second = 'https://callback.example.test/SECOND';
+    await f.subscribe(); await f.subscribe(undefined, second);
+    const m = { ...f.message(), from: 'friday', to: 'jarvis' };
+    const { jobIds } = await f.bridge.sendMessage(f.friday, m);
+    assert.equal(jobIds.length, 2);
+    const calls: string[] = [];
+    const claim = () => f.bridge.claim(f.jarvis, { messageId: m.id });
+    const worker = new DeliveryWorker({ store: f.store, protector: f.protector, clock: f.clock, enabled: true,
+      policyId: policyIds.jarvis, messagePolicyIds: policyIds,
+      accessAllowed: async () => {
+        if (mode === 'claim during preflight' && calls.length) assert.ok((await claim()).claimId);
+        return true;
+      },
+      transport: async url => { calls.push(url); return { status: 202 }; } });
+    if (mode === 'concurrent') await Promise.all(jobIds.map(id => worker.run(id)));
+    else for (const id of jobIds) await worker.run(id);
+    if (mode === 'claim during preflight') assert.equal(calls.length, 1);
+    else {
+      assert.deepEqual(calls.sort(), ['https://callback.example.test/FIXTURE', second]);
+      assert.ok((await claim()).claimId);
+    }
+    const sent = calls.length;
+    f.advance(60_001);
+    for (const id of jobIds) assert.equal((await worker.run(id)).attempted, false);
+    await assert.rejects(claim(), error('receipt_reconciliation_required'));
+    assert.equal(calls.length, sent);
+    assert.equal((await f.bridge.status(f.friday, { messageId: m.id })).deliveryState, 'uncertain');
+  });
 
 test('normal Jarvis callback records HTTP attempts separately from worker attempts and recipient completion', async () => {
   const f = fixture(); await f.subscribe();

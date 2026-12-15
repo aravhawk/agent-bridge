@@ -1,4 +1,4 @@
-import { held as needsReconciliation, holdClaim } from './reconciliation.ts';
+import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
@@ -71,6 +71,7 @@ export interface BridgeOptions {
   store: Store; clock?: () => Millis; probeMessageId?: string | null | undefined; probeSender?: Role;
   messagePolicyIds?: PolicyIds | undefined; deliveryUntil?: Millis; dailyEnabled?: boolean;
   prepareMessage?: ((messageId: string) => Promise<unknown>) | undefined;
+  receiptReconciliation?: () => string | undefined;
   prepareReceipt?: ((messageId: string) => Promise<unknown>) | undefined;
   canary?: CanaryConfig | undefined;
   wakeSync?: (() => string[] | { valid?: unknown; recipients?: unknown } | null | undefined) | undefined;
@@ -261,6 +262,7 @@ function syncStatus(state: BridgeState, message: StoredMessage) {
 
 export class Bridge {
   declare admitAttachments: AttachmentAdmission | undefined; declare prepareMessage: BridgeOptions['prepareMessage'];
+  declare receiptReconciliation: BridgeOptions['receiptReconciliation'];
   declare prepareReceipt: BridgeOptions['prepareReceipt']; declare canary: CanaryConfig | undefined;
   declare wakeSync: BridgeOptions['wakeSync']; declare quietAcks: BridgeOptions['quietAcks'];
   declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
@@ -276,7 +278,8 @@ export class Bridge {
   // webhook peer without waking it, except the ACK of its own handoff_request.
   // admitAttachments: trusted (state, envelope, principal, now) check for
   // messages carrying attachmentIds; absent means attachments are disabled.
-  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, quietAcks, admitAttachments }: BridgeOptions) {
+  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, receiptReconciliation, canary, wakeSync, quietAcks, admitAttachments }: BridgeOptions) {
+    this.receiptReconciliation = receiptReconciliation;
     this.admitAttachments = admitAttachments;
     this.prepareMessage = prepareMessage; this.prepareReceipt = prepareReceipt; this.canary = canary; this.wakeSync = wakeSync;
     this.quietAcks = quietAcks;
@@ -513,6 +516,7 @@ export class Bridge {
         const busy = batchItemsBusy(state, message, null, now);
         if (busy.length) conflict('sync_batch_item_busy', { itemIds: busy });
       }
+      if (claimUncertain(state, message)) fail('receipt_reconciliation_required', 409);
       holdClaim(state, message);
       const claimId = randomUUID(), leaseUntil = now + leaseMs;
       state.receipts[params.messageId as string] = { state: 'claimed', owner: principal.principalKey,
@@ -557,6 +561,12 @@ export class Bridge {
       (message.syncBatchIds || []).includes(id) && state.messages[id]?.syncBatch?.presentedAt &&
       state.receipts[id]?.state === 'claimed' && state.receipts[id].claimId === params.claimId &&
       messageAccessAllowed(state, state.messages[id], this.messagePolicyIds, this.clock()));
+    // Recheck the exact server grant both before queue preparation and
+    // under the final write lock. Only the original claim owner may finish.
+    const leaseValid = (state: BridgeState, m: StoredMessage, now: Millis) =>
+      (state.receipts[m.envelope.id]?.leaseUntil ?? 0) > now ||
+      (!this.canary && !this.probeMessageId && !itemDispositions.length &&
+        reconciledCompletion(state, m, this.receiptReconciliation?.(), ackIds, now));
     if (this.prepareReceipt) {
       // Pre-arm native dispatch for EVERY ACK this completion can create (the
       // message's own, and each named batch's) before anything commits. Each
@@ -568,7 +578,7 @@ export class Bridge {
         const receipt = state.receipts[params.messageId as string];
         if (receipt?.owner !== principal.principalKey || receipt.claimId !== params.claimId) fail('receipt_claim_required', 409);
         if (receipt.state === 'complete') return [];
-        if ((receipt.leaseUntil as Millis) <= this.clock() || !messageAccessAllowed(state, message, this.messagePolicyIds, this.clock())) fail('stale_receipt_claim', 409);
+        if (!leaseValid(state, message, this.clock()) || !messageAccessAllowed(state, message, this.messagePolicyIds, this.clock())) fail('stale_receipt_claim', 409);
         if (!dailyMessage(message.envelope) || message.envelope.kind === 'ack') return [];
         return [params.messageId as string, ...named(state, message)];
       });
@@ -587,7 +597,7 @@ export class Bridge {
         ...(receipt.syncBatchAcks?.length ? { syncBatchesAcked: receipt.syncBatchAcks.map(a => a.batchMessageId),
           syncBatchAcks: receipt.syncBatchAcks.map(a => ({ ...a })) } : {}) };
       if (!messageAccessAllowed(state, message, this.messagePolicyIds, now)) fail('message_authorization_inactive', 403);
-      if (receipt.claimId !== params.claimId || (receipt.leaseUntil as Millis) <= now) fail('stale_receipt_claim', 409);
+      if (receipt.claimId !== params.claimId || !leaseValid(state, message, now)) fail('stale_receipt_claim', 409);
       // Also support a direct claim taken before the read. Only a valid
       // completing claim may turn that later offer into presentation.
       markShown(message, now);

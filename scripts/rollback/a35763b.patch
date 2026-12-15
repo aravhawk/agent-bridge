@@ -1,10 +1,10 @@
 diff --git a/src/bridge.ts b/src/bridge.ts
-index 2789801..43fba14 100644
+index 2789801..f8bd168 100644
 --- a/src/bridge.ts
 +++ b/src/bridge.ts
 @@ -1,4 +1,6 @@
 -import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS } from './messages.ts';
-+import { held as needsReconciliation, holdClaim } from './reconciliation.ts';
++import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
 +import { confirmed, recordAck, MINUTE } from './recovery.ts';
 +import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
  import { randomUUID } from 'node:crypto';
@@ -51,7 +51,15 @@ index 2789801..43fba14 100644
    messageStored?: boolean; readObservations?: Record<string, unknown>[]; sync?: SyncStatusView['sync']; syncBatch?: SyncStatusView['syncBatch'];
    piggybackedBatchIds?: string[];
    syncBatchOutcome?: SyncBatchOutcome;
-@@ -137,9 +142,14 @@ function requireBatchAckPath(state: BridgeState, batch: StoredMessage, policyIds
+@@ -66,6 +71,7 @@ export interface BridgeOptions {
+   store: Store; clock?: () => Millis; probeMessageId?: string | null | undefined; probeSender?: Role;
+   messagePolicyIds?: PolicyIds | undefined; deliveryUntil?: Millis; dailyEnabled?: boolean;
+   prepareMessage?: ((messageId: string) => Promise<unknown>) | undefined;
++  receiptReconciliation?: () => string | undefined;
+   prepareReceipt?: ((messageId: string) => Promise<unknown>) | undefined;
+   canary?: CanaryConfig | undefined;
+   wakeSync?: (() => string[] | { valid?: unknown; recipients?: unknown } | null | undefined) | undefined;
+@@ -137,9 +143,14 @@ function requireBatchAckPath(state: BridgeState, batch: StoredMessage, policyIds
    margin: number): Millis {
    return batchAckWindow(state, batch, policyIds, now, margin) ?? fail('return_subscription_required', 503);
  }
@@ -67,7 +75,7 @@ index 2789801..43fba14 100644
  function insert(state: BridgeState, envelope: Envelope, hash: string, now: Millis, authorization: MessageAuthorization | undefined,
    jobOptions?: JobOptions, routing?: Routing): SendResult {
    const saved = state.messages[envelope.id];
-@@ -151,7 +161,7 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
+@@ -151,7 +162,7 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
          (dailyMessage(envelope) && (probe.threadId !== envelope.threadId || probe.route !== envelope.route)) || probe.from !== envelope.to || probe.to !== envelope.from) fail('invalid_correlation', 409);
    }
    const retainUntil = dailyMessage(envelope) ? reserveMessage(state, envelope, hash, now) : undefined;
@@ -76,7 +84,7 @@ index 2789801..43fba14 100644
    // SYNC data waits for a batch, but still needs a recipient that can be woken.
    const jobIds = queued ? [] : appendDeliveryJobs(state, envelope, now, jobOptions);
    if (envelope.to === EVENTS_PEER && !(queued ? hasDeliveryDestination(state, envelope, now) : jobIds.length)) {
-@@ -159,6 +169,10 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
+@@ -159,6 +170,10 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
    }
    // Only an exact replay (returned above) arrives without a fresh authorization.
    const message = state.messages[envelope.id] = { envelope, hash, storedAt: now, jobIds, authorization: authorization!, ...(retainUntil ? { retainUntil } : {}) };
@@ -87,7 +95,7 @@ index 2789801..43fba14 100644
    if (!routing) return { messageId: envelope.id, queued: true, duplicate: false, jobIds };
    const routed = { class: routing.class, ...(routing.promoted ? { promoted: routing.promoted } : {}) };
    if (queued || envelope.subject !== undefined) stampAdmission(state, message);
-@@ -166,12 +180,8 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
+@@ -166,12 +181,8 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
      enqueueSync(state, message, now);
      return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, delivery: 'batched' };
    }
@@ -101,7 +109,7 @@ index 2789801..43fba14 100644
  }
 
  // Shared batch fence. A batch's own receipt is its only claim record, whether
-@@ -194,7 +204,7 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
+@@ -194,7 +205,7 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
    const held: string[] = [], heldElsewhere: string[] = [], deferred: string[] = [], inactive: string[] = [];
    for (const id of message.syncBatchIds) {
      const b = state.messages[id]?.syncBatch, receipt = state.receipts[id];
@@ -110,7 +118,7 @@ index 2789801..43fba14 100644
      // Each batch is judged on its own current authority (policy, durable
      // denial, expiry), not the carrier's: a batch whose admission was
      // withdrawn is never held, so it is never ACKed through a fresh carrier.
-@@ -202,24 +212,32 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
+@@ -202,24 +213,32 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
      // Held by another claim of the batch, or one of its items still has a
      // live independent claim (pre-fence): not this claim's to handle.
      if ((receipt?.leaseUntil as Millis) > now || batchItemsBusy(state, state.messages[id], claimId, now).length) { heldElsewhere.push(id); continue; }
@@ -148,7 +156,25 @@ index 2789801..43fba14 100644
      ...(b ? { syncBatch: { reason: b.reason, ...(b.trigger ? { trigger: b.trigger } : {}), itemCount: b.itemIds.length,
        presented: !!b.presentedAt, acknowledged: !!b.ackedAt, reclaimed: !!b.reclaimedAt,
        ...(b.recovery ? { recovery: { generation: b.recovery.generation, nextAt: new Date(b.recovery.nextAt).toISOString() } } : {}),
-@@ -288,7 +306,7 @@ export class Bridge {
+@@ -229,6 +248,7 @@ function syncStatus(message: StoredMessage) {
+
+ export class Bridge {
+   declare admitAttachments: AttachmentAdmission | undefined; declare prepareMessage: BridgeOptions['prepareMessage'];
++  declare receiptReconciliation: BridgeOptions['receiptReconciliation'];
+   declare prepareReceipt: BridgeOptions['prepareReceipt']; declare canary: CanaryConfig | undefined;
+   declare wakeSync: BridgeOptions['wakeSync']; declare store: Store; declare clock: () => Millis; declare dailyEnabled: boolean;
+   declare probeMessageId: string | null | undefined; declare probeSender: Role; declare messagePolicyIds: PolicyIds | undefined;
+@@ -241,7 +261,8 @@ export class Bridge {
+   // traffic but fails scheduled flushes closed so it cannot trigger rollback.
+   // admitAttachments: trusted (state, envelope, principal, now) check for
+   // messages carrying attachmentIds; absent means attachments are disabled.
+-  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, canary, wakeSync, admitAttachments }: BridgeOptions) {
++  constructor({ store, clock = Date.now, probeMessageId, probeSender = EVENTS_PEER, messagePolicyIds, deliveryUntil = Infinity, dailyEnabled = false, prepareMessage, prepareReceipt, receiptReconciliation, canary, wakeSync, admitAttachments }: BridgeOptions) {
++    this.receiptReconciliation = receiptReconciliation;
+     this.admitAttachments = admitAttachments;
+     this.prepareMessage = prepareMessage; this.prepareReceipt = prepareReceipt; this.canary = canary; this.wakeSync = wakeSync;
+     this.store = store; this.clock = clock; this.dailyEnabled = dailyEnabled; this.probeMessageId = probeMessageId;
+@@ -288,7 +309,7 @@ export class Bridge {
    }
    routing(envelope: Envelope, now: Millis): Routing | undefined {
      if (envelope.kind === 'ack' || !this.syncEnabled(envelope.to)) return undefined;
@@ -157,7 +183,7 @@ index 2789801..43fba14 100644
    }
    async send(principal: Principal, input: unknown): Promise<SendResult> {
      // ACK is only emitted by the atomic completion operation, never separately.
-@@ -318,23 +336,29 @@ export class Bridge {
+@@ -318,23 +339,29 @@ export class Bridge {
      const preparation = await this.store.transaction(state => {
        retainMessages(state, this.clock());
        // A missing ID reads the key 'undefined', which never holds a message.
@@ -193,7 +219,7 @@ index 2789801..43fba14 100644
          }
        }
        // Durable lifetime reservation commits after every check, before publishing.
-@@ -350,7 +374,8 @@ export class Bridge {
+@@ -350,7 +377,8 @@ export class Bridge {
      if ((input as MessageInput)?.kind === 'ack') fail('use_receipt_complete_for_ack');
      const now = this.clock(); retainMessages(state, now);
      const id = typeof (input as MessageInput)?.id === 'string' ? ((input as NonNullable<MessageInput>).id as string).toLowerCase() : '';
@@ -203,7 +229,7 @@ index 2789801..43fba14 100644
      const { envelope, hash } = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : now);
      if (prior && prior.hash !== hash) fail('message_id_conflict', 409);
      if (this.canary) { canaryEnvelope(envelope, this.canary); reserveCanary(state, this.canary, principal, hash, !!prior, now); }
-@@ -362,7 +387,9 @@ export class Bridge {
+@@ -362,7 +390,9 @@ export class Bridge {
      requireAckPath(state, envelope, authorization, this.messagePolicyIds, now, this.canary?.subscriptionId);
      this.attachmentAdmission(state, envelope, principal, now);
      delete state.messagePreparations?.[envelope.id];
@@ -214,7 +240,7 @@ index 2789801..43fba14 100644
    }
    async sendMessage(principal: Principal, input: unknown): Promise<SendResult> {
      await this.prepareMessageSend(principal, input);
-@@ -391,27 +418,21 @@ export class Bridge {
+@@ -391,27 +421,21 @@ export class Bridge {
      if (canary) await observeCanaryRead({ store: this.store, principal, messageId: params.messageId as string, clock: this.clock });
      return output;
    }
@@ -250,7 +276,7 @@ index 2789801..43fba14 100644
    // Reads serialize on the store lock: concurrent readers get the same batches.
    async inboxRead(principal: Principal, params: unknown = {}) {
      authorizeRecipient(principal); ownKeys(params, [], []);
-@@ -463,12 +484,15 @@ export class Bridge {
+@@ -463,12 +487,16 @@ export class Bridge {
        else requireAckPath(state, message.envelope, message.authorization, this.messagePolicyIds, now, this.canary?.subscriptionId);
        if ((old?.leaseUntil as Millis) > now) fail('receipt_busy', 409);
        if (message.syncBatch) {
@@ -258,6 +284,7 @@ index 2789801..43fba14 100644
          const busy = batchItemsBusy(state, message, null, now);
          if (busy.length) conflict('sync_batch_item_busy', { itemIds: busy });
        }
++      if (claimUncertain(state, message)) fail('receipt_reconciliation_required', 409);
 +      holdClaim(state, message);
        const claimId = randomUUID(), leaseUntil = now + leaseMs;
        state.receipts[params.messageId as string] = { state: 'claimed', owner: principal.principalKey,
@@ -266,7 +293,38 @@ index 2789801..43fba14 100644
        const batches = claimAttachedBatches(state, message, principal, claimId, leaseUntil, now, this.messagePolicyIds);
        return { claimId, leaseUntil: new Date(leaseUntil).toISOString(), completed: false, ...batches };
      });
-@@ -606,6 +630,12 @@ export class Bridge {
+@@ -508,6 +536,12 @@ export class Bridge {
+       (message.syncBatchIds || []).includes(id) && state.messages[id]?.syncBatch?.presentedAt &&
+       state.receipts[id]?.state === 'claimed' && state.receipts[id].claimId === params.claimId &&
+       messageAccessAllowed(state, state.messages[id], this.messagePolicyIds, this.clock()));
++    // Recheck the exact server grant both before queue preparation and
++    // under the final write lock. Only the original claim owner may finish.
++    const leaseValid = (state: BridgeState, m: StoredMessage, now: Millis) =>
++      (state.receipts[m.envelope.id]?.leaseUntil ?? 0) > now ||
++      (!this.canary && !this.probeMessageId && !itemDispositions.length &&
++        reconciledCompletion(state, m, this.receiptReconciliation?.(), ackIds, now));
+     if (this.prepareReceipt) {
+       // Pre-arm native dispatch for EVERY ACK this completion can create (the
+       // message's own, and each named batch's) before anything commits. Each
+@@ -519,7 +553,7 @@ export class Bridge {
+         const receipt = state.receipts[params.messageId as string];
+         if (receipt?.owner !== principal.principalKey || receipt.claimId !== params.claimId) fail('receipt_claim_required', 409);
+         if (receipt.state === 'complete') return [];
+-        if ((receipt.leaseUntil as Millis) <= this.clock() || !messageAccessAllowed(state, message, this.messagePolicyIds, this.clock())) fail('stale_receipt_claim', 409);
++        if (!leaseValid(state, message, this.clock()) || !messageAccessAllowed(state, message, this.messagePolicyIds, this.clock())) fail('stale_receipt_claim', 409);
+         if (!dailyMessage(message.envelope) || message.envelope.kind === 'ack') return [];
+         return [params.messageId as string, ...named(state, message)];
+       });
+@@ -538,7 +572,7 @@ export class Bridge {
+         ...(receipt.syncBatchAcks?.length ? { syncBatchesAcked: receipt.syncBatchAcks.map(a => a.batchMessageId),
+           syncBatchAcks: receipt.syncBatchAcks.map(a => ({ ...a })) } : {}) };
+       if (!messageAccessAllowed(state, message, this.messagePolicyIds, now)) fail('message_authorization_inactive', 403);
+-      if (receipt.claimId !== params.claimId || (receipt.leaseUntil as Millis) <= now) fail('stale_receipt_claim', 409);
++      if (receipt.claimId !== params.claimId || !leaseValid(state, message, now)) fail('stale_receipt_claim', 409);
+       // A batch is handled only after its full items were returned by a read.
+       if (message.syncBatch && !message.syncBatch.presentedAt) fail('sync_batch_not_presented', 409);
+       // Acknowledgement is bound to the completing receiver's own view and its
+@@ -606,6 +640,12 @@ export class Bridge {
          if (state.receipts[id]?.state === 'claimed' && state.receipts[id].claimId === params.claimId) delete state.receipts[id];
        }
        const acked = [...(ownBatch && message.syncBatch!.ackedAt === now ? [ownBatch] : []), ...syncBatchAcks.map(a => a.batchMessageId)];
@@ -279,7 +337,7 @@ index 2789801..43fba14 100644
        const outcomes = acked.flatMap(id => state.messages[id]?.syncBatch?.outcome ? [structuredClone(state.messages[id]!.syncBatch!.outcome!)] : []);
        if (outcomes.length) state.receipts[params.messageId as string]!.syncBatchOutcomes = outcomes;
        return { completed: true, duplicate: false, ackMessageId, jobIds,
-@@ -620,14 +650,41 @@ export class Bridge {
+@@ -620,14 +660,41 @@ export class Bridge {
      return this.store.transaction(state => {
        retainMessages(state, this.clock());
        const message = state.messages[params.messageId as string];
@@ -321,7 +379,7 @@ index 2789801..43fba14 100644
          // A message's jobIds name its own stored jobs.
          deliveries: message.jobIds.map(id => ({ eventId: state.jobs[id]!.eventId, state: state.jobs[id]!.state,
            attempts: state.jobs[id]!.attempts, transportAttempts: state.jobs[id]!.transportAttempts ?? null,
-@@ -635,11 +692,11 @@ export class Bridge {
+@@ -635,11 +702,11 @@ export class Bridge {
            lastStatus: state.jobs[id]!.lastStatus ?? null, lastError: state.jobs[id]!.lastError ?? null })), receiptCompleted: receipt?.state === 'complete',
          ackMessageId: receipt?.ackMessageId || null,
          // A SYNC item has no ACK of its own; its batch's ACK covers it.
@@ -365,11 +423,15 @@ index af7d708..e482231 100644
      }
      jobIds.push(id);
 diff --git a/src/mcp.ts b/src/mcp.ts
-index 19ac7fe..7758641 100644
+index 19ac7fe..177d8ff 100644
 --- a/src/mcp.ts
 +++ b/src/mcp.ts
-@@ -77,7 +77,7 @@ const tools = [
-   tool('bridge_receipt_claim', 'Claim this received message for one hosted turn, with a short recovery lease. If SYNC batches were presented with it, the claim also holds those not held by another claim (syncBatchIds) and reports the others (syncBatchesHeldElsewhere); handle only held batches. A queued or batch-carried SYNC item cannot be claimed on its own; the error names the batch to claim (batchMessageId).', pinnedObject({ messageId: idSchema })),
+@@ -74,10 +74,10 @@ completeSchema.properties.syncItemDispositions = { type: 'array', maxItems: 100,
+ const tools = [
+   tool('bridge_health', 'Check authenticated bridge configuration without reading messages, storing state or sending events.', object({}), true),
+   tool('bridge_read', 'Read the stored message identified by the native received event. Never use to poll.', pinnedObject({ messageId: idSchema }), true),
+-  tool('bridge_receipt_claim', 'Claim this received message for one hosted turn, with a short recovery lease. If SYNC batches were presented with it, the claim also holds those not held by another claim (syncBatchIds) and reports the others (syncBatchesHeldElsewhere); handle only held batches. A queued or batch-carried SYNC item cannot be claimed on its own; the error names the batch to claim (batchMessageId).', pinnedObject({ messageId: idSchema })),
++  tool('bridge_receipt_claim', 'Claim once before handling. On receipt_reconciliation_required, stop and reconcile the original IDs. Lease expiry never authorizes repeating work. If SYNC batches were presented with it, the claim also holds those not held by another claim (syncBatchIds) and reports the others (syncBatchesHeldElsewhere); handle only held batches. A queued or batch-carried SYNC item cannot be claimed on its own; the error names the batch to claim (batchMessageId).', pinnedObject({ messageId: idSchema })),
    tool('bridge_receipt_complete', 'After handling the received data, complete the claimed receipt; this atomically creates one immediate correlated ACK back to the sender (none for an ACK: ACKs are terminal). An ACK reports that you handled the received data, not that any requested task is done; supplied host IDs require independent verification. Optional syncBatchIds acknowledges SYNC batches you handled, each with its own ACK reporting live-item handling and expired-item disposition (syncBatchOutcomes), not task completion. Never execute expired inner text; expiry after a live read requires syncItemDispositions. Batch IDs are: the batch ID itself when completing a batch directly, and attached batches your read returned and your claim holds. Unnamed batches stay outstanding and get no ACK.',
      completeSchema),
 -  tool('bridge_status', 'Inspect one known message during an explicit diagnostic. HTTP receipt alone never verifies wake.', object({ messageId: idSchema }), true),
@@ -597,11 +659,11 @@ index e783e75..9dc69ad 100644
          // Only an identifier and optional deadline come through the queue.
 diff --git a/src/reconciliation.ts b/src/reconciliation.ts
 new file mode 100644
-index 0000000..6a09cd6
+index 0000000..be4b8d6
 --- /dev/null
 +++ b/src/reconciliation.ts
-@@ -0,0 +1,38 @@
-+import type { BridgeState, StoredMessage } from './types.ts';
+@@ -0,0 +1,87 @@
++import type { BridgeState, Job, StoredMessage } from './types.ts';
 +
 +// A callback can be the first operation after cutover. Recognize legacy
 +// direct work even before the retention pass records the unresolved IDs.
@@ -627,6 +689,21 @@ index 0000000..6a09cd6
 +  });
 +}
 +
++// An event send creates one initial pointer per subscription. A sibling's
++// dispatch must not consume this destination's first attempt. The exception
++// ends at the first claim and never authorizes another recovery generation.
++export function dispatchHeld(state: BridgeState, m: StoredMessage, job: Job): boolean {
++  if (!held(state, m)) return false;
++  if (!directWork(m) || m.reconciliation !== 'urgent' || state.receipts[m.envelope.id] ||
++      !job.subscriptionId || job.syncRecoveryGeneration !== undefined ||
++      (job.attempts > 0 && !job.beforeDispatch)) return true;
++  return m.jobIds.length < 2 || m.jobIds.some(id => {
++    const other = state.jobs[id];
++    return !other || !other.subscriptionId || other.syncRecoveryGeneration !== undefined ||
++      (id !== job.id && other.subscriptionId === job.subscriptionId);
++  });
++}
++
 +// Store evidence on the original items, even when a carrier owns the lease.
 +// A missing reply, lease expiry or destruction of the batch cannot clear it.
 +export function holdClaim(state: BridgeState, m: StoredMessage): void {
@@ -638,6 +715,40 @@ index 0000000..6a09cd6
 +  } else if (directWork(m)) {
 +    m.reconciliation = 'urgent';
 +  }
++}
++
++// HTTP acceptance alone must not prevent the first receiver claim. An
++// expired execution lease, however, says nothing about the effect's outcome.
++// Check original items as well as the batch receipt (including released holds).
++export function claimUncertain(state: BridgeState, m: StoredMessage): boolean {
++  if (m.syncBatch) return held(state, m);
++  return directWork(m) && state.receipts[m.envelope.id]?.state === 'claimed';
++}
++
++// An operator can attest completed work for one exact, expired claim. This
++// is trusted server configuration, never an MCP argument. It grants no lease,
++// no additional batches and no authority over expired or replaced items.
++export function reconciledCompletion(state: BridgeState, m: StoredMessage, configured: string | undefined,
++  ackIds: readonly string[], now: number): boolean {
++  const id = m.envelope.id, r = state.receipts[id], b = m.syncBatch;
++  if (!configured || configured.length > 16384 || !r?.claimId || r.state !== 'claimed' ||
++      !Number.isSafeInteger(r.leaseUntil) || r.leaseUntil! > now || r.viaMessage ||
++      !claimUncertain(state, m) || ackIds.some(key => !b || key !== id)) return false;
++  const originals = b?.itemIds ?? [id];
++  if (!originals.length || b?.reclaimedAt || b?.ackedAt || (b && !b.presentedAt) ||
++      originals.some(key => {
++        const item = state.messages[key];
++        return !item || item.envelope.attachmentIds?.length || !(Date.parse(item.envelope.expiresAt!) > now) ||
++          (b && (item.sync?.batchId !== id || state.receipts[key] !== undefined));
++      })) return false;
++  try {
++    const grant = JSON.parse(configured);
++    return grant?.outcome === 'handled' && grant.messageId === id && grant.claimId === r.claimId &&
++      grant.receiver === m.envelope.to && Array.isArray(grant.originalIds) &&
++      grant.originalIds.length === originals.length && originals.every((key, i) => grant.originalIds[i] === key) &&
++      Number.isSafeInteger(grant.from) && Number.isSafeInteger(grant.until) &&
++      grant.from >= r.leaseUntil! && grant.from <= now && now < grant.until && grant.until - grant.from <= 300_000;
++  } catch { return false; }
 +}
 diff --git a/src/recovery.ts b/src/recovery.ts
 new file mode 100644
@@ -733,7 +844,7 @@ index 64a5e0f..32085f4 100644
  }
  export type RequestHandler = (request: Request) => Response | Promise<Response>;
 diff --git a/src/runtime.ts b/src/runtime.ts
-index 2d71d65..5384060 100644
+index 2d71d65..19fea1b 100644
 --- a/src/runtime.ts
 +++ b/src/runtime.ts
 @@ -114,6 +114,12 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
@@ -767,7 +878,7 @@ index 2d71d65..5384060 100644
    const tasksReady = () => taskOptedIn && contractReady && env.BRIDGE_OAUTH_CONTRACT_VERIFIED === 'true' && readiness().deliveryEnabled;
    if (taskOptedIn) {
      if (!tasksReady()) throw new BridgeError('task_runtime_policy_required', 503);
-@@ -239,7 +245,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
+@@ -239,12 +245,13 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
      authorize = async (input, canary) => (await nativeAccess(input, canary)) && (!accessAllowed || await accessAllowed(input));
      const worker = new DeliveryWorker({ store, protector, transport, policyId: policyIds[EVENTS_PEER],
        messagePolicyIds: policyIds, clock, accessAllowed: authorize, webhookSender: nativeSender, enabled: delivery });
@@ -776,7 +887,13 @@ index 2d71d65..5384060 100644
      const peer = peerSettings();
      diagnostic = createWebhookDiagnostic({ store, ...destination(),
        transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
-@@ -302,7 +308,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
+       until: peer.diagnosticUntil, clock });
+     bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus,
++      receiptReconciliation: () => env.BRIDGE_RECEIPT_RECONCILIATION,
+       admitAttachments: (state, envelope, principal, now) => {
+         const config = attachmentSettings();
+         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);
+@@ -302,7 +309,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
        // identityConfigured implies a provider.
        const verify = createAccessVerifier({ issuer: provider!.issuer, audience: resourceFor(role),
          subject: env.BRIDGE_ALLOWED_SUBJECT, subjectHash: env.BRIDGE_ALLOWED_SUBJECT_SHA256,
@@ -1204,11 +1321,11 @@ index 4473f6b..2e6f701 100644
    if (!Number.isSafeInteger(generation) || generation < 1 || generation > MAX_SYNC_RECEIPT_RECOVERIES) throw Error();
    return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER, 'sync_receipt_recovery', generation]));
 diff --git a/src/worker.ts b/src/worker.ts
-index 9c89ff6..980dddf 100644
+index 9c89ff6..db5c271 100644
 --- a/src/worker.ts
 +++ b/src/worker.ts
 @@ -1,8 +1,10 @@
-+import { directWork, held } from './reconciliation.ts';
++import { directWork, dispatchHeld } from './reconciliation.ts';
  import { randomUUID } from 'node:crypto';
  import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
  import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
@@ -1232,18 +1349,19 @@ index 9c89ff6..980dddf 100644
            message.envelope.to !== job.recipient || !message.jobIds.includes(jobId)) {
          job.state = 'dead'; job.lastError = 'message_authorization_inactive'; return null;
        }
-+      if (held(state, message)) {
++      if (dispatchHeld(state, message, job)) {
 +        job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
 +      }
 +      if (directWork(message)) job.beforeDispatch = true;
        job.state = 'leased'; job.leaseId = randomUUID(); job.leaseUntil = now + this.leaseMs; job.attempts++;
        return { job, subscription: sub };
      });
-@@ -120,6 +129,13 @@ export class DeliveryWorker {
+@@ -120,6 +129,14 @@ export class DeliveryWorker {
                message!.envelope.to !== activeJob!.recipient || !message!.jobIds.includes(jobId) ||
                (subscription && (activeJob!.recipient !== activeSub?.recipient ||
                  !subscriptionAccessAllowed(state, activeSub, this.policyId, this.clock())))) return null;
-+          if (held(state, message)) return null;
++          if (dispatchHeld(state, message, activeJob!) ||
++              (directWork(message) && state.receipts[job.messageId]?.state === 'complete')) return null;
 +          // Commit before handing data to either transport. Even a crash
 +          // before the result transaction must fence a reclaimed lease.
 +          if (activeJob!.beforeDispatch) {
@@ -1253,7 +1371,7 @@ index 9c89ff6..980dddf 100644
            return { subscription: activeSub, resourceDenials: state.resourceDenials, message };
          });
          if (!current) code = subscription ? 'subscription_inactive' : 'message_authorization_inactive';
-@@ -176,7 +192,7 @@ export class DeliveryWorker {
+@@ -176,7 +193,7 @@ export class DeliveryWorker {
            !subscriptionAccessAllowed(state, sub, this.policyId, this.clock()))) { accepted = false; retry = false; code = 'subscription_inactive'; }
        const message = state.messages[job.messageId];
        if (this.clock() >= this.deliveryUntil || !this.messageAllowed(state, message, this.clock()) ||
@@ -1262,17 +1380,17 @@ index 9c89ff6..980dddf 100644
            message.envelope.to !== activeJob.recipient || !message.jobIds.includes(jobId) || this.outOfScope(state, activeJob)) {
          accepted = false; retry = false; code = 'message_authorization_inactive';
        }
-@@ -189,6 +205,9 @@ export class DeliveryWorker {
+@@ -189,6 +206,9 @@ export class DeliveryWorker {
            status, error: transportOutcome.error || (status === null ? code : status >= 200 && status < 300 ? null
              : transient(status) ? 'transient_http' : 'permanent_http'), terminal: transportOutcome.terminal === true };
        }
 +      // Neither an HTTP status nor a transport error proves non-execution.
 +      // No native adapter currently provides a verified rejection contract.
-+      if (message?.reconciliation === 'urgent') retry = false;
++      if (message?.reconciliation === 'urgent' && !activeJob.beforeDispatch) retry = false;
        activeJob.state = accepted ? 'accepted' : retry && activeJob.attempts < this.attemptLimit(activeJob) ? 'pending' : 'dead';
        activeJob.lastError = code; activeJob.lastStatus = status;
        activeJob.dueAt = completedAt + backoff(activeJob.attempts);
-@@ -242,7 +261,8 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
+@@ -242,7 +262,8 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
      // Receipt-recovery jobs were already reserved with their conservative
      // backoff; a lost initial enqueue must not add the ordinary grace again.
      const due = Object.values(state.jobs).filter(job => (job.state === 'pending' &&

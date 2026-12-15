@@ -258,6 +258,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       transport: transport || transportFactory({ enabled: true }), from: peer.diagnosticFrom,
       until: peer.diagnosticUntil, clock });
     bridge = new Bridge({ store, clock, messagePolicyIds: policyIds, dailyEnabled: true, wakeSync: wakeSyncStatus, quietAcks,
+      receiptReconciliation: () => env.BRIDGE_RECEIPT_RECONCILIATION,
       admitAttachments: (state, envelope, principal, now) => {
         const config = attachmentSettings();
         if (!config.valid) throw new BridgeError('attachments_not_enabled', 503);
