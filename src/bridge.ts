@@ -347,14 +347,15 @@ export class Bridge {
       if (prior?.hash !== undefined && prior.hash !== validated.hash) fail('message_id_conflict', 409);
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
       if (!prior) {
-        const authorization = verifiedMessageAuthorization(principal, validated.envelope, this.clock(), this.deliveryUntil);
+        // One clock read: the window checked here is exactly the one reserved below.
+        const now = this.clock();
+        const authorization = verifiedMessageAuthorization(principal, validated.envelope, now, this.deliveryUntil);
         // Promotion only grows with time, so the end of the preparation window
         // decides: final insertion within it never refuses after publication.
-        digestBound(validated.envelope, this.routing(validated.envelope, this.clock() + PREPARATION_MS));
-        requireAckPath(state, validated.envelope, authorization, this.messagePolicyIds, this.clock(), this.canary?.subscriptionId);
-        this.attachmentAdmission(state, validated.envelope, principal, this.clock());
+        digestBound(validated.envelope, this.routing(validated.envelope, now + PREPARATION_MS));
+        requireAckPath(state, validated.envelope, authorization, this.messagePolicyIds, now, this.canary?.subscriptionId);
+        this.attachmentAdmission(state, validated.envelope, principal, now);
         checkMessageCapacity(state);
-        const now = this.clock();
         state.messagePreparations ||= {};
         for (const [id, entry] of Object.entries(state.messagePreparations)) if (entry.until <= now) delete state.messagePreparations[id];
         const pending = state.messagePreparations[validated.envelope.id];
@@ -448,7 +449,11 @@ export class Bridge {
     return this.store.transaction(state => {
       const now = this.clock(); retainMessages(state, now);
       cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
-      return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
+      // A batch already missing an item (left by an earlier version) is never
+      // presented, held or acknowledged; it is named and lapses on its own.
+      const outstanding = outstandingBatches(state, principal.role, now), inactive = outstanding.filter(id => !batchIntact(state, id));
+      return { syncBatches: outstanding.filter(id => !inactive.includes(id)).map(id => presentBatch(state, id, now)),
+        ...(inactive.length ? { syncBatchesInactive: inactive } : {}) };
     });
   }
   // Scheduled flush (trigger route): see flushDue. Returns message IDs still to be

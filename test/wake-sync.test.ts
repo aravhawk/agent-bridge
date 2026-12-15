@@ -6,7 +6,7 @@ import { generateKeyPair, SignJWT } from 'jose';
 import { Bridge } from '../src/bridge.ts';
 import { MemoryStore, emptyState } from '../src/store.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES, DELIVERY_TRANSPORT_OUTCOME } from '../src/policy.ts';
-import { validateMessage, MESSAGE_PROTOCOL, SYNC_MESSAGE_TTL_MS, CONTENT_RETENTION_MS } from '../src/messages.ts';
+import { validateMessage, MESSAGE_PROTOCOL, SYNC_MESSAGE_TTL_MS, CONTENT_RETENTION_MS, SYNC_HOLD_MS } from '../src/messages.ts';
 import { createProtector } from '../src/webhook.ts';
 import { NativeEvents, EVENT_NAME, wakeCounts } from '../src/events.ts';
 import { createRuntime } from '../src/runtime.ts';
@@ -2833,6 +2833,64 @@ test('digest class: a promotion the preparation window crosses is refused before
   const late = f.message('jarvis', { class: 'digest', kind: 'handoff_request', expiresAt: iso(f.clock() + 20 * HOUR) });
   await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, f.principal('jarvis'), late)), { message: 'invalid_message_lifetime' });
   assert.equal(f.snapshot().messages[late.id], undefined);
+});
+
+test('digest class: one clock read decides the preparation window, so a published send is never refused at insertion', async () => {
+  // The Bridge clock advances 1 ms per read until publication, then stays at the last instant the reservation covers.
+  const boundary = Date.parse('2026-10-20T00:30:00Z'); let t = 0, step = 1, published = false;
+  const f: Fx = await fixture({ at: boundary - 70000, bridgeOptions: { clock: () => (t += step) - step,
+    prepareMessage: async (id: string) => { published = true; step = 0; t = f.snapshot().messagePreparations![id]!.until - 1; } } });
+  for (let offset = 60020; offset >= 59980; offset--) {
+    t = boundary - offset; step = 1; published = false; f.set(t); await f.store.transaction(s => { s.probeAdmissions = {}; });
+    const outcome = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(t + 12 * HOUR + 15 * MINUTE) })).then(() => 'sent', (e: BridgeError) => e.code);
+    assert.ok(outcome === 'sent' || (outcome === 'invalid_message_lifetime' && !published), `${offset} ms before the boundary: ${outcome} after publication`);
+  }
+});
+
+// --- Batches near the six-day hold, and batches an earlier version damaged -----
+test("hold: an item whose hold would end within a batch's life is never batched; it ends expired and the batch stays whole", async () => {
+  for (const [at, withX] of [[SYNC_HOLD_MS - SYNC_BATCH_TTL_MS - 1, true], [SYNC_HOLD_MS - SYNC_BATCH_TTL_MS, false], [SYNC_HOLD_MS - 30 * MINUTE, false]] as [number, boolean][]) {
+    const f = await fixture(), x = f.sync(); await f.send(x);                      // every flush is missed until `at`
+    f.set(start + at); const y = f.sync('jarvis', { expiresAt: iso(start + at + 12 * HOUR) }); await f.send(y);
+    const flushed = (await f.bridge.flushSync()).results.some(r => r.outcome === 'flushed'); await f.bridge.inboxRead(friday);
+    // Ended X is already past its content retention, so it is pruned at once (its replay tombstone stays).
+    assert.deepEqual([flushed, f.snapshot().messages[x.id]?.sync!.state ?? 'pruned', !!f.snapshot().messageIds![x.id]], [withX, withX ? 'delivered' : 'pruned', true]);
+    const batch = batchesIn(f.snapshot())[0]!.envelope.id, want = withX ? [[x.id, y.id]] : [[y.id]];
+    for (const t of [at + MINUTE, SYNC_HOLD_MS + 1, at + SYNC_BATCH_TTL_MS - 1]) {
+      if (t >= at + SYNC_BATCH_TTL_MS) continue; f.set(start + t);
+      assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), want, `cut ${at}, read ${t}`);
+    }
+    assert.ok((await f.receive(batch)).ackMessageId);
+    assert.equal(f.snapshot().receipts[y.id]?.state, 'complete'); assert.equal(f.snapshot().receipts[x.id], undefined);
+  }
+});
+test('inbox: a batch already missing an item (left by an earlier version) blocks no other read, is named inactive, and is never acknowledged', async () => {
+  const f = await fixture(), old = f.sync(); await f.send(old);
+  const damaged = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  await f.store.transaction(s => { delete s.messages[old.id]; });
+  f.advance(MINUTE); const other = f.sync(); await f.send(other);
+  const read = await f.bridge.inboxRead(friday);
+  assert.deepEqual([ids(read.syncBatches), read.syncBatchesInactive], [[[other.id]], [damaged]]);
+  await assert.rejects(f.bridge.read(friday, { messageId: damaged }), { message: 'sync_batch_item_missing' });
+  const { claimId } = await f.bridge.claim(friday, { messageId: damaged });
+  await assert.rejects(f.bridge.complete(friday, { messageId: damaged, claimId, hostedEventId: null, hostedTurnId: null }), { message: 'sync_batch_item_missing' });
+  assert.equal(f.snapshot().messages[damaged]!.syncBatch!.ackedAt, undefined);
+  assert.ok((await f.receive(read.syncBatches[0]!.messageId)).ackMessageId);
+  assert.equal((await f.bridge.inboxRead(friday)).syncBatchesInactive?.[0], damaged);
+});
+test('carrier claim: a presented attached batch later missing an item is inactive and never held; its intact sibling completes', async () => {
+  const f = await fixture(), a = f.sync(); await f.send(a);
+  const carrier = f.message('jarvis', { kind: 'message' }); await f.send(carrier);
+  const b1 = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches![0]!.messageId;
+  f.advance(MINUTE); const d = f.sync(); await f.send(d);
+  const b2 = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches!.map(b => b.messageId).find(id => id !== b1)!;
+  await f.store.transaction(s => { delete s.messages[a.id]; });
+  const claim = await f.bridge.claim(friday, { messageId: carrier.id });
+  assert.deepEqual([claim.syncBatchIds, claim.syncBatchesInactive], [[b2], [b1]]);
+  const base = { messageId: carrier.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null };
+  await assert.rejects(f.bridge.complete(friday, { ...base, syncBatchIds: [b1, b2] }), { message: 'sync_batch_not_held' });
+  assert.ok((await f.bridge.complete(friday, { ...base, syncBatchIds: [b2] })).ackMessageId);
+  const s = f.snapshot(); assert.equal(s.receipts[d.id]?.state, 'complete'); assert.equal(s.messages[b1]!.syncBatch!.ackedAt, undefined);
 });
 
 // An unacknowledged batch whose items expired is never re-sent: before this,

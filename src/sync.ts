@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, dailyMessage, messageScope, retainAtLeast } from './messages.ts';
+import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, SYNC_HOLD_MS, dailyMessage, messageScope, retainAtLeast } from './messages.ts';
 import { messageAccessAllowed, resourceDenied } from './access.ts';
 import { resourceFor } from './resource.ts';
 import { appendDeliveryJobs } from './events.ts';
@@ -449,6 +449,11 @@ function livePending(state: BridgeState, recipient: Role, policyIds: PolicyIds |
     if (message?.sync?.state !== 'pending') { delete queue.pending[key]; continue; }
     if (!itemAllowed(state, message, policyIds)) {
       Object.assign(message.sync, { state: 'withdrawn', withdrawnAt: now }); delete queue.pending[key]; continue;
+    }
+    // Never batched if its SYNC hold would end within the batch's life (so it
+    // is long expired): a batch is never left missing it. It ends as expired.
+    if (message.storedAt + SYNC_HOLD_MS <= now + SYNC_BATCH_TTL_MS) {
+      Object.assign(message.sync, { state: 'expired', expiredAt: now }); delete message.sync.slot; delete queue.pending[key]; continue;
     }
     live.push(message);
   }

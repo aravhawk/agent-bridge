@@ -301,9 +301,12 @@ Content reads expire after24h; replay tombstones last seven days. A SYNC item
 delivered in a batch is kept at least as long as that batch (so up to its
 queue wait longer), whatever state it ends in, and a queued item at least 12 h
 past its expiry, so a carrier never presents a batch with an item missing.
-Neither ever extends past the six-day SYNC hold. A carrier whose attached batch
-already lost an item (state left by an earlier version) is still read and
-completed; that batch is not presented or held with it. There are at
+Neither ever extends past the six-day SYNC hold, and an item whose hold would
+end within a new batch's 12 h life is never batched: it ends as expired. A
+carrier whose attached batch already lost an item (state left by an earlier
+version) is still read and completed; that batch is not presented or held with
+it. `bridge_inbox_read` likewise leaves such a batch out and names it in
+`syncBatchesInactive`; it is never acknowledged and lapses on its own. There are at
 most100 source messages and their atomic ACKs in live retained state, and1000
 source IDs and their ACKs in replay state. Aggregate database state is capped at
 4MiB. Capacity exhaustion rejects new writes instead of silently discarding work

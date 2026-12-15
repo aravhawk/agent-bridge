@@ -243,8 +243,9 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   await drain();assert.equal(notifications.length,2);
   const ack=await rpc('jarvis','bridge_receipt_claim',{messageId:replay.ackMessageId});
   const end=await rpc('jarvis','bridge_receipt_complete',{messageId:replay.ackMessageId,claimId:ack.claimId,hostedEventId:null,hostedTurnId:null});assert.equal(end.ackMessageId,null);await drain();assert.equal(notifications.length,2);
-  const wakeId=randomUUID();const draft={protocol:MESSAGE_PROTOCOL,id:wakeId,from:'jarvis',to:'friday',kind:'message',class:'wake',route:'inbox',threadId,
-   text:'Synthetic urgent workflow data',sentAt:new Date().toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString()};
+  // One clock read per lifetime: two reads could make it 1h + 1ms (invalid_message_lifetime).
+  const sent=Date.now(),wakeId=randomUUID();const draft={protocol:MESSAGE_PROTOCOL,id:wakeId,from:'jarvis',to:'friday',kind:'message',class:'wake',route:'inbox',threadId,
+   text:'Synthetic urgent workflow data',sentAt:new Date(sent).toISOString(),expiresAt:new Date(sent+3600000).toISOString()};
   await rpc('jarvis','bridge_message_send',draft);await rpc('jarvis','bridge_message_send',draft);await drain();assert.equal(notifications.length,3);assert.equal(notifications[2]!.messageId,wakeId);
   const claims=await Promise.all([rpc('friday','bridge_receipt_claim',{messageId:wakeId},true),rpc('friday','bridge_receipt_claim',{messageId:wakeId},true)]);
   assert.equal(claims.filter(c=>c.claimId).length,1,'one receipt holder');assert.equal(claims.find(c=>c.error)?.error,'receipt_busy');
@@ -259,7 +260,7 @@ test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retr
   assert.equal(grant.size,bytes.length);assert.equal(grant.sha256,hash);assert.equal(grant.download.headers.range,'bytes=1-'+(bytes.length-1));
   assert.equal(fakeBlob.calls.some(c=>c.op==='del'),false);
   const command={operation:'create',taskId:randomUUID(),commandId:randomUUID(),sequence:1,assignee:'friday',description:'Synthetic local task data',deadline:Date.now()+86400000};
-  const notice={messageId:randomUUID(),sentAt:new Date().toISOString(),expiresAt:new Date(Date.now()+3600000).toISOString()};
+  const noticeAt=Date.now(),notice={messageId:randomUUID(),sentAt:new Date(noticeAt).toISOString(),expiresAt:new Date(noticeAt+3600000).toISOString()};
   await rpc('jarvis','bridge_task_command',{command,notice});await rpc('jarvis','bridge_task_command',{command,notice});
   const task=await rpc('jarvis','bridge_task_get',{taskId:command.taskId,commandId:command.commandId}) as unknown as TaskToolOutput;
   assert.equal(task.caller!.nextSequence,2);assert.equal(task.caller!.command!.status,'committed');
