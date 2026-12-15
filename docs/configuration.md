@@ -271,12 +271,14 @@ recovery. Urgent queue checks continue without the scheduled backstop.
 
 With the flag unset, sends go directly to the recipient. The sender outbox,
 urgent retry and ACK status work independently of batching. A new daily message
-is saved before success. `bridge_status.deliveryState` stays `queued` through
-transport acceptance and claim, becomes `receiver_confirmed` on the matching
-ACK, or becomes `expired_unacknowledged` on expiry without one. Check
-`unacknowledged`, `needsAttention`, `retryCount` and `nextRetryAt` for an
-outstanding urgent send. A delayed queue check retries it every minute while
-authorized, with a scheduler backup. An active claim defers this check.
+is saved before success. The sender sees `queued` until dispatch, then
+`uncertain` for urgent work until a matching ACK makes it `receiver_confirmed`.
+An expired send without evidence of possible handling is `expired_unacknowledged`.
+An uncertain result stays flagged even after expiry. Check `unacknowledged`,
+`needsAttention` and `reconciliation` by original ID. A delayed check and
+the scheduler can recover an undispatched urgent message. After the Worker
+reserves the external call, it cannot tell whether a missing reply means the
+receiver already acted. It stops automatic delivery and omits `nextRetryAt`.
 The sender copy can outlast ordinary content retention and the replay marker.
 Terminal sender copies move to an archive outside the 100 live slots. They
 still count toward the shared 4 MiB storage limit. Full storage rejects sends.

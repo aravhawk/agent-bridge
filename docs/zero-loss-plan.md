@@ -22,21 +22,25 @@ test. An ACK reports handling of the message, never completion of an outside tas
   transaction before returning success. A failed commit cannot report success.
   A lost response can be retried with the same ID. Keep the sender's copy until
   the matching ACK is recorded. If storage fills, reject new sends explicitly.
-- Send urgent messages immediately. A delayed queue check retries outstanding
-  urgent work every minute while authorized. Scheduled ticks back it up. It
-  has its own retry path so a busy batch window cannot delay it. Surface a
-  missing ACK in sender status, including when retries are blocked or overdue.
+- Send urgent messages immediately. Retry work that definitely never left
+  the Worker using the one-minute check and scheduler backup. Before calling
+  either transport, durably flag the original ID. A crash between this write
+  and the call can require manual review even when nothing was sent.
+  No current receiver proves non-execution through an HTTP response alone.
+  A reset, timeout, missing response, HTTP error or accepted wake without an
+  ACK leaves the sender with `uncertain`, `unacknowledged: true`,
+  `needsAttention: true` and `reconciliation: urgent`. No timer can clear it.
 - Group routine and digest messages on Chicago's fixed two-hour boundaries.
   Urgent sends leave that window alone. For a lost batch, try an earlier
   catch-up after five minutes and carry outstanding work forward. Waiting
   another full window could let a live item expire. Retire damaged batches,
   keep the original wait and IDs of surviving items, and preserve a due flush
   when dropping an expired item.
-- Reads only offer data. Only a claim marks a batch shown. Until completion,
-  the same work can be offered again after a lost response or an expired
-  claim. The receiver deduplicates work by original message ID, even after
-  regrouping. A single claim holds each batch. Completing twice returns the
-  same ACK. Recovery uses a fresh event ID with the same source ID.
+- Batch notifications point to data. Receivers must claim before working.
+  A lost read remains eligible for recovery. A claim records a hold on each
+  original ID, including attached batches. These items show `reconciliation:
+  batch`. Lease expiry, damage, a new carrier or a new batch cannot clear a
+  hold. Fresh items can still progress. Completing twice returns the same ACK.
 - Expiry and withdrawal still stop delivery. Keep unacknowledged failures
   visible to the sender for intervention. Never process expired content,
   silently count a skipped item as handled, or extend authorization.
@@ -49,28 +53,48 @@ effects, duplicate ACKs and false ACKs. Include the unchanged live reference,
 candidate alone, rollback, damaged and late items, a lost inbox or wake read,
 a crash before ACK, duplicate claims, a lost completion response, the window
 boundary and instant urgent delivery. Also test a failed save, lost transport,
-prolonged missing ACKs, cleanup, restart and redelivery. Every candidate run
-must deliver all ten live messages exactly once with no false ACKs.
+prolonged missing ACKs, cleanup, restart and redelivery. Report automatic confirmations separately from explicit reconciliation.
+An unknown outcome must remain visible without a second effect or false ACK.
 
 ## Release checks added after review
 
-- Check all ten sender records after save, HTTP acceptance, claim and ACK.
-  Fork the outstanding state and let it expire. All ten must then be flagged
-  expired and unacknowledged with no invented receipts.
-- Crash after the receiver commits its work and before it completes the claim.
-  Reopen its SQLite database and run the same command using the original
-  item ID. Repeat after regrouping. The local task handler stores its result
-  and command record together. Jarvis and Friday must independently enforce
-  this at their own work boundaries before rollout.
-- Lose the claim reply immediately after commit. The original live Worker
-  recovers only five of ten here. For this case use the tested Friday
-  recovery build `a35763b92566173cf67b6e6b150cd68e581f88de`, which recovers
-  all ten. That build predates urgent retries. It is only qualified here for
-  the batch claim case.
+- Interrupt a non-idempotent receiver after the effect, including loss of
+  the HTTP reply and a crash after acceptance. Check each ID again after the
+  retry period, restart and cleanup. Verify no second invocation or false ACK.
+- Check the original task command ID and its mandatory notice. A durable
+  command record allows re-entry for the same inputs. A local journal alone
+  cannot establish the outcome of an external effect.
+- Run the candidate, guarded fallback and candidate again on the same store.
+  The historical live build and unmodified Friday build are controls only.
+
+## Reconciliation and rollback
+
+Look up the receiver's durable result by original ID, including each item of
+a batch. If a provider supports a stable idempotency key, verify the same
+operation and inputs before re-entry. When evidence proves the work happened,
+complete the authorized receipt without repeating the effect. If evidence
+proves nothing ran, handle the original once. If the outcome remains unknown
+or authority expired, leave it unresolved. Never manufacture a receipt.
+
+Each retention transaction checks for retained direct messages admitted by
+older code before pruning. It records unresolved original IDs, expiry and
+recovery state in `legacyUnresolved`. This includes arrivals after an initial
+inventory. Matching confirmations clear entries. The register grants no
+access and schedules no work. It cannot reconstruct data already pruned by
+an old writer. No public enumeration or live reconciliation is enabled.
+
+Use the historical dependencies prepared by the Worker qualification step in
+`.github/workflows/ci.yml`. Run `sh scripts/rollback/build.sh "$recovery" "$output"`
+from the repository root with the rebuilt a35763b directory and an unused
+absolute output path. This applies the shared-state and recovery patch to an
+archive of that exact revision and verifies the pinned Worker digest. Set
+`BRIDGE_FALLBACK_DIR` to the output alongside the three existing reference
+directories to exercise the guarded transitions. A settings change alone
+cannot supply this guard.
 
 ## Operating limits
 
-The sender sees `queued`, `receiver_confirmed` or `expired_unacknowledged`.
+The sender sees `queued`, `uncertain`, `receiver_confirmed` or `expired_unacknowledged`.
 The ACK for a batch names the handled items. A receiver that handled an item
 before expiry can report that time after expiry. The sender gets confirmation
 without reopening the expired item. Skipped items never count.

@@ -542,6 +542,9 @@ test('Worker release: an expiring six-day hold cannot cancel the last useful flu
 // wakes (read, claim, complete). Delivered = live items with a completed receipt.
 test('Worker release acceptance: ten completed receipts in both directions, including rollback after a lost read',
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
+  const fallback = process.env.BRIDGE_FALLBACK_DIR;
+  const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
+  if (guarded) assert.equal(sha256(guarded), '1e55ce763daf35a2ed75d39d9ed3874152c7969c18d94f1ad29d1c39231fdc78');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -734,8 +737,11 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const s = await state();
       for (const m of Object.values(s.messages)) if (m.syncBatch?.offeredAt) assert.equal(m.syncBatch.presentedAt, undefined);
     }
+    if (guarded && versions[1] === guarded) {
+      await mf.dispose(); mf = worker(guarded, dir, outbound);
+    }
     await tick('a_' + randomUUID()); await handleWakes();
-    await mf.dispose(); mf = worker(versions[1], dir, outbound);
+    await mf.dispose(); mf = worker(versions[1] === guarded ? newScript : versions[1], dir, outbound);
     await tick('b_' + randomUUID()); await handleWakes(); await tick('c_' + randomUUID()); await handleWakes();
     return measure(name, Object.values(live).flat(), required);
   };
@@ -804,6 +810,14 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       };
       const original = await pull(fault);
       await atTime(now() + 13 * HOUR);
+      if (version === 'head') {
+        for (const to of ['jarvis', 'friday']) assert.deepEqual((await call(to, 'bridge_inbox_read', {})).syncBatches, []);
+        await tick(randomUUID()); await handleWakes();
+        await checkSender('uncertain');
+        assert.equal(await measure('head regroup after work (held)', ids, false), 0);
+        assert.equal(replays, 0);
+        return;
+      }
       for (const id of await pull('')) assert.ok(!original.includes(id));
       await handleWakes();
       assert.equal(replays, 10);
@@ -834,8 +848,8 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       return;
     }
     const sentAt = now();
-    if (urgentWork) await checkSender('queued');
-    if (urgent && !lostDispatch && !urgentWork) {
+    if (urgentWork) await checkSender('uncertain');
+    if (lostClaim || fault === 'instant' || reverse) {
       if (reverse) notified.unshift(...notified.splice(5, 1));
       // Lose only the first response. Handle the other nine immediately.
       const first = notified[cursor++]!;
@@ -847,51 +861,74 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     }
     if (fault === 'sender state') await checkSender('queued'); // Transport accepted.
     await handleWakes(fault === 'sender state' ? 'crash' : urgentWork ? 'after work' : fault);
-    if (urgentWork) await checkSender('queued');
+    if (urgentWork) await checkSender('uncertain');
     if (fault === 'sender state' && version === 'head') {
-      await checkSender('queued'); // Claim committed.
+      await checkSender('uncertain'); // Claim committed.
       // Fork the identical outstanding state to test expiry without
       // advancing the successful delivery history past authorization.
       await mf.dispose();
       const expired = await mkdtemp(join(tmpdir(), 'bridge-expired-'));
       await cp(dir, expired, { recursive: true });
       mf = worker('Date.now = () => ' + (now() + 7 * HOUR) + ';\n' + script, expired, outbound);
-      await checkSender('expired_unacknowledged');
+      await checkSender('uncertain');
     }
+    const guardedRollback = !!guarded && rollback === guarded;
     if (rollback) {
       script = rollback;
       await atTime(now()); // No intervening tick or work after losing the claim reply.
-      assert.equal(Object.values((await state()).messages).filter(m => m.syncBatch?.presentedAt).length, 2);
+      if (!urgent) assert.equal(Object.values((await state()).messages).filter(m => m.syncBatch?.presentedAt).length, 2);
     }
     if (urgent && version === 'head') {
-      assert.equal(delayed.size, 10);
-      const runDue = async (ms: number) => {
-        await atTime(ms);
-        for (const [key, entry] of delayed) if (entry.due <= now()) {
-          publications.push(entry.payload);
-          delayed.delete(key);
-        }
-        await drain();
-      };
-      await atTime(sentAt + MINUTE);
-      const status = await call(reverse ? 'friday' : 'jarvis', 'bridge_status', { messageId: ids[reverse ? 5 : 0] });
-      assert.deepEqual([status.deliveryState, status.needsAttention, status.unacknowledged], ['queued', true, true]);
-      await runDue(sentAt + MINUTE);
-      if (lostClaim) {
-        assert.equal(notified.length, 19, 'active lease protects work');
-        assert.ok([...delayed.values()].some(x => x.due === sentAt + 62000));
-        await runDue(sentAt + 62000);
+      // Drop the first accepted read (or claim reply), or interrupt all
+      // receivers after their task commits. Only the missing dispatch can
+      // run automatically. Observe the hold before explicit reconciliation.
+      await atTime(sentAt + (lostClaim ? 62001 : MINUTE));
+      for (const [key, entry] of delayed) if (entry.due <= now()) {
+        publications.push(entry.payload); delayed.delete(key);
       }
-      assert.equal(notified.length, lostDispatch ? 19 : 20, 'one fast retry without a scheduler tick');
-      await handleWakes();
-      if (urgentWork) await checkSender('receiver_confirmed');
+      await drain(); await tick(randomUUID()); await handleWakes();
+      const originalPosts = notified.filter(n => ids.includes(n.messageId));
+      assert.equal(originalPosts.length, 10);
+      assert.equal(new Set(originalPosts.map(n => n.messageId)).size, 10);
+      if (!lostDispatch) {
+        const unresolved = urgentWork ? originalPosts : originalPosts.slice(0, 1);
+        assert.equal(await measure('head automatic ' + fault, ids, false), 10 - unresolved.length);
+        for (const { to, messageId } of unresolved) {
+          const r = await call(peer(to), 'bridge_status', { messageId });
+          assert.deepEqual([r.deliveryState, r.reconciliation, r.needsAttention, r.unacknowledged, r.nextRetryAt],
+            ['uncertain', 'urgent', true, true, undefined]);
+          // The fixture knows the first receiver never worked, or re-enters
+          // the durable command by original ID. No additional wake is sent.
+          if (!urgentWork) assert.ok(!handled.has(messageId));
+          await handleOne(to, messageId, '');
+        }
+        await handleWakes();
+      }
+      await checkSender('receiver_confirmed');
     }
     await atTime(now() + (lostDispatch ? 11 : 6) * MINUTE);
     await tick(randomUUID()); await handleWakes(fault === 'lost read' ? 'lost complete' : '');
     await tick(randomUUID()); await handleWakes();
-    if (fault === 'sender state') await checkSender('receiver_confirmed');
+    if (version === 'head' && ['sender state', 'crash', 'after work', 'claim rollback guarded'].includes(fault)) {
+      await checkSender('uncertain');
+      assert.equal(await measure('head automatic ' + fault, ids, false), 0);
+      assert.equal(notified.length, 2);
+      if (!receiver) assert.equal(handled.size, 0);
+      // Explicit reconciliation after checking the receiver, never an
+      // automatic second notification for work with an unknown outcome.
+      for (const n of notified.slice()) await handleOne(n.to, n.messageId, '');
+      await handleWakes();
+      await checkSender('receiver_confirmed');
+    }
     if (receiver && version === 'head') assert.equal(replays, 10);
-    const count = await measure(version + ' ' + fault, ids, version === 'head' && rollback !== oldScript);
+    const count = await measure(version + (guardedRollback ? ' via guarded fallback ' : ' ') + fault, ids, version === 'head' && rollback !== oldScript);
+    if (guardedRollback) {
+      await atTime(now() + 25 * HOUR); await tick(randomUUID());
+      await checkSender('receiver_confirmed');
+      script = newScript;
+      await atTime(now() + MINUTE); await checkSender('receiver_confirmed');
+      assert.equal(Object.keys((await state()).senderOutbox ?? {}).length, 0);
+    }
     if (rollback === oldScript) assert.equal(count, 5, 'unsafe rollback loses Friday recoveries');
     if (version === 'head' && rollback === recoveryScript && rollback) {
       // Force cleanup on the older Worker *before* rolling forward. It
@@ -925,6 +962,11 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       }
       await scenario(script, label, 'claim rollback live', oldScript);
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
+    }
+    if (guarded) {
+      await run('head lost read then guarded fallback then head', [newScript, guarded], true);
+      for (const fault of ['claim rollback guarded', 'urgent after work', 'lost urgent dispatch'])
+        await scenario(newScript, 'head', fault, guarded);
     }
     assert.equal(unexpected, 0);
   } finally { await mf.dispose(); source.db.close(); }

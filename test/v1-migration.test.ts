@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createAccessVerifier, VERIFIED_AUTHORIZATION } from '../src/policy.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -101,4 +103,21 @@ test('health-only discovery still honors authenticated native unsubscribe', asyn
   const response = await handler(request(resourceFor('jarvis'), { jsonrpc: '2.0', id: 1, method: 'events/unsubscribe', params }, 'FIXTURE'));
   assert.equal(response.status, 200); assert.deepEqual(withdrawn!.params, params);
   assert.equal(withdrawn!.principal.role, 'jarvis');
+});
+
+test('public issuer and scope selectors preserve existing principal and policy IDs', async () => {
+  const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const issuer = providerConfiguration(ISSUER)!.issuer, audience = resourceFor('jarvis'), subject = 'fixture-user';
+  for (const scopeClaim of ['scope', 'scp', 'scopes']) {
+    const token = await new SignJWT({ [scopeClaim]: 'bridge:ack:jarvis' }).setProtectedHeader({ alg: 'RS256' })
+      .setIssuer(issuer).setSubject(subject).setAudience(audience).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    const verify = createAccessVerifier({ issuer, audience, subject, role: 'jarvis', scopeClaim, keyResolver: publicKey });
+    const principal = await verify(request(audience, {}, token));
+    assert.equal(principal.principalKey, digest(JSON.stringify([ISSUER, audience, subject, 'jarvis'])));
+    assert.equal(principal[VERIFIED_AUTHORIZATION].policyId,
+      digest(JSON.stringify([ISSUER, audience, digest(subject), 'jarvis', scopeClaim, ['RS256']])));
+  }
+  assert.throws(() => createRuntime({ env: { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_SCOPE_CLAIM: 'other' } }),
+    /provider_configuration_required/);
 });

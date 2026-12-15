@@ -1,7 +1,8 @@
+import { held, holdClaim } from './reconciliation.ts';
 import { settleOutbox } from './outbox.ts';
 import { createHash } from 'node:crypto';
 import { BridgeError, SCOPES } from './policy.ts';
-import { CONFIG, PEER_IDS } from './config.ts';
+import { CONFIG, NAMES, PEER_IDS } from './config.ts';
 import type { BridgeState, DailyEnvelope, DailyKind, Envelope, JsonObject, Millis, Principal, Role, StoredMessage } from './types.ts';
 
 /**
@@ -127,6 +128,17 @@ export function retainAtLeast(m: StoredMessage, until: Millis): void {
 }
 export function retainMessages(state: BridgeState, now: Millis): void {
   settleOutbox(state); // Includes ACKs committed by a previous Worker.
+  // Rescan inside every retention transaction, including the one that
+  // prunes a source. A legacy writer can commit after an earlier inventory.
+  const canary = (state[NAMES.canaryState] as { messageId?: string } | undefined)?.messageId;
+  for (const [id, m] of Object.entries(state.messages)) {
+    if (m.syncBatch && state.receipts[id]?.state === 'claimed') holdClaim(state, m);
+    const e = m.envelope;
+    if (id === canary || !dailyMessage(e) || e.kind === 'ack' || m.sync || m.syncBatch || state.senderOutbox?.[id]) continue;
+    if (state.messageIds?.[id]?.confirmation) { delete state.legacyUnresolved?.[id]; continue; }
+    (state.legacyUnresolved ??= {})[id] = { expiresAt: e.expiresAt,
+      recoveryState: Date.parse(e.expiresAt) <= now ? 'expired_unacknowledged' : 'needs_reconciliation' };
+  }
   // Restore normal cleanup after a claim or on return from rollback, after
   // reading any matching ACK. No hold can extend delivery authorization.
   for (const m of Object.values(state.messages)) {
@@ -154,6 +166,7 @@ export function retainMessages(state: BridgeState, now: Millis): void {
       const pending = state.senderOutbox?.[id];
       if (pending) {
         (state.senderArchive ||= {})[id] = { envelope: pending.envelope, hash: pending.hash,
+          ...(held(state, m) ? { reconciliation: m.reconciliation ?? 'urgent' as const } : {}),
           ...(m.sync?.supersededBy ? { supersededBy: m.sync.supersededBy } : {}) };
         delete state.senderOutbox![id];
       }

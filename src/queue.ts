@@ -1,3 +1,4 @@
+import { held } from './reconciliation.ts';
 import { retryUrgent, URGENT_RETRY_MS } from './outbox.ts';
 import { messageAccessAllowed } from './access.ts';
 import { QUEUE_TOPIC, QUEUE_REGION } from './release.ts';
@@ -43,7 +44,7 @@ export function createQueueAdapter({ client, policyIds, store, worker, enabled =
     if (!policyIds) return;
     const next = await store.transaction(state => {
       const now = clock(), m = state.messages[id], retry = state.senderOutbox?.[id]?.urgent, r = state.receipts[id];
-      if (!retry || r?.state === 'complete' || !messageAccessAllowed(state, m, policyIds, now)) return;
+      if (!retry || !m || held(state, m) || r?.state === 'complete' || !messageAccessAllowed(state, m, policyIds, now)) return;
       const lease = r?.leaseUntil ?? 0;
       // A due check that finds a live claim must resume at lease expiry.
       const when = lease > now ? Math.max(lease, retry.nextAt) : retry.nextAt > now ? retry.nextAt : now + URGENT_RETRY_MS;

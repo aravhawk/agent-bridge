@@ -145,14 +145,14 @@ test('daily live-capacity backpressure preserves pending messages and reserves r
   assert.equal(Object.keys(f.store.snapshot().messages).length, 101);
 });
 
-test('daily transport retries transient failures at most five times with one stable event/body', async () => {
+test('a transient HTTP status cannot authorize repeating an urgent effect', async () => {
   const f = await readyFixture(), m = f.message(); const sent = await f.bridge.sendMessage(jarvis, m), bodies: string[] = [];
   const fridaySender = createWebhookSender({ enabled: true, contractVerified: true, endpoint: 'https://receiver.example.test/event',
     secret: 'FIXTURE_ONLY', transport: async (_url, req) => { bodies.push(req.body); return { status: 503 }; } });
   const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, webhookSender: fridaySender,
     messagePolicyIds: { jarvis: policy, friday: policy }, accessAllowed: async () => true });
   for (let i = 0; i < 8; i++) { await worker.run(sent.jobIds[0]!); f.advance(60000); }
-  assert.equal(bodies.length, 5); assert.equal(new Set(bodies).size, 1);
+  assert.equal(bodies.length, 1); assert.equal(new Set(bodies).size, 1);
   assert.deepEqual(JSON.parse(bodies[0]!), { event: 'bridge.message.received', data: { messageId: m.id } });
   assert.equal(f.store.snapshot().jobs[sent.jobIds[0]!]!.state, 'dead');
 });

@@ -1,3 +1,4 @@
+import { held as needsReconciliation, holdClaim } from './reconciliation.ts';
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
@@ -51,7 +52,8 @@ export interface DeliveryStatus {
 export interface StatusResult {
   messageId: string; deliveries?: DeliveryStatus[]; receiptCompleted?: boolean; ackMessageId?: string | null;
   batchAckMessageId?: string | null; evidenceStatus?: string; wakeVerified?: boolean; canary?: unknown;
-  deliveryState?: 'queued' | 'receiver_confirmed' | 'expired_unacknowledged';
+  reconciliation?: 'urgent' | 'batch';
+  deliveryState?: 'uncertain' | 'queued' | 'receiver_confirmed' | 'expired_unacknowledged';
   unacknowledged?: boolean; needsAttention?: boolean; nextRetryAt?: string; retryCount?: number;
   messageStored?: boolean; readObservations?: Record<string, unknown>[]; sync?: SyncStatusView['sync']; syncBatch?: SyncStatusView['syncBatch'];
   piggybackedBatchIds?: string[];
@@ -223,11 +225,13 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
     // Held by another claim of the batch, or one of its items still has a
     // live independent claim (pre-fence): not this claim's to handle.
     if ((receipt?.leaseUntil as Millis) > now || batchItemsBusy(state, state.messages[id], claimId, now).length) { heldElsewhere.push(id); continue; }
+    if (needsReconciliation(state, state.messages[id]!)) { deferred.push(id); continue; }
     // Over the completion limit, or no usable return path for its own ACK
     // (it can still be claimed directly once one exists): not held.
     if (held.length >= limit || batchAckWindow(state, state.messages[id]!, policyIds, now, leaseUntil - now) === null) {
       deferred.push(id); continue;
     }
+    holdClaim(state, state.messages[id]!);
     state.receipts[id] = { state: 'claimed', owner: principal.principalKey, claimId, leaseUntil, viaMessage: message.envelope.id };
     markShown(state.messages[id], now, state);
     held.push(id);
@@ -355,6 +359,7 @@ export class Bridge {
       // A missing ID reads the key 'undefined', which never holds a message.
       const id = (input as MessageInput)?.id?.toLowerCase?.() as string;
       const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
+      if (!prior && state.legacyUnresolved?.[id]) fail('message_id_conflict', 409);
       const validated = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : this.clock());
       if (prior?.hash !== undefined && prior.hash !== validated.hash) fail('message_id_conflict', 409);
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
@@ -391,6 +396,7 @@ export class Bridge {
     const now = this.clock(); retainMessages(state, now);
     const id = typeof (input as MessageInput)?.id === 'string' ? ((input as NonNullable<MessageInput>).id as string).toLowerCase() : '';
     const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
+    if (!prior && state.legacyUnresolved?.[id]) fail('message_id_conflict', 409);
     const { envelope, hash } = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : now);
     if (prior && prior.hash !== hash) fail('message_id_conflict', 409);
     if (this.canary) { canaryEnvelope(envelope, this.canary); reserveCanary(state, this.canary, principal, hash, !!prior, now); }
@@ -443,12 +449,11 @@ export class Bridge {
     reconcileSync(state, role, this.messagePolicyIds, now);
     if (message.syncBatch && !batchIntact(state, message.envelope.id)) fail('sync_batch_item_missing', 409);
     if (message.syncBatch?.reclaimedAt) return [];
-    return [...(message.syncBatch ? [message.envelope.id] : []), ...(message.syncBatchIds || []).filter(id => batchIntact(state, id))]
+    return [...(message.syncBatch ? [message.envelope.id] : []), ...(message.syncBatchIds || []).filter(id => batchIntact(state, id) && !needsReconciliation(state, state.messages[id]!))]
       .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
   }
-  // Start-of-turn inbox read for an enabled recipient. Returns every delivered
-  // but unacknowledged batch (replayed until acknowledged, so a lost response or
-  // crash loses nothing) plus any pending SYNC data cut into one new delta batch.
+  // Start-of-turn reads omit work already held for reconciliation.
+  // A lost read without a claim stays eligible for another offer.
   // Reads serialize on the store lock: concurrent readers get the same batches.
   async inboxRead(principal: Principal, params: unknown = {}) {
     authorizeRecipient(principal); ownKeys(params, [], []);
@@ -508,6 +513,7 @@ export class Bridge {
         const busy = batchItemsBusy(state, message, null, now);
         if (busy.length) conflict('sync_batch_item_busy', { itemIds: busy });
       }
+      holdClaim(state, message);
       const claimId = randomUUID(), leaseUntil = now + leaseMs;
       state.receipts[params.messageId as string] = { state: 'claimed', owner: principal.principalKey,
         claimId, leaseUntil };
@@ -651,6 +657,10 @@ export class Bridge {
         if (state.receipts[id]?.state === 'claimed' && state.receipts[id].claimId === params.claimId) delete state.receipts[id];
       }
       const acked = [...(ownBatch && message.syncBatch!.ackedAt === now ? [ownBatch] : []), ...syncBatchAcks.map(a => a.batchMessageId)];
+      if (ackMessageId) {
+        delete message.reconciliation;
+        delete state.legacyUnresolved?.[original.id];
+      }
       const outcomes = acked.flatMap(id => state.messages[id]?.syncBatch?.outcome ? [structuredClone(state.messages[id]!.syncBatch!.outcome!)] : []);
       settleOutbox(state);
       if (outcomes.length) state.receipts[params.messageId as string]!.syncBatchOutcomes = outcomes;
@@ -675,7 +685,8 @@ export class Bridge {
           needsAttention: false, ...(proof.batch ? { batchAckMessageId: proof.ackId } : { ackMessageId: proof.ackId }), wakeVerified: false };
         const saved = archived ?? pending;
         if (saved && saved.envelope.from === principal.role) return {
-          messageId: saved.envelope.id, deliveryState: 'expired_unacknowledged' as const, unacknowledged: true,
+          messageId: saved.envelope.id, ...(archived?.reconciliation ? { reconciliation: archived.reconciliation } : {}),
+          deliveryState: archived?.reconciliation ? 'uncertain' as const : 'expired_unacknowledged' as const, unacknowledged: true,
           needsAttention: !archived?.supersededBy, receiptCompleted: false, ackMessageId: null, wakeVerified: false,
           ...(archived?.supersededBy ? { sync: { class: archived.envelope.class === 'digest' ? 'digest' as const : 'sync' as const,
             state: 'superseded', supersededBy: archived.supersededBy } } : {}) };
@@ -686,17 +697,19 @@ export class Bridge {
       const receipt = state.receipts[params.messageId as string];
       const now = this.clock(), expired = Date.parse(message.envelope.expiresAt as string) <= now;
       const received = confirmed(state, message.envelope.id);
-      const deliveryState = received ? 'receiver_confirmed' as const : expired ? 'expired_unacknowledged' as const : 'queued' as const;
+      const reconciliation = !received && needsReconciliation(state, message)
+        ? message.reconciliation ?? (message.syncBatch ? 'batch' as const : 'urgent' as const) : undefined;
+      const deliveryState = received ? 'receiver_confirmed' as const : reconciliation ? 'uncertain' as const : expired ? 'expired_unacknowledged' as const : 'queued' as const;
       const retry = pending?.urgent;
       const next = retry && Math.max(retry.nextAt, receipt?.leaseUntil ?? 0);
       const active = retry && messageAccessAllowed(state, message, this.messagePolicyIds, now);
       const canary = canaryReadStatus(state, params.messageId, this.clock());
       return { messageId: params.messageId as string, // Checked by messageId() above.
         ...(dailyMessage(message.envelope) && message.envelope.kind !== 'ack' ? {
-          deliveryState, unacknowledged: !received,
-          needsAttention: !received && !message.sync?.supersededBy && (expired || !!retry && (!active || retry.generation > 0 || now >= retry.nextAt) ||
+          deliveryState, unacknowledged: !received, ...(reconciliation ? { reconciliation } : {}),
+          needsAttention: !!reconciliation || !received && !message.sync?.supersededBy && (expired || !!retry && (!active || retry.generation > 0 || now >= retry.nextAt) ||
             ['superseded', 'withdrawn'].includes(message.sync?.state ?? '') || message.jobIds.some(id => state.jobs[id]?.state === 'dead')),
-          ...(retry ? { retryCount: retry.generation, ...(active && next && next < message.authorization.expiresAt ?
+          ...(retry ? { retryCount: retry.generation, ...(!reconciliation && active && next && next < message.authorization.expiresAt ?
             { nextRetryAt: new Date(next).toISOString() } : {}) } : {}) } : {}),
         // A message's jobIds name its own stored jobs.
         deliveries: message.jobIds.map(id => ({ eventId: state.jobs[id]!.eventId, state: state.jobs[id]!.state,

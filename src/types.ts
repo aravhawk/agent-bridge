@@ -169,6 +169,7 @@ export interface SyncBatch {
   recovery?: { generation: number; reservedAt: Millis; nextAt: Millis };
 }
 export interface StoredMessage {
+  reconciliation?: 'urgent' | 'batch';
   envelope: Envelope;
   hash: string;
   storedAt: Millis;
@@ -218,6 +219,7 @@ export interface Job {
   /** Additive native-event identity; never rewrites an original delivery job. */
   syncRecoveryGeneration?: number;
   urgentRecovery?: true;
+  beforeDispatch?: true;
   body: string;
   state: JobState;
   attempts: number;
@@ -357,10 +359,12 @@ export interface BridgeState {
   jobs: Record<string, Job>;
   receipts: Record<string, Receipt>;
   messageIds?: Record<string, MessageIdEntry>;
+  /** Original IDs only. No content or permission to execute legacy work. */
+  legacyUnresolved?: Record<string, { expiresAt: string; recoveryState: 'needs_reconciliation' | 'expired_unacknowledged' }>;
   /** Durable sender copy until correlated ACK. Never grants receiver access. */
   senderOutbox?: Record<string, { envelope: DailyEnvelope; hash: string; urgent?: { generation: number; nextAt: Millis; retainUntil: Millis } }>;
   /** Unconfirmed terminal copies do not occupy live delivery slots. */
-  senderArchive?: Record<string, { envelope: DailyEnvelope; hash: string; supersededBy?: string }>;
+  senderArchive?: Record<string, { envelope: DailyEnvelope; hash: string; reconciliation?: 'urgent' | 'batch'; supersededBy?: string }>;
   messagePreparations?: Record<string, { hash: string; until: Millis }>;
   probeAdmissions?: Record<Role, Millis[]>;
   resourceDenials?: Record<string, ResourceDenial>;

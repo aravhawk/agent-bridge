@@ -53,6 +53,8 @@ jobs:
           done
           git worktree add --detach "$RUNNER_TEMP/main-reference" d913e93bf7c991cd6dabc3cc4df3177f77e5c87c
           (cd "$RUNNER_TEMP/main-reference" && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:cloudflare)
+          export BRIDGE_FALLBACK_DIR="$RUNNER_TEMP/guarded-fallback"
+          sh scripts/rollback/build.sh "$RUNNER_TEMP/recovery" "$BRIDGE_FALLBACK_DIR"
           export BRIDGE_MAIN_DIR="$RUNNER_TEMP/main-reference" BRIDGE_RECOVERY_DIR="$RUNNER_TEMP/recovery"
           BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" node --test test/worker-rollback.test.ts test/worker-recovery-identity.test.ts
       - run: pnpm audit --audit-level moderate

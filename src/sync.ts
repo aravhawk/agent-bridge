@@ -1,3 +1,4 @@
+import { held, holdClaim } from './reconciliation.ts';
 import { retryUrgent, urgentAllowed } from './outbox.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, SYNC_HOLD_MS, dailyMessage, messageScope, retainAtLeast } from './messages.ts';
@@ -354,6 +355,7 @@ function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void 
   for (const batch of batches(state, recipient)) {
     const b = batch.syncBatch, damaged = !batchIntact(state, batch.envelope.id);
     if (b.ackedAt || (!damaged && (b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now))) continue;
+    if (state.receipts[batch.envelope.id]?.state === 'claimed') holdClaim(state, batch);
     if (damaged) {
       for (const carrier of Object.values(state.messages)) {
         if (!carrier.syncBatchIds?.includes(batch.envelope.id)) continue;
@@ -368,6 +370,10 @@ function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void 
       const item = state.messages[id];
       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
       const expires = Date.parse(item.envelope.expiresAt as string);
+      if (item.reconciliation || state.receipts[id]?.state === 'claimed') {
+        item.reconciliation = 'batch';
+        continue;
+      }
       if (expires > now) {
         // A repair must preserve the original wait. Resetting it here can
         // strand a survivor past its deadline if we roll back immediately.
@@ -392,6 +398,7 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     if (receipt?.state === 'complete' || ((receipt?.leaseUntil as Millis) > now && messageAccessAllowed(state, item, policyIds, now))) continue;
     const dead = item.jobIds.length > 0 && item.jobIds.every(id => !state.jobs[id] || state.jobs[id].state === 'dead');
     if (messageAccessAllowed(state, item, policyIds, now) && !dead) continue;
+    if (held(state, item)) { item.reconciliation = 'urgent'; continue; }
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
@@ -422,6 +429,7 @@ export function batchItemsBusy(state: BridgeState, batch: StoredMessage | null |
 /** Shared reservation/worker fence. Does not grant source/subscription authority. */
 export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMessage | undefined, now: Millis): boolean {
   const b = batch?.syncBatch, receipt = batch && state.receipts[batch.envelope.id];
+  if (batch && held(state, batch)) return false;
   if (batch && !b) return urgentAllowed(state, batch, now);
   return !!b && batch!.envelope.kind !== 'ack' && b.itemIds.length > 0 &&
     b.itemIds.every(id => !!state.messages[id]) && !b.ackedAt && !b.outcome && !b.reclaimedAt &&
@@ -476,6 +484,7 @@ function livePending(state: BridgeState, recipient: Role, policyIds: PolicyIds |
   for (const [key, id] of Object.entries(queue.pending)) {
     const message = state.messages[id];
     if (message?.sync?.state !== 'pending') { delete queue.pending[key]; continue; }
+    if (message.reconciliation) { delete queue.pending[key]; continue; }
     if (!itemAllowed(state, message, policyIds)) {
       Object.assign(message.sync, { state: 'withdrawn', withdrawnAt: now }); delete queue.pending[key]; continue;
     }
@@ -492,11 +501,11 @@ function livePending(state: BridgeState, recipient: Role, policyIds: PolicyIds |
 export function pendingCount(state: BridgeState, recipient: Role): number {
   return Object.keys(queueOf(state, recipient)?.pending || {}).length;
 }
-// Delivered but not yet acknowledged batches, oldest first; replayed by every
-// inbox read until acknowledged (or reclaimed after SYNC_BATCH_TTL_MS).
+// Unclaimed batches remain discoverable. A lost claim reply needs
+// reconciliation against the original IDs, even after the lease expires.
 export function outstandingBatches(state: BridgeState, recipient: Role, now: Millis): string[] {
   reclaimExpired(state, recipient, now);
-  return batches(state, recipient).filter(m => !m.syncBatch.ackedAt && !m.syncBatch.reclaimedAt).map(m => m.envelope.id);
+  return batches(state, recipient).filter(m => !m.syncBatch.ackedAt && !m.syncBatch.reclaimedAt && !held(state, m)).map(m => m.envelope.id);
 }
 
 // --- Batches -----------------------------------------------------------------
@@ -676,6 +685,7 @@ export function ackBatch(state: BridgeState, batchId: string, principal: Princip
   for (const { messageId: id, disposition } of items) {
     // Covered already (completed by its own claim) or stale (lapsed lease).
     if (!state.messages[id] || state.receipts[id]?.state === 'complete') continue;
+    delete state.messages[id]!.reconciliation;
     if (disposition === 'skipped_expired' || Date.parse(state.messages[id]!.envelope.expiresAt as string) <= now) continue;
     // No ACK per item: the batch's ACK covers it.
     state.receipts[id] = { ...receipt, ackMessageId: null, batchAckMessageId: ackMessageId, viaBatch: batchId };
@@ -693,7 +703,7 @@ export function ackBatch(state: BridgeState, batchId: string, principal: Princip
 function strandedBatches(state: BridgeState, recipient: Role, policyIds: PolicyIds | null | undefined, now: Millis): BatchMessage[] {
   return batches(state, recipient).filter(batch => {
     const b = batch.syncBatch;
-    if (batch.jobIds.length || b.presentedAt || b.ackedAt || b.reclaimedAt || b.rehomedTo) return false;
+    if (held(state, batch) || batch.jobIds.length || b.presentedAt || b.ackedAt || b.reclaimedAt || b.rehomedTo) return false;
     const receipt = state.receipts[batch.envelope.id];
     if (receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now) return false;
     const carrier = Object.values(state.messages).find(m => m !== batch && m.syncBatchIds?.includes(batch.envelope.id));

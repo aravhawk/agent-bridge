@@ -398,7 +398,8 @@ does not prove any of those operations succeeded.
   until the next successful run catches up. So anything needing action, a
   decision, a reply or timely delivery, or that a workflow depends on, stays
   WAKE, and handoff requests are always WAKE. An urgent notification retries
-  every minute while authorized and unclaimed. A new send confirms durable
+  only while dispatch is known not to have happened. After dispatch,
+  reconcile an uncertain result by the original ID before any further work. A new send confirms durable
   storage. Only a matching receiver ACK confirms handling. See the
   [delivery plan](docs/zero-loss-plan.md) for recovery limits. Each handled
   batch gets one ACK. The receiver must follow the

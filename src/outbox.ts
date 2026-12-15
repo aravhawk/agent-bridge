@@ -1,3 +1,4 @@
+import { held } from './reconciliation.ts';
 import { messageAccessAllowed } from './access.ts';
 import { appendDeliveryJobs } from './events.ts';
 import type { BridgeState, Millis, PolicyIds, StoredMessage } from './types.ts';
@@ -54,7 +55,7 @@ export function settleOutbox(state: BridgeState): void {
 
 export function urgentAllowed(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   const id = m.envelope.id, entry = state.senderOutbox?.[id], receipt = state.receipts[id];
-  return !!entry?.urgent && entry.hash === m.hash && !m.sync && !m.syncBatch && m.envelope.kind !== 'ack' &&
+  return !!entry?.urgent && !held(state, m) && entry.hash === m.hash && !m.sync && !m.syncBatch && m.envelope.kind !== 'ack' &&
     receipt?.state !== 'complete' && !(receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now);
 }
 

@@ -59,8 +59,8 @@ text is safe to delay; senders must choose WAKE whenever unsure. SYNC data is
 delivered in batches (a v1 `status` message
 from the counterpart); the requirement is delivery no more than 2 elapsed
 hours after it was queued (an unresolved pre-rollout requirement while it
-depends on the external scheduler), and a batch repeats until the
-recipient acknowledges it. ACKs are unchanged: each handled direct message
+depends on the external scheduler), and a batch can repeat until a
+receiver claims it. ACKs are unchanged: each handled direct message
 gets its correlated ACK at completion, and each handled non-empty batch gets
 one ACK covering all its items. An ACK says the receiver handled the received
 data; it does not mean any requested task is done. See
@@ -81,7 +81,7 @@ including when the batch ID changes. If the effect is uncertain, reconcile
 it before completing the receipt. A claim alone cannot prevent duplicate work.
 
 Existing signed scheduler ticks reconcile receipts
-server-side as well as the durable outbox. A live, nonempty, unacknowledged
+server-side as well as the durable outbox. A live, nonempty, unclaimed
 batch can receive up to four recovery generations after 5, 10, 20 and 40
 minutes, subject to tick availability, authorization, settled delivery jobs,
 active receipt/item holds and the existing Chicago-day wake budget. Newly due
@@ -94,7 +94,7 @@ and one transport attempt. Original jobs retain their existing transport
 limit and first HTTP evidence; they are never reset. Reservations, jobs and
 wake-budget accounting commit together. Lost/failed queue publication remains
 in the existing outbox. Completed/reclaimed/expired batches, terminal ACKs and
-active claims do not get recovery notifications. A completion/claim appearing
+claimed batches do not get recovery notifications, even after lease expiry. A completion/claim appearing
 before a recovery worker sends fences that send; an already in-flight HTTP
 request cannot be undone. Receiver claim/task dedupe and existing-run
 reconciliation still matter. A new notification is never permission to repeat
@@ -136,8 +136,7 @@ with a redirect instead of a second, independent fence:
 in a batch that was never acknowledged; nothing more will come). A batch can be neither claimed
 nor completed while one of its items still holds a live claim made before this
 rule existed (`sync_batch_item_busy` with `itemIds`); the batch then stays
-outstanding and replays until that claim completes or its 60-second lease
-lapses, and is never acknowledged with an item left uncovered. Items re-sent
+outstanding for explicit reconciliation, even after lease expiry. Items re-sent
 under their own message ID after a rollback are claimed directly, like any v1
 message. Messages sent while the flag is unset carry no SYNC metadata and are
 claimed exactly as before. SYNC items queued or batched while the flag was set
@@ -188,7 +187,7 @@ handled through that batch, and a queued one is re-sent on the next run
    originals stay uncompleted even when the receiver reports handling them
    before expiry. Attached batches
    you held but did not name are released at completion and stay outstanding,
-   so they are replayed and can be claimed directly. The completion creates
+   so reconcile their original items before claiming directly. The completion creates
    the claimed message's own ACK and, for each named batch, a separate ACK
    correlated to that batch (listed in `syncBatchAcks`); its items get no ACK
    of their own. A batch whose own authority was withdrawn (policy rotation,
@@ -198,13 +197,13 @@ handled through that batch, and a queued one is re-sent on the next run
    data and completing it creates nothing.
 5. **Recovery.** Use `bridge_inbox_read` for explicit recovery. It can
    collect queued data early. Never poll or read on every turn. It returns
-   outstanding batches, including ones whose earlier response was lost. Apply
+   unclaimed batches, including ones whose earlier read response was lost. Apply
    the same read/claim/handle/complete order to each batch's `messageId`; stop
    quietly if already completed or held elsewhere. A direct completion may
    omit `syncBatchIds` (the batch itself is implicit), but must report any
    required expiry-crossing dispositions. Ordinary automatic recovery uses
    native events and does not need this tool. After 12 hours unacknowledged,
-   the reclaim path requeues remaining still-live items as `late` data and
+   the reclaim path requeues unclaimed live items as `late` data and
    ends expired ones as `expired` (no ACK, receipt or disposition); it never
    revives an expired original receipt or erases prior live presentation.
 6. Treat items with the same `subject` as updates: the newest wins. `late`
@@ -299,7 +298,7 @@ end within a new batch's 12 h life is never batched: it ends as expired. A
 carrier whose attached batch already lost an item (state left by an earlier
 version) is still read and completed; that batch is not presented or held with
 it. Reconciliation detaches the damaged batch, retires its claim and
-requeues live survivors with their original wait. Archived terminal copies
+requeues unclaimed live survivors with their original wait. Archived terminal copies
 occupy no live slots. There are at most 100 live source messages plus their ACKs and 1000
 source IDs and their ACKs in replay state. Aggregate database state is capped at
 4MiB. Capacity exhaustion rejects new writes instead of silently discarding work

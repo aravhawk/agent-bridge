@@ -1,3 +1,4 @@
+import { directWork, held } from './reconciliation.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
@@ -96,6 +97,10 @@ export class DeliveryWorker {
           message.envelope.to !== job.recipient || !message.jobIds.includes(jobId)) {
         job.state = 'dead'; job.lastError = 'message_authorization_inactive'; return null;
       }
+      if (held(state, message)) {
+        job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
+      }
+      if (directWork(message)) job.beforeDispatch = true;
       job.state = 'leased'; job.leaseId = randomUUID(); job.leaseUntil = now + this.leaseMs; job.attempts++;
       return { job, subscription: sub };
     });
@@ -124,6 +129,13 @@ export class DeliveryWorker {
               message!.envelope.to !== activeJob!.recipient || !message!.jobIds.includes(jobId) ||
               (subscription && (activeJob!.recipient !== activeSub?.recipient ||
                 !subscriptionAccessAllowed(state, activeSub, this.policyId, this.clock())))) return null;
+          if (held(state, message)) return null;
+          // Commit before handing data to either transport. Even a crash
+          // before the result transaction must fence a reclaimed lease.
+          if (activeJob!.beforeDispatch) {
+            message.reconciliation = 'urgent';
+            delete activeJob!.beforeDispatch;
+          }
           return { subscription: activeSub, resourceDenials: state.resourceDenials, message };
         });
         if (!current) code = subscription ? 'subscription_inactive' : 'message_authorization_inactive';
@@ -180,7 +192,7 @@ export class DeliveryWorker {
           !subscriptionAccessAllowed(state, sub, this.policyId, this.clock()))) { accepted = false; retry = false; code = 'subscription_inactive'; }
       const message = state.messages[job.messageId];
       if (this.clock() >= this.deliveryUntil || !this.messageAllowed(state, message, this.clock()) ||
-          (activeJob.syncRecoveryGeneration !== undefined && !syncReceiptRecoveryAllowed(state, message, this.clock())) ||
+          (activeJob.syncRecoveryGeneration !== undefined && !activeJob.urgentRecovery && !syncReceiptRecoveryAllowed(state, message, this.clock())) ||
           message.envelope.to !== activeJob.recipient || !message.jobIds.includes(jobId) || this.outOfScope(state, activeJob)) {
         accepted = false; retry = false; code = 'message_authorization_inactive';
       }
@@ -193,17 +205,14 @@ export class DeliveryWorker {
           status, error: transportOutcome.error || (status === null ? code : status >= 200 && status < 300 ? null
             : transient(status) ? 'transient_http' : 'permanent_http'), terminal: transportOutcome.terminal === true };
       }
+      // Neither an HTTP status nor a transport error proves non-execution.
+      // No native adapter currently provides a verified rejection contract.
+      if (message?.reconciliation === 'urgent') retry = false;
       activeJob.state = accepted ? 'accepted' : retry && activeJob.attempts < this.attemptLimit(activeJob) ? 'pending' : 'dead';
       activeJob.lastError = code; activeJob.lastStatus = status;
       activeJob.dueAt = completedAt + backoff(activeJob.attempts);
       activeJob.leaseId = null; activeJob.leaseUntil = null;
-      if (accepted) {
-        activeJob.acceptedAt = completedAt;
-        // A delayed callback can itself deliver the original job. Its replay
-        // must not immediately send another generation before an ACK can arrive.
-        const urgent = state.senderOutbox?.[job.messageId]?.urgent;
-        if (urgent) urgent.nextAt = Math.max(urgent.nextAt, completedAt + URGENT_RETRY_MS);
-      }
+      if (accepted) activeJob.acceptedAt = completedAt;
       return true;
     });
     return { attempted: true, committed: saved, transportAccepted: saved && accepted, status,
