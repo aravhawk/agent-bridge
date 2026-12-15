@@ -21,6 +21,7 @@ import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions, Response as MFResponse } from 'miniflare';
 import { createAccessVerifier, authorizationPolicyId, SCOPES } from '../src/policy.ts';
 import { resourceFor } from '../src/resource.ts';
+import { ISSUER as issuer } from './fixtures/provider.ts';
 import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
 import { createEffectHandler } from '../cloudflare/effects.ts';
 import { QSTASH_TICK_BODY } from '../src/qstash.ts';
@@ -41,7 +42,7 @@ const BASELINE_SHA256 = 'de54023ad676e0859a202ca36e61688d50db538b2b9d818ae670c6f
 const baseline = process.env.BRIDGE_BASELINE_DIR;
 const HOUR = 3600000, MINUTE = 60000;
 const gatewayKey = '1'.repeat(64), migrationKey = '2'.repeat(64), effectKey = '3'.repeat(64), storageKey = randomBytes(32);
-const environment = { BRIDGE_SUBSCRIPTION_STORAGE_KEY: storageKey.toString('base64'), BRIDGE_OAUTH_ISSUER: 'https://identity.jarvis-friday-bridge.aravhawk.com',
+const environment = { BRIDGE_SUBSCRIPTION_STORAGE_KEY: storageKey.toString('base64'), BRIDGE_OAUTH_ISSUER: issuer,
   BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_DELIVERY_ENABLED: 'true', BRIDGE_SUBSCRIPTIONS_ENABLED: 'true',
   FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/events', FRIDAY_WEBHOOK_KEY: 'fixture-webhook-key', FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
   FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox', BRIDGE_RECEIVER_POLICY: 'inbox-v1', BRIDGE_WAKE_SYNC_RECIPIENTS: 'jarvis,friday',
@@ -89,7 +90,7 @@ test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Ob
 
   // Synthetic identities.
   const { publicKey, privateKey } = await generateKeyPair('RS256'); const jwk = await exportJWK(publicKey); jwk.kid = 'synthetic'; jwk.alg = 'RS256';
-  const issuer = environment.BRIDGE_OAUTH_ISSUER, N = Date.now(), tokens: Record<string, string> = {}, real: Record<string, VerifiedPrincipal> = {};
+  const N = Date.now(), tokens: Record<string, string> = {}, real: Record<string, VerifiedPrincipal> = {};
   for (const role of ['jarvis', 'friday']) {
     tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') }).setProtectedHeader({ alg: 'RS256', kid: 'synthetic' })
       .setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(N / 1000) + 86400).sign(privateKey);
@@ -556,7 +557,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   const at = (f: string) => import(join(baseline!, 'src', f + '.ts'));
   const Old = { bridge: await at('bridge'), policy: await at('policy'), events: await at('events'), webhook: await at('webhook'), worker: await at('worker') };
   const { publicKey, privateKey } = await generateKeyPair('RS256'); const jwk = await exportJWK(publicKey); jwk.kid = 'synthetic'; jwk.alg = 'RS256';
-  const issuer = environment.BRIDGE_OAUTH_ISSUER, N = Date.now(), tokens: Record<string, string> = {}, keys: Record<string, string> = {};
+  const N = Date.now(), tokens: Record<string, string> = {}, keys: Record<string, string> = {};
   for (const role of ['jarvis', 'friday']) {
     tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') }).setProtectedHeader({ alg: 'RS256', kid: 'synthetic' })
       .setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(N / 1000) + 3 * 86400).sign(privateKey);
