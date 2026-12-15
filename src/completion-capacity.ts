@@ -66,7 +66,12 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
     if (m.syncBatch) {
       const b = m.syncBatch;
       if (b.ackedAt || b.reclaimedAt) continue;
-      if (b.offeredAt === undefined) reserve += 512 + 192 * b.itemIds.length;
+      if (b.offeredAt === undefined) reserve += 384 + 128 * b.itemIds.length;
+      // A fallback can offer and claim without protecting retention. A
+      // later read on the candidate writes one deadline per item plus the
+      // carrier, even for an existing lease in the claims-only budget.
+      if (!b.rollbackRetention && b.itemIds.some(key => state.senderOutbox?.[key]))
+        reserve += 128 + 64 * b.itemIds.length;
       const unclaimed = claim && !b.itemIds.some(key => state.messages[key]?.reconciliation);
       if (unclaimed) {
         reserve += retries(e.to, b.recovery?.generation);
@@ -83,7 +88,10 @@ export function completionReserve(state: BridgeState, claimsOnly = false): numbe
           const remaining = Math.max(0, 1 - lapsesOf(original.sync));
           const budget = cuts(remaining) * carrier;
           if (!groups.has(remaining)) { groups.add(remaining); reserve += budget; }
-          reserve += native + (remaining + 1) * REQUEUE + 384 + Math.ceil(budget / MAX_SYNC_ITEMS);
+          // Requeue preserves nativeFailed. Like the pending queue below,
+          // never charge a second native dispatch for these originals.
+          if (!original.sync.nativeFailed) reserve += native;
+          reserve += (remaining + 1) * REQUEUE + 384 + Math.ceil(budget / MAX_SYNC_ITEMS);
         }
       }
       reserve += completion + BATCH + (unclaimed ? CLAIM : 0) +

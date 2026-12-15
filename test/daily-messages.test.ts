@@ -25,7 +25,7 @@ import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 import { sqlite } from './fixtures/sqlite.ts';
 import { MAX_STATE_BYTES, serialize, keyIdentity } from '../cloudflare/sqlite-store.ts';
 import { completionReserve, expandOutbox } from '../src/completion-capacity.ts';
-import { cutBatch } from '../src/sync.ts';
+import { cutBatch, reconcileSync } from '../src/sync.ts';
 
 type SendArgs = Parameters<QueueClient['send']>;
 type Consumer = (payload: unknown, metadata: object) => Promise<unknown>;
@@ -427,8 +427,10 @@ test('future-skew completion caps ACK lifetime while preserving the receiver JWT
   assert.equal((await complete(f.bridge, jarvis, ack.id, ackClaim.claimId)).ackMessageId, null);
 });
 
-async function durableFixture() {
+async function durableFixture(subscriptions = 1) {
   const f = await readyFixture(), { db, store } = sqlite();
+  for (let i = 1; i < subscriptions; i++) await f.events.subscribe(jarvis, {
+    ...f.subscription, delivery: { ...f.subscription.delivery, url: f.subscription.delivery.url + '/' + i } });
   store.seedForTest(f.store.snapshot(), 1, keyIdentity(randomBytes(32)));
   const clock = f.clock, policies = { jarvis: policy, friday: policy };
   const bridge = new Bridge({ store, clock, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'], messagePolicyIds: policies });
@@ -716,6 +718,43 @@ test('100 live digests survive expiry and requeue at the limit, including legacy
   assert.ok(!end.receipts[original!.envelope.id]);
 });
 
+for (const separate of [true, false]) test('failed native digests fit at capacity with ' +
+  (separate ? 'separate requeue and batch cut' : 'atomic requeue and batch cut'), async t => {
+  const z = await durableFixture(separate ? 1 : 5); t.after(() => z.db.close());
+  const from = separate ? 'jarvis' : 'friday';
+  const ids: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    const item = z.message(from, { class: 'digest', text: 'digest ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(separate ? jarvis : friday, item);
+    ids.push(item.id);
+  }
+  z.bridge.wakeSync = () => [];
+  const native = await z.bridge.flushSync();
+  assert.deepEqual([...native.dispatch].sort(), [...ids].sort());
+  await z.bridge.markSyncDispatched(ids);
+  await z.store.transaction(s => {
+    // The jobs failed before transport, so no receiver could have acted.
+    assert.equal(s.messages[ids[0]!]!.jobIds.length, separate ? 1 : 5);
+    for (const id of ids) for (const key of s.messages[id]!.jobIds) s.jobs[key]!.state = 'dead';
+    if (separate) reconcileSync(s, 'friday', { jarvis: policy, friday: policy }, z.clock());
+  });
+  await z.fill();
+  const [batch] = (await z.bridge.flushSync()).dispatch;
+  assert.ok(batch);
+  const cut = z.snap();
+  assert.deepEqual([...cut.messages[batch]!.syncBatch!.itemIds].sort(), [...ids].sort());
+  assert.ok(ids.every(id => cut.messages[id]!.sync!.nativeFailed && !cut.receipts[id]));
+  await z.fill();
+  z.advance(12 * 3600000 + 1);
+  const [next] = (await z.bridge.flushSync()).dispatch;
+  const end = z.snap(), replacement = end.messages[ids[0]!]!.sync!.batchId!;
+  assert.ok(next && replacement && replacement !== batch);
+  assert.deepEqual([...end.messages[replacement]!.syncBatch!.itemIds].sort(), [...ids].sort());
+  assert.ok(ids.every(id => end.messages[id]!.sync!.nativeFailed && !end.receipts[id] && end.senderOutbox?.[id]));
+  assert.equal(z.hits.length, 0);
+});
+
 test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cannot take every slot', async t => {
   for (const native of [true, false]) {
     const z = await durableFixture(); t.after(() => z.db.close());
@@ -764,6 +803,34 @@ test('legacy space debt rejects new prearms and protects prior claims during oth
   assert.ok(result.ackMessageId);
   assert.equal((await complete(bridge, friday, a.messageId, c.claimId)).ackMessageId, result.ackMessageId);
   assert.equal(await store.transaction(s => s.jobs[b.jobIds[0]!]!.state), 'pending');
+});
+
+test('a fallback offer and claim keep room for retention even in legacy storage debt', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const item = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, item);
+  const messageId = (await z.flush())!.envelope.id;
+  await z.bridge.read(friday, { messageId });
+  const claim = await z.bridge.claim(friday, { messageId });
+  const seeded = z.snap(), batch = seeded.messages[messageId]!.syncBatch!;
+  assert.ok(batch.offeredAt && batch.presentedAt);
+  // Restore the pre-protection deadlines, as on a fallback-cut carrier.
+  for (const [id, until] of Object.entries(batch.rollbackRetention!)) seeded.messages[id]!.retainUntil = until;
+  delete batch.rollbackRetention;
+  seeded.padding = '';
+  const compact = structuredClone(seeded);
+  Object.assign(compact.senderOutbox![item.id]!, { envelope: undefined, envelopeRef: item.id });
+  seeded.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(compact)) - completionReserve(seeded, true));
+  assert.ok(Buffer.byteLength(serialize(seeded)) + completionReserve(seeded) > MAX_STATE_BYTES);
+  const { db, store } = sqlite(); t.after(() => db.close());
+  store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
+  const bridge = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  await bridge.read(friday, { messageId });
+  const held = await store.transaction(s => s.messages[messageId]!.syncBatch!.rollbackRetention);
+  assert.deepEqual(Object.keys(held!).sort(), [item.id, messageId].sort());
+  const done = await complete(bridge, friday, messageId, claim.claimId);
+  assert.ok(done.ackMessageId);
+  assert.equal((await complete(bridge, friday, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
 });
 
 test('slot counts distinguish live batch item leases from expired reconciliation holds', async t => {

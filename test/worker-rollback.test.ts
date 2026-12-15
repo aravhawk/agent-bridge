@@ -536,7 +536,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), 'ee4a1acfc4cefea85b5c06a104ccaf600821cd5ab0eb0bbc4a0dce86b42d05fe');
+  if (guarded) assert.equal(sha256(guarded), 'dfa7b205af12310449a4fe4b0062f22c8b5e8509c1cf8b60a2a9d74c49fc769a');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -981,7 +981,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   // All swaps reopen one persisted Durable Object. Never import a clean
   // snapshot across a release/rollback boundary.
-  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery') => {
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread') => {
     reset();
     let dir = await mkdtemp(join(tmpdir(), 'bridge-capacity-'));
     const swap = async (script: string, ms: number) => {
@@ -1162,6 +1162,23 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     assert.ok(c.claimId, c.error);
     const items: Out[] = read.syncBatches.flatMap((b: Out) => b.items);
     assert.equal(items.length, 100); assert.ok(items.every(i => !i.expired));
+    if (mode === 'reread') {
+      // The fallback offers and claims without writing rollbackRetention.
+      // Fill the remaining unreserved bytes on that version, then reopen
+      // the same SQLite file on the candidate while the lease is live.
+      const claimed = await state(), b = claimed.messages[messageId]!.syncBatch!;
+      assert.ok(b.offeredAt && b.presentedAt && !b.rollbackRetention);
+      dir = await mkdtemp(join(tmpdir(), 'bridge-claimed-pressure-'));
+      await swap(rollback, boundary);
+      await install(claimed, completionReserve(claimed));
+      await swap(newScript, boundary + 1);
+      const again = await call('friday', 'bridge_read', { messageId });
+      assert.ifError(again.error);
+      const resumed = await state();
+      assert.equal(resumed.receipts[messageId]?.claimId, c.claimId);
+      assert.equal(Object.keys(resumed.messages[messageId]!.syncBatch!.rollbackRetention!).length, 101);
+      assert.ok(!resumed.receipts[messageId]?.ackMessageId);
+    }
     await work(items[0]!.messageId, 'friday');
     const handledAt = iso(now());
     await swap(mode === 'expire' ? rollback : newScript, boundary + 31000);
@@ -1199,7 +1216,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
-      for (const mode of ['recovery', 'pressure', 'legacy', 'expire', 'return', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
+      for (const mode of ['recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);
