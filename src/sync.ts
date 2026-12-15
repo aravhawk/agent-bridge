@@ -260,9 +260,22 @@ const batches = (state: BridgeState, recipient: Role): BatchMessage[] => Object.
 // Whether a stored batch still has every item (see reclaimExpired).
 export const batchIntact = (state: BridgeState, id: string): boolean => !!state.messages[id]?.syncBatch?.itemIds.every(i => state.messages[i]);
 // A claim that holds a batch marks it shown, if a read offered it first.
-export function markShown(batch: StoredMessage | undefined, now: Millis): void {
+export function markShown(batch: StoredMessage | undefined, now: Millis, state?: BridgeState): void {
   const b = batch?.syncBatch;
-  if (b && (b.offeredAt !== undefined || b.presentedAt !== undefined)) b.presentedAt ??= now;
+  if (!batch || !b || !batchOffered(b)) return;
+  b.presentedAt ??= now;
+  if (state) protectBatch(state, batch);
+}
+function protectBatch(state: BridgeState, batch: StoredMessage): void {
+  const b = batch.syncBatch!;
+  // Protect against the older Worker's cleanup. It copies the batch
+  // deadline to the ACK but cannot settle a new sender outbox. All versions
+  // honor retainUntil. Bound the window by the earliest existing SYNC hold.
+  if (b.rollbackRetention || !batchIntact(state, batch.envelope.id) || !b.itemIds.some(id => state.senderOutbox?.[id])) return;
+  const group = [batch, ...b.itemIds.map(id => state.messages[id]!)];
+  const until = Math.min(...group.map(m => m.storedAt + SYNC_HOLD_MS));
+  b.rollbackRetention = Object.fromEntries(group.map(m => [m.envelope.id, m.retainUntil!]));
+  for (const m of group) retainAtLeast(m, until);
 }
 export const batchOffered = (b: SyncBatch | undefined): boolean => b?.offeredAt !== undefined || b?.presentedAt !== undefined;
 // Durable admission order. Every SYNC item and every subjected WAKE admitted
@@ -323,7 +336,7 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
   queue.pending[slot] = item.envelope.id;
   const presented = livePresentation(state, item.envelope.id, Date.parse(item.envelope.expiresAt as string));
   // Preserve the original queue time through regrouping.
-  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.lane ? item.sync!.queuedAt ?? now : now,
+  item.sync = { state: 'pending', key, ...(slot !== key ? { slot } : {}), queuedAt: item.sync!.queuedAt ?? item.storedAt,
     ...(presented !== undefined ? { livePresentedAt: presented } : {}),
     redeliveries: (item.sync!.redeliveries || 0) + 1, ...(item.sync!.nativeFailed ? { nativeFailed: true } : {}),
     ...(ambiguous || item.sync!.orderUnknown ? { orderUnknown: true } : {}), ...(represented > 1 ? { repeatCount: represented } : {}),
@@ -554,6 +567,7 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
     delete message.sync!.slot;
     retainAtLeast(message, now + CONTENT_RETENTION_MS); // See retainMessages.
   }
+  protectBatch(state, state.messages[id]);
   return state.messages[id] as BatchMessage;
 }
 // Full live item data and expired-item identities. Expired text/attachments
@@ -571,6 +585,8 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
   // A read only offers the batch: it is shown (presentedAt) once a claim holds
   // it, so a read whose response is lost leaves it on the redelivery paths.
   b.offeredAt = now;
+  const claim = state.receipts[batchId];
+  if (claim?.state === 'claimed' && (claim.leaseUntil ?? 0) > now) markShown(batch, now, state);
   return { messageId: batchId, reason: b.reason, createdAt: new Date(b.createdAt).toISOString(), acknowledged: !!b.ackedAt,
     ...(b.outcome ? { outcome: structuredClone(b.outcome) } : {}),
     items: b.itemIds.map(id => {
@@ -760,7 +776,7 @@ export function flushDue(state: BridgeState, now: Millis,
     }
     // A delayed scheduled tick still closes the previous window. Preserve
     // the catch-up path for ended items and repairs at a missed deadline.
-    const catchingUp = ended || live.some(m => Date.parse(m.envelope.expiresAt as string) <= now);
+    const catchingUp = ended || live.some(m => Date.parse(m.envelope.expiresAt as string) <= nextRun + SCHEDULER_SLACK_MS);
     const before = reason === 'scheduled' && !catchingUp ? boundary : Infinity;
     live = live.filter(m => (m.sync?.queuedAt ?? m.storedAt) < before);
     let batch = live.length ? cutBatch(state, recipient, now, { reason: 'flush', policyIds, deliver: true, before }) : null;

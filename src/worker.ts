@@ -3,6 +3,7 @@ import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
 import { signedHeaders } from './webhook.ts';
 import { EVENTS_PEER, PEER_IDS, peerCode } from './config.ts';
+import { URGENT_RETRY_MS } from './outbox.ts';
 import { syncReceiptRecoveryAllowed } from './sync.ts';
 import type { DenialView } from './access.ts';
 import type { Protector, TransportRequest } from './webhook.ts';
@@ -85,6 +86,9 @@ export class DeliveryWorker {
         job.state = 'dead'; job.lastError = 'subscription_inactive'; return null;
       }
       const message = state.messages[job.messageId];
+      if (state.receipts[job.messageId]?.state === 'complete' && message?.envelope.kind !== 'ack' && message?.retainUntil && !job.maxAttempts) {
+        job.state = 'dead'; job.lastError = 'receipt_complete'; return null;
+      }
       if (job.syncRecoveryGeneration !== undefined && !syncReceiptRecoveryAllowed(state, message, this.clock())) {
         job.state = 'dead'; job.lastError = 'sync_batch_receipt_inactive'; return null;
       }
@@ -193,7 +197,13 @@ export class DeliveryWorker {
       activeJob.lastError = code; activeJob.lastStatus = status;
       activeJob.dueAt = completedAt + backoff(activeJob.attempts);
       activeJob.leaseId = null; activeJob.leaseUntil = null;
-      if (accepted) activeJob.acceptedAt = completedAt;
+      if (accepted) {
+        activeJob.acceptedAt = completedAt;
+        // A delayed callback can itself deliver the original job. Its replay
+        // must not immediately send another generation before an ACK can arrive.
+        const urgent = state.senderOutbox?.[job.messageId]?.urgent;
+        if (urgent) urgent.nextAt = Math.max(urgent.nextAt, completedAt + URGENT_RETRY_MS);
+      }
       return true;
     });
     return { attempted: true, committed: saved, transportAccepted: saved && accepted, status,
@@ -242,7 +252,8 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
     // Receipt-recovery jobs were already reserved with their conservative
     // backoff; a lost initial enqueue must not add the ordinary grace again.
     const due = Object.values(state.jobs).filter(job => (job.state === 'pending' &&
-      job.dueAt <= now - (job.syncRecoveryGeneration !== undefined ? 0 : pendingGraceMs)) ||
+      job.dueAt <= now - (job.syncRecoveryGeneration !== undefined ? 0 :
+        state.senderOutbox?.[job.messageId]?.urgent ? Math.min(URGENT_RETRY_MS, pendingGraceMs) : pendingGraceMs)) ||
       (job.state === 'leased' && (job.leaseUntil as Millis) <= now));
     due.sort((a, b) => (a.reofferedAt ?? 0) - (b.reofferedAt ?? 0) || jobPriority(state, a) - jobPriority(state, b) ||
       a.dueAt - b.dueAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));

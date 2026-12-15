@@ -127,6 +127,21 @@ export function retainAtLeast(m: StoredMessage, until: Millis): void {
 }
 export function retainMessages(state: BridgeState, now: Millis): void {
   settleOutbox(state); // Includes ACKs committed by a previous Worker.
+  // Restore normal cleanup after a claim or on return from rollback, after
+  // reading any matching ACK. No hold can extend delivery authorization.
+  for (const m of Object.values(state.messages)) {
+    const saved = m.syncBatch?.rollbackRetention;
+    if (!saved) continue;
+    const r = state.receipts[m.envelope.id];
+    if (r?.state !== 'complete' && !m.syncBatch?.reclaimedAt && Date.parse(m.envelope.expiresAt as string) > now) continue;
+    for (const [id, until] of Object.entries(saved)) if (state.messages[id]) state.messages[id].retainUntil = until;
+    if (r?.ackMessageId && state.messages[r.ackMessageId]) state.messages[r.ackMessageId]!.retainUntil = m.retainUntil;
+    delete m.syncBatch!.rollbackRetention;
+  }
+  for (const [id, entry] of Object.entries(state.senderOutbox ?? {})) {
+    const m = state.messages[id];
+    if (m && entry.urgent && m.authorization.expiresAt <= now) m.retainUntil = entry.urgent.retainUntil;
+  }
   // A stored batch does not outlive its items, whatever state they end in
   // (within the hold); batches cut by an earlier version are healed here.
   for (const batch of Object.values(state.messages)) for (const id of batch.syncBatch?.itemIds ?? []) {
@@ -136,6 +151,12 @@ export function retainMessages(state: BridgeState, now: Millis): void {
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {
+      const pending = state.senderOutbox?.[id];
+      if (pending) {
+        (state.senderArchive ||= {})[id] = { envelope: pending.envelope, hash: pending.hash,
+          ...(m.sync?.supersededBy ? { supersededBy: m.sync.supersededBy } : {}) };
+        delete state.senderOutbox![id];
+      }
       for (const jobId of m.jobIds) delete state.jobs[jobId];
       delete state.receipts[id]; delete state.messages[id];
     }
@@ -145,8 +166,7 @@ export function retainMessages(state: BridgeState, now: Millis): void {
   }
 }
 export function checkMessageCapacity(state: BridgeState): void {
-  if (Object.keys(state.senderOutbox ?? {}).length >= 100 ||
-      Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
+  if (Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
       Object.values(state.messageIds || {}).filter(m => m.kind !== 'ack').length >= 1000) fail('message_capacity_reached', 429);
 }
 export function reserveMessage(state: BridgeState, envelope: Envelope, hash: string, now: Millis): Millis | undefined {

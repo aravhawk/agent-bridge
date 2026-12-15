@@ -8,20 +8,46 @@ export const URGENT_RETRY_MS = 60_000;
 // transport acceptance nor a lease is a receipt. The correlated ACK and the
 // receipt are committed in the same transaction, even for quiet ACKs.
 export function confirmed(state: BridgeState, id: string): boolean {
+  if (state.messageIds?.[id]?.confirmation) return true;
   const r = state.receipts[id];
   if (r?.state !== 'complete') return false;
   const ackId = r.batchAckMessageId ?? r.ackMessageId;
   if (!ackId) return false;
-  if (r.confirmedAckId === ackId) return true;
   const ack = state.messages[ackId];
   return !!ack && ack.envelope.kind === 'ack' && ack.envelope.correlationId === (r.viaBatch ?? id) &&
     (!r.viaBatch || !!ack.syncBatchOutcome?.items.some(i => i.messageId === id && i.disposition === 'handled'));
 }
 export function settleOutbox(state: BridgeState): void {
+  // Also preserve verified confirmations from pre-outbox Workers before
+  // the batch ACK ages out earlier than a longer-lived digest item.
+  for (const [id, r] of Object.entries(state.receipts)) {
+    const entry = state.messageIds?.[id], m = state.messages[id];
+    if (!entry || entry.confirmation || !m || state.senderOutbox?.[id] || !confirmed(state, id)) continue;
+    entry.confirmation = { sender: m.envelope.from, ackId: (r.batchAckMessageId ?? r.ackMessageId)!,
+      batch: !!r.batchAckMessageId, at: r.completedAt! };
+  }
   for (const id of Object.keys(state.senderOutbox ?? {})) {
-    if (!confirmed(state, id)) continue;
-    const receipt = state.receipts[id]!;
-    receipt.confirmedAckId = (receipt.batchAckMessageId ?? receipt.ackMessageId)!;
+    const pending = state.senderOutbox![id]!, entry = state.messageIds?.[id];
+    if (!entry || entry.hash !== pending.hash) continue;
+    const receipt = state.receipts[id], batchId = state.messages[id]?.sync?.batchId;
+    const batch = batchId && state.receipts[batchId];
+    // A receiver can explicitly report handling before expiry while the
+    // matching batch ACK commits just after expiry. Keep that sender proof
+    // separate from v1, where the expired item cannot acquire a new receipt.
+    const late = batch && batch.state === 'complete' && batch.ackMessageId && state.messages[batch.ackMessageId];
+    const reported = late && late.envelope.kind === 'ack' && late.envelope.correlationId === batchId &&
+      late.syncBatchOutcome?.items.some(i => i.messageId === id && i.disposition === 'handled' && i.handledAt);
+    if (reported && batch && batch.ackMessageId) {
+      entry.confirmation = { sender: pending.envelope.from, ackId: batch.ackMessageId, batch: true, at: batch.completedAt! };
+    } else if (receipt && confirmed(state, id)) {
+      entry.confirmation = { sender: pending.envelope.from, ackId: (receipt.batchAckMessageId ?? receipt.ackMessageId)!,
+        batch: !!receipt.batchAckMessageId, at: receipt.completedAt! };
+    } else continue;
+    if (pending.urgent) {
+      const source = state.messages[id], ack = state.messages[entry.confirmation.ackId];
+      if (source) source.retainUntil = pending.urgent.retainUntil;
+      if (ack) ack.retainUntil = pending.urgent.retainUntil;
+    }
     delete state.senderOutbox![id];
   }
 }
@@ -51,6 +77,6 @@ export function retryUrgent(state: BridgeState, id: string, now: Millis, policyI
     delete state.jobs[key]; return false;
   });
   m.jobIds.push(...jobs);
-  entry.urgent = { generation, nextAt: now + URGENT_RETRY_MS };
+  entry.urgent = { ...entry.urgent, generation, nextAt: now + URGENT_RETRY_MS };
   return true;
 }

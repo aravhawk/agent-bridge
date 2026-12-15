@@ -156,6 +156,8 @@ export interface SyncBatch {
   presentedAt?: Millis;
   /** Latest read that returned the full items; a claim needs it (or presentedAt). */
   offeredAt?: Millis;
+  /** Original retention deadlines while an outstanding batch can straddle a rollback. */
+  rollbackRetention?: Record<string, Millis>;
   ackedAt?: Millis;
   reclaimedAt?: Millis;
   rehomedTo?: string;
@@ -182,7 +184,11 @@ export interface StoredMessage {
   /** Durable admission sequence (sync.ts stampAdmission). */
   syncSeq?: number;
 }
-export interface MessageIdEntry { hash: string; kind: string; until: Millis }
+export interface MessageIdEntry {
+  hash: string; kind: string; until: Millis;
+  /** Sender-only evidence survives envelope cleanup until replay retention ends. */
+  confirmation?: { sender: Role; ackId: string; batch: boolean; at: Millis };
+}
 
 // --- Receipts and jobs ---------------------------------------------------------
 export interface Receipt {
@@ -195,8 +201,6 @@ export interface Receipt {
   completedAt?: Millis;
   ackMessageId?: string | null;
   batchAckMessageId?: string | null;
-  /** Matching ACK validated before the ACK envelope aged out. */
-  confirmedAckId?: string;
   hostedEventId?: unknown;
   hostedTurnId?: unknown;
   evidenceStatus?: string;
@@ -354,7 +358,9 @@ export interface BridgeState {
   receipts: Record<string, Receipt>;
   messageIds?: Record<string, MessageIdEntry>;
   /** Durable sender copy until correlated ACK. Never grants receiver access. */
-  senderOutbox?: Record<string, { envelope: DailyEnvelope; hash: string; urgent?: { generation: number; nextAt: Millis } }>;
+  senderOutbox?: Record<string, { envelope: DailyEnvelope; hash: string; urgent?: { generation: number; nextAt: Millis; retainUntil: Millis } }>;
+  /** Unconfirmed terminal copies do not occupy live delivery slots. */
+  senderArchive?: Record<string, { envelope: DailyEnvelope; hash: string; supersededBy?: string }>;
   messagePreparations?: Record<string, { hash: string; until: Millis }>;
   probeAdmissions?: Record<Role, Millis[]>;
   resourceDenials?: Record<string, ResourceDenial>;

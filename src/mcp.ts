@@ -268,6 +268,10 @@ export function createMcpHandler({ enabled = false, verify, bridge, events, sche
           }
           // Each offered tool assigned its result above; a handler's jobIds are always a string array.
           const { jobIds = [], ...safe } = output as ToolOutput;
+          if (params.name === 'bridge_message_send' && safe.queued && !safe.duplicate) {
+            safe.deliveryState = 'queued';
+            safe.unacknowledged = true;
+          }
           if (jobIds.length) {
             try { await scheduleJobs(jobIds); safe.scheduling = 'requested'; }
             catch { safe.scheduling = 'not_confirmed'; safe.deliveryScheduled = false; }

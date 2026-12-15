@@ -5,7 +5,7 @@
 //
 // Needs BRIDGE_BASELINE_DIR: a checkout of the live Worker source with its own
 // dependencies and built bundle (CI builds it; see .github/workflows/ci.yml):
-//   git worktree add --detach <dir> 0e2dfb0 && cd <dir> && npm ci --ignore-scripts && node scripts/build-cloudflare.ts
+//   use the pnpm import and hoisted installation in Worker release qualification.
 // Skipped when unset. Legacy history is written by the baseline's own source
 // with a controlled clock; the Workers then run on the real clock.
 import test from 'node:test';
@@ -556,7 +556,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   const issuer = environment.BRIDGE_OAUTH_ISSUER, N = Date.now(), tokens: Record<string, string> = {}, keys: Record<string, string> = {};
   for (const role of ['jarvis', 'friday']) {
     tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') }).setProtectedHeader({ alg: 'RS256', kid: 'synthetic' })
-      .setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(N / 1000) + 86400).sign(privateKey);
+      .setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(N / 1000) + 3 * 86400).sign(privateKey);
     keys[role] = (await createAccessVerifier({ issuer, audience: resourceFor(role), role, subject: 'fixture', keyResolver: () => Promise.resolve(publicKey) })(
       new Request(resourceFor(role), { headers: { authorization: 'Bearer ' + tokens[role] } }))).principalKey;
   }
@@ -590,12 +590,14 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   for (const [id, job] of Object.entries(JSON.parse(source.store.inspect(source.store.status().revision!).document).jobs as Out)) if (job.state === 'pending') await accepted.run(id);
   for (const from of ['jarvis', 'friday']) await send(from, N - 10 * MINUTE, 6);                       // F, still queued
   // ---- Synthetic Vercel side ----
-  const delayed = new Map<string, QueuePayload>();
+  const delayed = new Map<string, { payload: QueuePayload; due: number }>();
   let simulated = 0;
   const now = () => simulated || Date.now();
   const publications: QueuePayload[] = [], notified: { to: string; messageId: string }[] = []; let unexpected = 0;
   const effects = createEffectHandler({ key: effectKey, env: environment, queue: { send: async (_t, payload, options) => {
-      if (options.idempotencyKey.startsWith('urgent:')) delayed.set(options.idempotencyKey, payload);
+      if (options.idempotencyKey.startsWith('urgent:')) {
+        if (!delayed.has(options.idempotencyKey)) delayed.set(options.idempotencyKey, { payload, due: now() + 1000 * options.delaySeconds });
+      }
       else publications.push(payload);
     } },
     transport: async (url, r) => { const body = JSON.parse(r.body); if (url === 'https://callback.example.test/events') {
@@ -658,30 +660,30 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     receiver = ''; replays = 0; handled.clear(); observed.clear(); delayed.clear();
   };
   const handleOne = async (to: string, messageId: string, fault: string) => {
-      if (fault === 'lost transit') return;
-      const read = await call(to, 'bridge_read', { messageId });
-      assert.ifError(read.error);
-      if (read.envelope.kind === 'ack' || fault === 'lost read') return;
-      const claim = await call(to, 'bridge_receipt_claim', { messageId });
-      if (claim.completed) { assert.equal(claim.duplicate, true); return; }
-      assert.ok(claim.claimId, claim.error);
-      if (fault === 'duplicate claim') assert.equal((await call(to, 'bridge_receipt_claim', { messageId })).error, 'receipt_busy');
-      const batches = ((read.syncBatches || []) as Out[]).filter(b => b.messageId === messageId || claim.syncBatchIds?.includes(b.messageId));
-      const syncBatchIds = batches.map(b => b.messageId);
-      if (fault === 'crash' || fault.startsWith('claim rollback')) return; // Lease committed, no work or ACK committed.
-      const items = batches.flatMap(b => b.items.filter((item: Out) => !item.expired && item.text).map((item: Out) => item.messageId));
-      if (!syncBatchIds.includes(messageId)) items.push(messageId);
-      for (const id of items) await work(id, to);
-      if (fault === 'after work' || fault === 'rebatched work') return;
-      for (const id of [messageId, ...syncBatchIds]) observed.add(id);
-      const args = { messageId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, ...(syncBatchIds.length ? { syncBatchIds } : {}) };
-      const done = await call(to, 'bridge_receipt_complete', args);
-      assert.ok(done.ackMessageId, done.error);
-      if (fault === 'duplicate claim' || fault === 'lost complete') {
-        const retry = await call(to, 'bridge_receipt_complete', args);
-        assert.equal(retry.duplicate, true); assert.equal(retry.ackMessageId, done.ackMessageId);
-      }
-      await drain();
+    if (fault === 'lost transit') return;
+    const read = await call(to, 'bridge_read', { messageId });
+    assert.ifError(read.error);
+    if (read.envelope.kind === 'ack' || fault === 'lost read') return;
+    const claim = await call(to, 'bridge_receipt_claim', { messageId });
+    if (claim.completed) { assert.equal(claim.duplicate, true); return; }
+    assert.ok(claim.claimId, claim.error);
+    if (fault === 'duplicate claim') assert.equal((await call(to, 'bridge_receipt_claim', { messageId })).error, 'receipt_busy');
+    const batches = ((read.syncBatches || []) as Out[]).filter(b => b.messageId === messageId || claim.syncBatchIds?.includes(b.messageId));
+    const syncBatchIds = batches.map(b => b.messageId);
+    if (fault === 'crash' || fault.startsWith('claim rollback')) return; // Lease committed, no work or ACK committed.
+    const items = batches.flatMap(b => b.items.filter((item: Out) => !item.expired && item.text).map((item: Out) => item.messageId));
+    if (!syncBatchIds.includes(messageId)) items.push(messageId);
+    for (const id of items) await work(id, to);
+    if (fault === 'after work' || fault === 'rebatched work') return;
+    for (const id of [messageId, ...syncBatchIds]) observed.add(id);
+    const args = { messageId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, ...(syncBatchIds.length ? { syncBatchIds } : {}) };
+    const done = await call(to, 'bridge_receipt_complete', args);
+    assert.ok(done.ackMessageId, done.error);
+    if (fault === 'duplicate claim' || fault === 'lost complete') {
+      const retry = await call(to, 'bridge_receipt_complete', args);
+      assert.equal(retry.duplicate, true); assert.equal(retry.ackMessageId, done.ackMessageId);
+    }
+    await drain();
   };
   const handleWakes = async (fault = '') => {
     while (cursor < notified.length) {
@@ -750,8 +752,11 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     await atTime(boundary - 10 * MINUTE);
     await admin({ operation: 'import', transfer: cleanTransfer });
     await admin({ operation: 'activate', handoff: cleanTransfer.handoff, revision: cleanTransfer.revision });
-    const urgent = fault === 'instant', ids: string[] = [], rebatched = fault === 'rebatched work';
-    if (rebatched || fault === 'after work') {
+    const lostDispatch = fault === 'lost urgent dispatch', lostClaim = fault === 'lost urgent claim';
+    const urgentWork = fault === 'urgent after work', reverse = fault === 'reverse instant';
+    const urgentRollback = fault === 'urgent rollback cleanup';
+    const urgent = urgentRollback || fault === 'instant' || lostClaim || lostDispatch || urgentWork || reverse, ids: string[] = [], rebatched = fault === 'rebatched work';
+    if (rebatched || urgentWork || fault === 'after work') {
       receiver = join(dir, 'receiver.sqlite');
       const handler = sqlite(receiver);
       handler.store.seedForTest(emptyState(), 1, keyIdentity(storageKey));
@@ -763,7 +768,8 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
         const r = await call(i < 5 ? 'jarvis' : 'friday', 'bridge_status', { messageId });
         assert.equal(r.deliveryState, expected, r.error);
         assert.equal(r.unacknowledged, expected !== 'receiver_confirmed');
-        assert.equal(r.receiptCompleted, !r.unacknowledged);
+        if (r.receiptCompleted !== undefined || expected !== 'receiver_confirmed') assert.equal(r.receiptCompleted, !r.unacknowledged);
+        if (expected === 'receiver_confirmed') assert.ok(urgent ? r.ackMessageId : r.batchAckMessageId);
         if (expected === 'expired_unacknowledged') assert.equal(r.needsAttention, true);
       }
     };
@@ -771,10 +777,16 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const id = randomUUID(); ids.push(id);
       const sent = await call(from, 'bridge_message_send', { protocol: MESSAGE_PROTOCOL, id, from, to: peer(from),
         kind: 'message', route: 'inbox', threadId: randomUUID(), text: 'Synthetic ' + id, sentAt: iso(now()),
-        expiresAt: iso(now() + (urgent ? 1 : rebatched ? 16 : 6) * HOUR), class: urgent ? 'wake' : rebatched ? 'digest' : 'sync' });
+        expiresAt: iso(now() + (lostClaim ? 90000 : lostDispatch ? 9 * MINUTE : (urgent ? 1 : rebatched ? 16 : 6) * HOUR)), class: urgent ? 'wake' : rebatched ? 'digest' : 'sync' });
       assert.equal(sent.delivery, urgent ? 'immediate' : 'batched', sent.error);
+      if (version === 'head') assert.deepEqual([sent.deliveryState, sent.unacknowledged], ['queued', true]);
+      if (lostDispatch && ids.length === 1) {
+        // The first queue dispatch and its immediate job offer vanish.
+        publications.length = 0;
+        continue;
+      }
       await drain();
-      assert.equal(notified.length, urgent ? ids.length : 0);
+      assert.equal(notified.length, urgent ? ids.length - Number(lostDispatch) : 0);
       if (urgent) assert.equal(notified.at(-1)!.messageId, id);
     }
     if (fault === 'sender state') await checkSender('queued');
@@ -804,13 +816,38 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
         assert.equal((await call(role, 'bridge_inbox_read', {})).syncBatches.length, 1);
       }
     }
-    if (urgent) {
+    if (urgentRollback) {
+      // A pending direct message also needs to survive original-Worker
+      // cleanup after a successful ACK during rollback.
+      script = oldScript;
+      await atTime(now());
+      await handleWakes();
+      await measure(version + ' ' + fault, ids, version === 'head');
+      await atTime(now() + 25 * HOUR);
+      await tick(randomUUID());
+      if (version === 'head') {
+        script = newScript;
+        await atTime(now() + MINUTE);
+        await checkSender('receiver_confirmed');
+        assert.equal(Object.keys((await state()).senderOutbox ?? {}).length, 0);
+      }
+      return;
+    }
+    const sentAt = now();
+    if (urgentWork) await checkSender('queued');
+    if (urgent && !lostDispatch && !urgentWork) {
+      if (reverse) notified.unshift(...notified.splice(5, 1));
       // Lose only the first response. Handle the other nine immediately.
       const first = notified[cursor++]!;
       assert.equal((await call(first.to, 'bridge_read', { messageId: first.messageId })).envelope.id, first.messageId);
+      if (lostClaim) {
+        await atTime(sentAt + 2000);
+        assert.ok((await call(first.to, 'bridge_receipt_claim', { messageId: first.messageId })).claimId);
+      }
     }
     if (fault === 'sender state') await checkSender('queued'); // Transport accepted.
-    await handleWakes(fault === 'sender state' ? 'crash' : fault);
+    await handleWakes(fault === 'sender state' ? 'crash' : urgentWork ? 'after work' : fault);
+    if (urgentWork) await checkSender('queued');
     if (fault === 'sender state' && version === 'head') {
       await checkSender('queued'); // Claim committed.
       // Fork the identical outstanding state to test expiry without
@@ -828,21 +865,48 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     }
     if (urgent && version === 'head') {
       assert.equal(delayed.size, 10);
-      await atTime(now() + MINUTE);
-      const status = await call('jarvis', 'bridge_status', { messageId: ids[0] });
+      const runDue = async (ms: number) => {
+        await atTime(ms);
+        for (const [key, entry] of delayed) if (entry.due <= now()) {
+          publications.push(entry.payload);
+          delayed.delete(key);
+        }
+        await drain();
+      };
+      await atTime(sentAt + MINUTE);
+      const status = await call(reverse ? 'friday' : 'jarvis', 'bridge_status', { messageId: ids[reverse ? 5 : 0] });
       assert.deepEqual([status.deliveryState, status.needsAttention, status.unacknowledged], ['queued', true, true]);
-      publications.push(...delayed.values()); delayed.clear();
-      await drain();
-      assert.equal(notified.length, 20, '10 original wakes, 9 ACKs and one fast retry without a scheduler tick');
+      await runDue(sentAt + MINUTE);
+      if (lostClaim) {
+        assert.equal(notified.length, 19, 'active lease protects work');
+        assert.ok([...delayed.values()].some(x => x.due === sentAt + 62000));
+        await runDue(sentAt + 62000);
+      }
+      assert.equal(notified.length, lostDispatch ? 19 : 20, 'one fast retry without a scheduler tick');
       await handleWakes();
+      if (urgentWork) await checkSender('receiver_confirmed');
     }
-    await atTime(now() + 6 * MINUTE);
+    await atTime(now() + (lostDispatch ? 11 : 6) * MINUTE);
     await tick(randomUUID()); await handleWakes(fault === 'lost read' ? 'lost complete' : '');
     await tick(randomUUID()); await handleWakes();
     if (fault === 'sender state') await checkSender('receiver_confirmed');
     if (receiver && version === 'head') assert.equal(replays, 10);
     const count = await measure(version + ' ' + fault, ids, version === 'head' && rollback !== oldScript);
     if (rollback === oldScript) assert.equal(count, 5, 'unsafe rollback loses Friday recoveries');
+    if (version === 'head' && rollback === recoveryScript && rollback) {
+      // Force cleanup on the older Worker *before* rolling forward. It
+      // understands retention deadlines but has no sender outbox logic.
+      await atTime(now() + 25 * HOUR);
+      await tick(randomUUID());
+      assert.equal(Object.keys((await state()).senderOutbox ?? {}).length, 10);
+      script = newScript;
+      await atTime(now() + MINUTE);
+      await checkSender('receiver_confirmed');
+      assert.ok(ids.every(id => handled.has(id)));
+      const cleaned = await state();
+      assert.equal(ids.filter(id => !cleaned.messages[id] && cleaned.messageIds?.[id]?.confirmation).length, 10);
+      assert.equal(Object.keys((await state()).senderOutbox ?? {}).length, 0);
+    }
   };
   const template = await mkdtemp(join(tmpdir(), 'bridge-acceptance-template-'));
   try {
@@ -856,7 +920,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (!script) continue;
       await run(label + ' only', [script, script], label === 'head');
       await run(label + ' then live', [script, oldScript], label === 'head');
-      for (const fault of ['lost read', 'crash', 'duplicate claim', 'boundary', 'instant', 'lost transit', 'after work', 'rebatched work', 'sender state']) {
+      for (const fault of ['lost read', 'crash', 'duplicate claim', 'boundary', 'instant', 'reverse instant', 'urgent after work', 'urgent rollback cleanup', 'lost urgent claim', 'lost urgent dispatch', 'lost transit', 'after work', 'rebatched work', 'sender state']) {
         await scenario(script, label, fault);
       }
       await scenario(script, label, 'claim rollback live', oldScript);

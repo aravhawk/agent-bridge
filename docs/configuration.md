@@ -266,8 +266,8 @@ The results are server operation evidence only (`wakeVerified: false`).
 | `BRIDGE_QSTASH_DESTINATION_URL` | The exact public URL the QStash schedule targets, `https://<host>/api/cron` (no port, query or trailing slash). Signed deliveries must name it as their subject; it is never taken from the request. Unset: every signed delivery is refused (`503`). |
 | `CRON_SECRET` | Optional bearer secret (16+ random characters) for any other scheduler: `Authorization: Bearer <secret>` to `/api/cron`. |
 
-Without a configured scheduler, SYNC data only leaves on a WAKE or an inbox
-read, and overdue outbox work is not re-offered.
+Without a configured scheduler, routine delivery requires explicit inbox
+recovery. Urgent queue checks continue without the scheduled backstop.
 
 With the flag unset, sends go directly to the recipient. The sender outbox,
 urgent retry and ACK status work independently of batching. A new daily message
@@ -278,7 +278,8 @@ ACK, or becomes `expired_unacknowledged` on expiry without one. Check
 outstanding urgent send. A delayed queue check retries it every minute while
 authorized, with a scheduler backup. An active claim defers this check.
 The sender copy can outlast ordinary content retention and the replay marker.
-There are 100 outstanding sender slots. Full storage rejects new messages.
+Terminal sender copies move to an archive outside the 100 live slots. They
+still count toward the shared 4 MiB storage limit. Full storage rejects sends.
 Expired, withdrawn and superseded copies require intervention and grant no
 permission to replay their content.
 
@@ -488,7 +489,7 @@ silently dropped: the first run after an outage flushes every pending item
 re-offers every committed but unpublished batch, re-homes stranded batches
 (32 per completion; the overflow waits for the next run, unchanged and
 counted), and re-offers overdue outbox jobs (WAKE, ACK or batch delivery):
-pending more than 10 minutes past due, or with an expired lease, at most 100
+pending more than 10 minutes past due (one minute for urgent messages), or with an expired lease, at most 100
 per run in durable rotation (least recently offered first; within a round
 ACKs, then direct messages, then batches), so every overdue job is offered
 within ceil(n / 100) runs (`outboxRescheduled`, `outboxDeferred`; a failed

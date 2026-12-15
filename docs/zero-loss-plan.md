@@ -67,3 +67,26 @@ must deliver all ten live messages exactly once with no false ACKs.
   recovery build `a35763b92566173cf67b6e6b150cd68e581f88de`, which recovers
   all ten. That build predates urgent retries. It is only qualified here for
   the batch claim case.
+
+## Operating limits
+
+The sender sees `queued`, `receiver_confirmed` or `expired_unacknowledged`.
+The ACK for a batch names the handled items. A receiver that handled an item
+before expiry can report that time after expiry. The sender gets confirmation
+without reopening the expired item. Skipped items never count.
+
+Protect outstanding urgent and batched sends through their six-day hold
+or the earliest hold in the batch. Older Workers honor that deadline. This preserves
+the ACK if the Friday rollback build cleans up after 25 hours. On return,
+settle the outbox before restoring the ordinary cleanup deadlines. Return
+before that hold ends. No retention change extends permission to deliver.
+The sender can inspect a confirmed ID for the seven-day replay period.
+
+Missing authorizations, an exhausted daily wake allowance or a prolonged
+outage can still delay a batch past expiry. The four early checks back off
+from five to forty minutes. Unconfirmed items remain visible, even after
+expiry, withdrawal or replacement by a newer update. When ordinary
+cleanup runs, move terminal copies to a sender archive. They no longer
+occupy the 100 live slots. Keep replacement links for collapsed updates.
+The archive shares the existing 4 MiB store limit. Storage exhaustion rejects
+writes explicitly. This change adds no automatic deletion of unconfirmed data.

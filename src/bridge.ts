@@ -1,5 +1,5 @@
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
-import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
+import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, validateEnvelope, SCOPES } from './policy.ts';
 import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys, wakeCounts } from './events.ts';
@@ -173,7 +173,10 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
   const message = state.messages[envelope.id] = { envelope, hash, storedAt: now, jobIds, authorization: authorization!, ...(retainUntil ? { retainUntil } : {}) };
   if (dailyMessage(envelope) && envelope.kind !== 'ack' && jobOptions?.maxAttempts !== 1) {
     (state.senderOutbox ||= {})[envelope.id] = { envelope, hash,
-      ...(!queued ? { urgent: { generation: 0, nextAt: now + URGENT_RETRY_MS } } : {}) };
+      ...(!queued ? { urgent: { generation: 0, nextAt: now + URGENT_RETRY_MS, retainUntil: retainUntil! } } : {}) };
+    // A rollback Worker copies this deadline to its return ACK. Restore
+    // ordinary cleanup when confirmed or once the authority expires.
+    if (!queued) retainAtLeast(message, now + SYNC_HOLD_MS);
   }
   if (!routing) return { messageId: envelope.id, queued: true, duplicate: false, jobIds };
   const routed = { class: routing.class, ...(routing.promoted ? { promoted: routing.promoted } : {}) };
@@ -226,7 +229,7 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
       deferred.push(id); continue;
     }
     state.receipts[id] = { state: 'claimed', owner: principal.principalKey, claimId, leaseUntil, viaMessage: message.envelope.id };
-    markShown(state.messages[id], now);
+    markShown(state.messages[id], now, state);
     held.push(id);
   }
   return { syncBatchIds: held, syncBatchesHeldElsewhere: heldElsewhere, ...(deferred.length ? { syncBatchesDeferred: deferred } : {}),
@@ -238,7 +241,8 @@ function syncStatus(state: BridgeState, message: StoredMessage) {
   const s = message.sync, b = message.syncBatch;
   // The durable 'delivered' state is the legacy batch ownership fence.
   // Distinguish assignment from receipt in the caller-facing view.
-  const shown = s && confirmed(state, message.envelope.id) ? state.receipts[message.envelope.id]?.completedAt : undefined;
+  const shown = s && confirmed(state, message.envelope.id) ?
+    state.messageIds?.[message.envelope.id]?.confirmation?.at ?? state.receipts[message.envelope.id]?.completedAt : undefined;
   return { ...(s ? { sync: { class: s.lane ?? 'sync', state: s.state === 'delivered' && !shown ? 'batched' : s.state,
     ...(shown ? { via: s.via, deliveredAt: new Date(shown).toISOString() } : {}), ...(s.batchId ? { batchMessageId: s.batchId } : {}),
     ...(s.redeliveries ? { redeliveries: s.redeliveries } : {}), ...(s.supersededBy ? { supersededBy: s.supersededBy } : {}),
@@ -350,7 +354,7 @@ export class Bridge {
       retainMessages(state, this.clock());
       // A missing ID reads the key 'undefined', which never holds a message.
       const id = (input as MessageInput)?.id?.toLowerCase?.() as string;
-      const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id];
+      const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
       const validated = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : this.clock());
       if (prior?.hash !== undefined && prior.hash !== validated.hash) fail('message_id_conflict', 409);
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
@@ -386,7 +390,7 @@ export class Bridge {
     if ((input as MessageInput)?.kind === 'ack') fail('use_receipt_complete_for_ack');
     const now = this.clock(); retainMessages(state, now);
     const id = typeof (input as MessageInput)?.id === 'string' ? ((input as NonNullable<MessageInput>).id as string).toLowerCase() : '';
-    const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id];
+    const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
     const { envelope, hash } = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : now);
     if (prior && prior.hash !== hash) fail('message_id_conflict', 409);
     if (this.canary) { canaryEnvelope(envelope, this.canary); reserveCanary(state, this.canary, principal, hash, !!prior, now); }
@@ -507,7 +511,7 @@ export class Bridge {
       const claimId = randomUUID(), leaseUntil = now + leaseMs;
       state.receipts[params.messageId as string] = { state: 'claimed', owner: principal.principalKey,
         claimId, leaseUntil };
-      markShown(message, now);
+      markShown(message, now, state);
       const batches = claimAttachedBatches(state, message, principal, claimId, leaseUntil, now, this.messagePolicyIds);
       return { claimId, leaseUntil: new Date(leaseUntil).toISOString(), completed: false, ...batches };
     });
@@ -663,10 +667,18 @@ export class Bridge {
       retainMessages(state, this.clock());
       const message = state.messages[params.messageId as string];
       const pending = state.senderOutbox?.[params.messageId as string];
+      const archived = state.senderArchive?.[params.messageId as string];
+      const proof = state.messageIds?.[params.messageId as string]?.confirmation;
       if (!message) {
-        if (pending && pending.envelope.from === principal.role) return {
-          messageId: pending.envelope.id, deliveryState: 'expired_unacknowledged' as const, unacknowledged: true,
-          needsAttention: true, receiptCompleted: false, ackMessageId: null, wakeVerified: false };
+        if (proof?.sender === principal.role) return {
+          messageId: params.messageId as string, deliveryState: 'receiver_confirmed' as const, unacknowledged: false,
+          needsAttention: false, ...(proof.batch ? { batchAckMessageId: proof.ackId } : { ackMessageId: proof.ackId }), wakeVerified: false };
+        const saved = archived ?? pending;
+        if (saved && saved.envelope.from === principal.role) return {
+          messageId: saved.envelope.id, deliveryState: 'expired_unacknowledged' as const, unacknowledged: true,
+          needsAttention: !archived?.supersededBy, receiptCompleted: false, ackMessageId: null, wakeVerified: false,
+          ...(archived?.supersededBy ? { sync: { class: archived.envelope.class === 'digest' ? 'digest' as const : 'sync' as const,
+            state: 'superseded', supersededBy: archived.supersededBy } } : {}) };
         const diagnostic = diagnosticReadStatus(state, principal, params.messageId, this.clock());
         if (diagnostic) return diagnostic;
       }
@@ -676,15 +688,16 @@ export class Bridge {
       const received = confirmed(state, message.envelope.id);
       const deliveryState = received ? 'receiver_confirmed' as const : expired ? 'expired_unacknowledged' as const : 'queued' as const;
       const retry = pending?.urgent;
+      const next = retry && Math.max(retry.nextAt, receipt?.leaseUntil ?? 0);
       const active = retry && messageAccessAllowed(state, message, this.messagePolicyIds, now);
       const canary = canaryReadStatus(state, params.messageId, this.clock());
       return { messageId: params.messageId as string, // Checked by messageId() above.
         ...(dailyMessage(message.envelope) && message.envelope.kind !== 'ack' ? {
           deliveryState, unacknowledged: !received,
-          needsAttention: !received && (expired || !!retry && (!active || retry.generation > 0 || now >= retry.nextAt) ||
+          needsAttention: !received && !message.sync?.supersededBy && (expired || !!retry && (!active || retry.generation > 0 || now >= retry.nextAt) ||
             ['superseded', 'withdrawn'].includes(message.sync?.state ?? '') || message.jobIds.some(id => state.jobs[id]?.state === 'dead')),
-          ...(retry ? { retryCount: retry.generation, ...(active && retry.nextAt < message.authorization.expiresAt ?
-            { nextRetryAt: new Date(retry.nextAt).toISOString() } : {}) } : {}) } : {}),
+          ...(retry ? { retryCount: retry.generation, ...(active && next && next < message.authorization.expiresAt ?
+            { nextRetryAt: new Date(next).toISOString() } : {}) } : {}) } : {}),
         // A message's jobIds name its own stored jobs.
         deliveries: message.jobIds.map(id => ({ eventId: state.jobs[id]!.eventId, state: state.jobs[id]!.state,
           attempts: state.jobs[id]!.attempts, transportAttempts: state.jobs[id]!.transportAttempts ?? null,
@@ -692,7 +705,7 @@ export class Bridge {
           lastStatus: state.jobs[id]!.lastStatus ?? null, lastError: state.jobs[id]!.lastError ?? null })), receiptCompleted: receipt?.state === 'complete',
         ackMessageId: receipt?.ackMessageId || null,
         // A SYNC item has no ACK of its own; its batch's ACK covers it.
-        ...(receipt?.batchAckMessageId ? { batchAckMessageId: receipt.batchAckMessageId } : {}),
+        ...(proof?.batch ? { batchAckMessageId: proof.ackId } : receipt?.batchAckMessageId ? { batchAckMessageId: receipt.batchAckMessageId } : {}),
         evidenceStatus: receipt?.evidenceStatus || 'no_hosted_receipt', wakeVerified: false, ...(canary ? { canary } : {}),
         ...(receipt?.syncBatchOutcomes ? { syncBatchOutcomes: structuredClone(receipt.syncBatchOutcomes) } : {}),
         ...(message.syncBatchOutcome ? { syncBatchOutcome: structuredClone(message.syncBatchOutcome) } : {}),

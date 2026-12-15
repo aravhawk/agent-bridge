@@ -12,7 +12,7 @@ import { createProtector } from '../src/webhook.ts';
 import { NativeEvents, EVENT_NAME, wakeCounts } from '../src/events.ts';
 import { createRuntime } from '../src/runtime.ts';
 import { resourceFor } from '../src/resource.ts';
-import { TOPIC } from '../src/queue.ts';
+import { createQueueAdapter, TOPIC } from '../src/queue.ts';
 import { DeliveryWorker, reofferOverdueJobs } from '../src/worker.ts';
 import { ISSUER } from './fixtures/provider.ts';
 import { classify, wakeSyncRecipients, isFlushBoundary, latestFlushBoundary, nextFlushBoundary, chicagoDate,
@@ -2324,7 +2324,11 @@ for (const disposition of ['handled', 'skipped_expired'] as const) test(`expiry 
   assert.deepEqual(outcome.items, [{ messageId: x.id, disposition, ...(disposition === 'handled' ? { handledAt } : {}) }]);
   assert.equal(f.snapshot().receipts[x.id], undefined);
   await assert.rejects(f.bridge.claim(friday, { messageId: x.id }));
-  assert.equal((await f.bridge.status(jarvis, { messageId: x.id })).receiptCompleted, false);
+  const status = await f.bridge.status(jarvis, { messageId: x.id });
+  assert.equal(status.receiptCompleted, false);
+  assert.equal(status.deliveryState, disposition === 'handled' ? 'receiver_confirmed' : 'expired_unacknowledged');
+  assert.equal(status.batchAckMessageId, disposition === 'handled' ? done.ackMessageId : undefined);
+  assert.equal(!!f.snapshot().senderOutbox?.[x.id], disposition !== 'handled');
   f.advance(MINUTE);
   const read = await f.bridge.read(friday, { messageId: batch });
   assert.equal(read.syncBatches![0]!.items[0]!.disposition, disposition);
@@ -3096,4 +3100,71 @@ test('a late tick keeps post-boundary submissions in the following window', asyn
   f.set(noon + 2 * HOUR);
   const later = (await f.bridge.flushSync()).dispatch[0]!;
   assert.deepEqual(f.snapshot().messages[later]!.syncBatch!.itemIds, [second.id]);
+});
+
+test('urgent scheduler backup reoffers the original job if both initial dispatch paths were lost', async () => {
+  const f = await fixture(), m = f.message('jarvis', { class: 'wake', expiresAt: iso(start + 9 * MINUTE) });
+  const { jobIds } = await f.send(m), offered: string[] = [];
+  f.advance(5 * MINUTE);
+  await f.bridge.flushSync();
+  await reofferOverdueJobs(f.store, async id => { offered.push(id); }, f.clock(), { pendingGraceMs: 10 * MINUTE });
+  assert.deepEqual(offered, jobIds);
+  const events: { messageId: string; eventId: string }[] = [];
+  await recoveryWorker(f, events).run(offered[0]!);
+  assert.equal(events.length, 1);
+  await f.receive(m.id);
+  f.advance(25 * HOUR);
+  const sender = await f.bridge.status(jarvis, { messageId: m.id });
+  assert.equal(sender.deliveryState, 'receiver_confirmed');
+  assert.ok(sender.ackMessageId);
+  assert.equal(f.snapshot().messages[m.id], undefined);
+  await assert.rejects(f.bridge.status(friday, { messageId: m.id }), /message_not_found/);
+});
+
+test('an early urgent callback retries in place and repeated queue deliveries never double-post', async () => {
+  const f = await fixture(), m = f.message('jarvis', { class: 'wake' });
+  const posts: { eventId: string; messageId: string }[] = [], published = new Set<string>();
+  const q = createQueueAdapter({ store: f.store, clock: f.clock, worker: recoveryWorker(f, posts), enabled: true,
+    policyIds: { jarvis: policy, friday: policy },
+    client: { send: async (_topic, _payload, options) => { published.add(options.idempotencyKey); } } });
+  await f.send(m);
+  const payload = { dispatchMessageId: m.id }, md = { topicName: TOPIC, region: 'iad1', deliveryCount: 1 };
+  await q.consume(payload, md);
+  for (let i = 1; i <= 5; i++) {
+    f.set(start + i * MINUTE - 1);
+    await assert.rejects(q.consume(payload, md), error => {
+      assert.deepEqual(q.retry(error, md), { afterSeconds: 1 });
+      return true;
+    });
+    assert.equal(published.size, i);
+    f.advance(1);
+    await q.consume(payload, md); await q.consume(payload, md);
+    assert.equal(posts.length, i + 1);
+  }
+  assert.equal(new Set(posts.map(p => p.eventId)).size, 6);
+  await f.receive(m.id);
+  f.advance(MINUTE); await q.consume(payload, md);
+  assert.equal(posts.length, 6);
+});
+
+test('100 superseded or expired copies leave the live queue without losing sender evidence or blocking the next send', async () => {
+  const f = await fixture(), threadId = randomUUID(), sent: Draft[] = [];
+  for (let i = 0; i < 100; i++) {
+    if (i && !(i % 10)) f.advance(MINUTE + 1);
+    const m = f.sync('jarvis', i % 2 ? { subject: 'Update ' + (i % 4) } : { threadId });
+    await f.send(m); sent.push(m);
+  }
+  await assert.rejects(f.send(f.message()), /message_capacity_reached/);
+  f.advance(6 * 86400000 + HOUR);
+  const first = sent[0]!;
+  const sender = await f.bridge.status(jarvis, { messageId: first.id });
+  assert.equal(sender.deliveryState, 'expired_unacknowledged');
+  assert.ok(sender.sync?.supersededBy);
+  assert.equal(sender.needsAttention, false);
+  const archived = f.snapshot().senderArchive!;
+  assert.equal(Object.keys(archived).length, 100);
+  assert.ok(sent.every(m => archived[m.id]?.envelope.text === m.text));
+  assert.equal((await f.send(f.message(), who('jarvis', f.clock() + HOUR))).duplicate, false);
+  f.advance(2 * 86400000);
+  assert.equal((await f.send(first)).duplicate, true, 'the archive prevents replay after its ordinary tombstone lapses');
 });

@@ -126,7 +126,7 @@ test('retention clears recipient access but preserves the unacknowledged sender 
   f.advance(IDEMPOTENCY_RETENTION_MS);
   await f.store.transaction(s => retainMessages(s, f.clock()));
   assert.equal(f.store.snapshot().messageIds![m.id], undefined);
-  assert.equal(f.store.snapshot().senderOutbox![m.id]!.envelope.text, m.text);
+  assert.equal(f.store.snapshot().senderArchive![m.id]!.envelope.text, m.text);
   const restarted = new Bridge({ store: new MemoryStore(f.store.snapshot()), dailyEnabled: true, clock: f.clock });
   assert.equal((await restarted.status(jarvis, { messageId: m.id })).deliveryState, 'expired_unacknowledged');
   await assert.rejects(restarted.read(friday, { messageId: m.id }), /message_not_found/);
@@ -262,7 +262,9 @@ test('daily prearmed queue failure stores no content; retry creates one identity
   f.setQueueFailure(false);
   const retry = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(retry.body.result.structuredContent.duplicate, false); assert.equal(retry.body.result.structuredContent.scheduling, 'requested');
-  assert.equal(Object.keys(f.document().messages).length, 1); assert.equal(Object.keys(f.document().jobs).length, 1); assert.equal(f.sends.length, 3);
+  assert.equal(Object.keys(f.document().messages).length, 1); assert.equal(Object.keys(f.document().jobs).length, 1); assert.equal(f.sends.length, 4);
+  assert.equal(f.sends[3]![2].delaySeconds, 60);
+  assert.ok(f.sends[3]![2].idempotencyKey.startsWith('urgent:' + m.id + ':'));
 });
 
 test('prearmed native dispatcher survives an early callback/restart and queued cleanup removes idle content with delivery off', async () => {

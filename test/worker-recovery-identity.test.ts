@@ -1,7 +1,7 @@
 // Friday SYNC receipt-recovery identity, qualified against the exact live
 // Worker source. Needs BRIDGE_BASELINE_DIR: a checkout of 0e2dfb0 with its own
 // dependencies and built bundle (CI builds it; see .github/workflows/ci.yml):
-//   git worktree add --detach <dir> 0e2dfb0 && cd <dir> && npm ci --ignore-scripts && node scripts/build-cloudflare.ts
+//   use the pnpm import and hoisted installation in Worker release qualification.
 // Skipped when unset. Synthetic identities, state and traffic only.
 //
 // The defect: a recovery job's event ID is derived per generation
