@@ -15,7 +15,10 @@ function lifecycle(state: BridgeState, m: StoredMessage, now: number) {
   if (held(state, m) || (parent && state.receipts[parent.envelope.id]?.state === 'claimed')) return 'uncertain';
   if (m.sync?.state === 'pending') return 'pending'; // Late SYNC can still be batched.
   if (m.syncBatch?.reclaimedAt || (m.sync && m.sync.state !== 'delivered')) return 'terminal';
-  if (m.sync?.state === 'delivered' && m.sync.via !== 'native') return 'delivered';
+  if (m.sync?.state === 'delivered' && m.sync.via !== 'native') {
+    const batch = parent?.syncBatch;
+    return !batch || batch.ackedAt || batch.reclaimedAt ? 'terminal' : 'delivered';
+  }
   if (m.authorization.expiresAt <= now) return 'terminal';
   if (m.jobIds.some(key => state.jobs[key]?.state === 'accepted')) return 'delivered';
   if (m.jobIds.length && m.jobIds.every(key => ['dead', 'failed'].includes(state.jobs[key]?.state ?? ''))) return 'failed';

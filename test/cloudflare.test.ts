@@ -151,7 +151,11 @@ test('slot inventory is a pure SELECT even before initialization and with overdu
       if (kind === 'claimed') state.receipts[id] = { state: 'claimed', leaseUntil: now + 60000 };
       if (kind === 'uncertain') m.reconciliation = 'urgent';
       if (kind === 'terminal') m.authorization.expiresAt = now - 1;
-      if (kind === 'pending' || kind === 'delivered') m.sync = { state: kind };
+      if (kind === 'pending') m.sync = { state: kind };
+      if (kind === 'delivered') {
+        m.syncBatch = { recipient: 'jarvis', reason: 'flush', createdAt: now, itemIds: [] };
+        m.jobIds.push(id); state.jobs[id] = { state: 'accepted' } as typeof state.jobs[string];
+      }
       if (kind === 'failed') { m.jobIds.push(id); state.jobs[id] = { state: 'failed', body: marker } as typeof state.jobs[string]; }
     }
     store.seedForTest(state, 7, keyId);
@@ -175,12 +179,16 @@ test('slot inventory distinguishes skipped and uncertain batch items from delive
     return id;
   };
   try {
-    const batch = add(), item = add();
+    const batch = add(), item = add(), missing = add(), reclaimed = add(), retired = add();
+    state.messages[missing]!.sync = { state: 'delivered', batchId: randomUUID() };
+    state.messages[reclaimed]!.sync = { state: 'delivered', batchId: retired };
+    state.messages[retired]!.syncBatch = { itemIds: [reclaimed], recipient: 'jarvis', reason: 'flush', createdAt: now, reclaimedAt: now };
     state.messages[item]!.sync = { state: 'delivered', batchId: batch };
     state.messages[batch]!.syncBatch = { itemIds: [item], recipient: 'jarvis', reason: 'flush', createdAt: now };
     state.receipts[batch] = { state: 'claimed', leaseUntil: now - 1 };
     store.seedForTest(state, 1, keyId);
     assert.equal(store.slots().counts.uncertain, 2);
+    assert.equal(store.slots().counts.terminal, 3);
     const next = sqlite();
     try {
       state.receipts[batch] = { state: 'complete' };

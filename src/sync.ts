@@ -804,7 +804,17 @@ export function flushDue(state: BridgeState, now: Millis,
     if (!batch) { results.push({ recipient, outcome: 'no_destination' }); continue; }
     // Attach only what fits one completion, oldest first. The rest stay
     // stranded, unchanged and unmarked, and are due again at the next run.
-    const fitting = carried.slice(0, Math.max(0, attachRoom(state, batch)));
+    let itemRoom = MAX_SYNC_ITEMS - batch.syncBatch.itemIds.length;
+    for (const id of batch.syncBatchIds ?? []) {
+      const attached = state.messages[id]?.syncBatch;
+      if (attached && !attached.ackedAt && !attached.reclaimedAt) itemRoom -= attached.itemIds.length;
+    }
+    const fitting: BatchMessage[] = [], room = attachRoom(state, batch);
+    for (const other of carried) {
+      if (fitting.length >= room || other.syncBatch.itemIds.length > itemRoom) break;
+      fitting.push(other);
+      itemRoom -= other.syncBatch.itemIds.length;
+    }
     for (const other of fitting) {
       (batch.syncBatchIds ||= []).push(other.envelope.id);
       Object.assign(other.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });

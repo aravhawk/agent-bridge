@@ -119,6 +119,7 @@ export class DeliveryWorker {
         job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
       }
       if (waitsForCapacity(state, message, now, this.messagePolicyIds)) {
+        job.state = 'pending'; job.leaseId = null; job.leaseUntil = null;
         job.dueAt = Math.min(now + URGENT_RETRY_MS, message.authorization.expiresAt);
         return null;
       }

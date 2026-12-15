@@ -152,8 +152,15 @@ for (const release of ['ACK', 'terminal failure']) test(release + ' frees a disp
       posts.push(job.messageId); return { status: job.messageId === first.id ? 400 : 200 };
     } });
   const id = sent.jobIds[0]!;
+  const expiredLease = release === 'terminal failure';
+  if (expiredLease) await store.transaction(state => {
+    Object.assign(state.jobs[id]!, { state: 'leased', attempts: 1, beforeDispatch: true,
+      leaseId: randomUUID(), leaseUntil: f.clock() - 1 });
+  });
   assert.equal((await worker.run(id)).attempted, false);
-  assert.equal(store.snapshot().jobs[id]!.attempts, 0);
+  const deferred = store.snapshot().jobs[id]!;
+  assert.deepEqual([deferred.state, deferred.attempts, deferred.leaseId, deferred.leaseUntil],
+    ['pending', Number(expiredLease), null, null]);
   if (release === 'ACK') {
     const claim = await bridge.claim(friday, { messageId: first.id });
     assert.ok((await complete(bridge, friday, first.id, claim.claimId)).ackMessageId);

@@ -1718,6 +1718,24 @@ async function strandMany(f: Fx, n: number) {
   }
   return out;
 }
+test('a full 100-item flush leaves stranded batches unmarked for the next run', async () => {
+  const f = await fixture({ legacyCarriers: true });
+  const [stranded] = await strandMany(f, 1);
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) f.advance(MINUTE + 1);
+    await f.send(f.sync('jarvis', { subject: 'fresh' + i }));
+  }
+  f.set(noon + 5000);
+  const { dispatch } = await f.bridge.flushSync(), carrier = dispatch[0]!;
+  await f.bridge.markSyncDispatched(dispatch);
+  assert.equal(f.snapshot().messages[carrier]!.syncBatch!.itemIds.length, 100);
+  assert.equal(f.snapshot().messages[carrier]!.syncBatchIds, undefined);
+  await f.receive(carrier);
+  assert.equal(f.snapshot().messages[stranded!.batch!]!.syncBatch!.rehomedTo, undefined);
+  f.advance(HOUR);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, [stranded!.batch]);
+});
+
 test('completion capacity (repro): 33 stranded batches re-homed at one run stay completable with the documented flow', async () => {
   const f = await fixture({ legacyCarriers: true });
   await strandMany(f, 33);
