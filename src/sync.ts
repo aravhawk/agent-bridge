@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, dailyMessage, messageScope } from './messages.ts';
+import { MESSAGE_PROTOCOL, IDEMPOTENCY_RETENTION_MS, CONTENT_RETENTION_MS, DIGEST_MESSAGE_TTL_MS, dailyMessage, messageScope, retainAtLeast } from './messages.ts';
 import { messageAccessAllowed, resourceDenied } from './access.ts';
 import { resourceFor } from './resource.ts';
 import { appendDeliveryJobs } from './events.ts';
@@ -530,10 +530,13 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
     delete queue.pending[slotOf(message.sync!)];
     Object.assign(message.sync!, { state: 'delivered', batchId: id, deliveredAt: now, via: reason });
     delete message.sync!.slot;
-    message.retainUntil = Math.max(message.retainUntil as Millis, now + CONTENT_RETENTION_MS); // See retainMessages.
+    retainAtLeast(message, now + CONTENT_RETENTION_MS); // See retainMessages.
   }
   return state.messages[id] as BatchMessage;
 }
+// A batch an earlier version left with an item missing is never presented with
+// a carrier or held by its claim, so the carrier itself stays readable.
+export const batchIntact = (state: BridgeState, id: string): boolean => !!state.messages[id]?.syncBatch?.itemIds.every(i => state.messages[i]);
 // Full live item data and expired-item identities. Expired text/attachments
 // are withheld: a batch is not permission to execute expired original data.
 export function presentBatch(state: BridgeState, batchId: string, now: Millis) {

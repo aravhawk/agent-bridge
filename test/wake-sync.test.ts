@@ -2822,6 +2822,15 @@ test('digest class: promoted to WAKE, over 12h is refused before any preparation
   assert.equal((await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }))).class, 'digest');
 });
 
+test('digest class: a promotion the preparation window crosses is refused before publication, never after it', async () => {
+  // 500 ms before the 19:30 CDT digest time; publication takes a second, so final insertion falls after it.
+  const boundary = Date.parse('2026-10-20T00:30:00Z'), published: string[] = [];
+  const f: Fx = await fixture({ at: boundary - 500, bridgeOptions: { prepareMessage: async (id: string) => { published.push(id); f.advance(1000); } } });
+  const d = f.message('jarvis', { class: 'digest', expiresAt: iso(boundary - 500 + 12 * HOUR + 15 * MINUTE) });
+  await assert.rejects(f.send(d), { message: 'invalid_message_lifetime' });
+  assert.deepEqual(published, []); assert.equal(f.snapshot().messages[d.id], undefined);
+});
+
 // An unacknowledged batch whose items expired is never re-sent: before this,
 // reclaim requeued them every 12h (one 'expiring' flush plus four recovery
 // wakes each time) although their text is withheld and nothing could act on them.

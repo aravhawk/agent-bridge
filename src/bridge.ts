@@ -1,4 +1,4 @@
-import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
+import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, validateEnvelope, SCOPES } from './policy.ts';
 import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys, wakeCounts } from './events.ts';
@@ -8,7 +8,7 @@ import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
 import { canaryEnvelope, reserveCanary, canaryReceipt } from './canary.ts';
 import { EVENTS_PEER, NAMES, WEBHOOK_PEER } from './config.ts';
 import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, flushDue, markDispatched,
-  reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, attachRoom, MAX_SYNC_BATCH_IDS } from './sync.ts';
+  reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, attachRoom, batchIntact, MAX_SYNC_BATCH_IDS } from './sync.ts';
 import type { BridgeErrorDetails } from './policy.ts';
 import type { ActiveSubscription } from './access.ts';
 import type { JobOptions, WakeCounts } from './events.ts';
@@ -139,8 +139,9 @@ function requireBatchAckPath(state: BridgeState, batch: StoredMessage, policyIds
   margin: number): Millis {
   return batchAckWindow(state, batch, policyIds, now, margin) ?? fail('return_subscription_required', 503);
 }
-// A digest delivered as WAKE (promoted, or to a recipient without batching)
+// A digest admitted as WAKE (promoted, or to a recipient without batching)
 // keeps the SYNC lifetime bound, so it cannot outlive the batches it carries.
+const PREPARATION_MS = 60000;
 function digestBound(envelope: DailyEnvelope, routing: Routing | undefined): void {
   if (envelope.class === 'digest' && routing?.class !== 'digest' &&
       Date.parse(envelope.expiresAt) - Date.parse(envelope.sentAt) > SYNC_MESSAGE_TTL_MS) fail('invalid_message_lifetime');
@@ -172,6 +173,9 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
   const routed = { class: routing.class, ...(routing.promoted ? { promoted: routing.promoted } : {}) };
   if (queued || envelope.subject !== undefined) stampAdmission(state, message);
   if (queued) {
+    // Kept a 12 h SYNC item's margin past its expiry, so a batch any version
+    // cuts while it is live (carried at most 12 h) never outlives it.
+    retainAtLeast(message, Date.parse(envelope.expiresAt as string) + SYNC_MESSAGE_TTL_MS);
     enqueueSync(state, message, now);
     // The effective class: a digest that replaced routine SYNC data stays routine.
     return { messageId: envelope.id, queued: true, duplicate: false, jobIds, ...routed, class: (message as StoredMessage).sync!.lane ?? 'sync', delivery: 'batched' };
@@ -205,6 +209,7 @@ function claimAttachedBatches(state: BridgeState, message: StoredMessage, princi
   for (const id of message.syncBatchIds) {
     const b = state.messages[id]?.syncBatch, receipt = state.receipts[id];
     if (!b?.presentedAt || b.ackedAt || b.reclaimedAt || receipt?.state === 'complete') continue;
+    if (!batchIntact(state, id)) { inactive.push(id); continue; }
     // Each batch is judged on its own current authority (policy, durable
     // denial, expiry), not the carrier's: a batch whose admission was
     // withdrawn is never held, so it is never ACKed through a fresh carrier.
@@ -343,7 +348,9 @@ export class Bridge {
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
       if (!prior) {
         const authorization = verifiedMessageAuthorization(principal, validated.envelope, this.clock(), this.deliveryUntil);
-        digestBound(validated.envelope, this.routing(validated.envelope, this.clock()));
+        // Promotion only grows with time, so the end of the preparation window
+        // decides: final insertion within it never refuses after publication.
+        digestBound(validated.envelope, this.routing(validated.envelope, this.clock() + PREPARATION_MS));
         requireAckPath(state, validated.envelope, authorization, this.messagePolicyIds, this.clock(), this.canary?.subscriptionId);
         this.attachmentAdmission(state, validated.envelope, principal, this.clock());
         checkMessageCapacity(state);
@@ -354,7 +361,7 @@ export class Bridge {
         if (pending && pending.hash !== validated.hash) fail('message_id_conflict', 409);
         if (!pending) {
           admitMessage(state, principal.role, now); // Bound native queue publication too.
-          state.messagePreparations[validated.envelope.id] = { hash: validated.hash, until: now + 60000 };
+          state.messagePreparations[validated.envelope.id] = { hash: validated.hash, until: now + PREPARATION_MS };
         }
       }
       // Durable lifetime reservation commits after every check, before publishing.
@@ -428,7 +435,7 @@ export class Bridge {
       const batch = cutBatch(state, role, now, { reason: 'read', policyIds: this.messagePolicyIds });
       if (batch) (message.syncBatchIds ||= []).push(batch.envelope.id);
     }
-    return [...(message.syncBatch ? [message.envelope.id] : []), ...(message.syncBatchIds || [])]
+    return [...(message.syncBatch ? [message.envelope.id] : []), ...(message.syncBatchIds || []).filter(id => batchIntact(state, id))]
       .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
   }
   // Start-of-turn inbox read for an enabled recipient. Returns every delivered

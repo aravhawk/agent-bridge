@@ -311,10 +311,14 @@ For an enabled recipient:
   everything else keeps 1 h. A digest is promoted to WAKE when any of those
   times falls before the next digest flush time plus 30 minutes (never less
   than the 2 h 30 min floor), or when it carries attachments, so give a digest
-  a lifetime past the next flush time. A digest delivered as WAKE (promoted,
+  a lifetime past the next flush time. A digest admitted as WAKE (promoted,
   or sent to a recipient without wake/sync) keeps the 12 h SYNC bound: a
   longer lifetime is refused with `invalid_message_lifetime` before anything
-  is stored or published, so resend it as WAKE or within 12 h.
+  is stored or published (judged at the end of the 60 s send preparation, so
+  near a digest time a digest is refused rather than promoted after
+  publishing), so resend it as WAKE or within 12 h. A queued digest re-sent
+  natively after wake/sync is turned off carries no batch and keeps its
+  lifetime.
 - **Batching.** Pending SYNC items coalesce per recipient: delta only, and a
   later item with the same `subject` (case and spacing ignored) replaces the
   earlier pending one, as does a WAKE with that subject. Pending data is cut

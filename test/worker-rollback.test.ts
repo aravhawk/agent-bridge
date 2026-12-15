@@ -240,6 +240,8 @@ test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Ob
     // ======== Baseline Worker again (rollback), same directory ========
     mf = worker(oldScript, dir, outbound);
     assert.equal((await admin({ operation: 'status' })).revision, revCandidate);
+    // Known: the baseline refuses class digest, even an exact replay of an accepted one. Senders stay off digest during the soak.
+    const replay = await call('friday', 'bridge_message_send', digest); assert.equal(replay.isError, true); assert.equal(replay.out.error, 'invalid_message');
     assert.equal((await (await signedTick('tick_B'))()).status, 'duplicate_tick', 'candidate-recorded tick honored after rollback');
     const tickC = await signedTick('tick_C'); await tickC(); s = await state();       // baseline retention runs here
     assert.equal(unsettled(s), 0);
@@ -386,22 +388,64 @@ test('Worker release, controlled clock: receipt recovery is bounded on the candi
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
   for (const from of ['jarvis', 'friday']) {
     const run = async (version: (t: number) => Ver) => {
-      const w = await crossVersionWorld(), to = peer(from); if (version(0) === 'new') w.arm();
-      await w.send(version(0), w.sync(from));
-      let recoveries = 0, flushes = 0;
-      for (let t = 1.5 * HOUR; t <= 4 * 24 * HOUR; t += 15 * MINUTE) {
+      const w = await crossVersionWorld(), to = peer(from), x = w.sync(from); if (version(0) === 'new' && version(8 * 24 * HOUR) === 'new') w.arm();
+      await w.send(version(0), x);
+      let recoveries = 0, flushes = 0, damaged = 0;
+      // Past the six-day hold, with one missed tick near its end.
+      for (let t = 1.5 * HOUR; t <= 7 * 24 * HOUR; t += 15 * MINUTE) {
+        if (t === 145.5 * HOUR) continue;
         w.at(t); const r = (await w.tick(version(t))).results.filter((x: Out) => x.recipient === to);
         recoveries += r.filter((x: Out) => x.outcome === 'receipt_recovery').length; flushes += r.filter((x: Out) => x.outcome === 'flushed').length;
+        // Ticks at which a live message would present a batch with an item missing.
+        const ms = w.store.state.messages;
+        damaged += Object.values(ms).some(m => Date.parse(m.envelope.expiresAt as string) > t + CC_START &&
+          [m.envelope.id, ...(m.syncBatchIds ?? [])].some(id => ms[id]?.syncBatch?.itemIds.some(i => !ms[i]))) ? 1 : 0;
       }
-      const jobs = Object.keys(w.store.state.jobs).length; w.at(5 * 24 * HOUR); await w.tick(version(5 * 24 * HOUR));
-      return { recoveries, flushes, quiet: Object.keys(w.store.state.jobs).length === jobs };
+      const jobs = Object.keys(w.store.state.jobs).length; w.at(8 * 24 * HOUR); await w.tick(version(8 * 24 * HOUR));
+      return { recoveries, flushes, damaged, quiet: Object.keys(w.store.state.jobs).length === jobs, gone: !w.store.state.messages[x.id] };
     };
     const candidate = await run(() => 'new'), baselineOnly = await run(() => 'old');
     const rolledBack = await run(t => t < 7 * HOUR ? 'new' : 'old'), lateRollback = await run(t => t < 14 * HOUR ? 'new' : 'old');
-    console.log(from, { candidate, baselineOnly, rolledBack, lateRollback });
-    assert.deepEqual([candidate.flushes, candidate.recoveries <= 4, candidate.quiet], [1, true, true]);
-    for (const r of [rolledBack, lateRollback]) {
-      assert.ok(r.flushes <= baselineOnly.flushes && r.recoveries <= baselineOnly.recoveries && (r.quiet || !baselineOnly.quiet), 'rollback is never worse than the baseline alone');
+    // The candidate runs one tick late in the hold, or every other tick.
+    const oneLateTick = await run(t => t === 134 * HOUR ? 'new' : 'old'), alternating = await run(t => Math.round(t / (15 * MINUTE)) % 2 ? 'new' : 'old');
+    console.log(from, { candidate, baselineOnly, rolledBack, lateRollback, oneLateTick, alternating });
+    assert.deepEqual([candidate.flushes, candidate.recoveries <= 4, candidate.quiet, candidate.damaged], [1, true, true, 0]);
+    for (const r of [rolledBack, lateRollback, oneLateTick, alternating]) {
+      assert.ok(r.flushes <= baselineOnly.flushes && r.recoveries <= baselineOnly.recoveries && r.damaged <= baselineOnly.damaged &&
+        (r.quiet || !baselineOnly.quiet), 'a version change is never worse than the baseline alone');
     }
+    for (const r of [candidate, baselineOnly, rolledBack, lateRollback, oneLateTick, alternating]) assert.ok(r.gone, 'content never outlives the hold');
+  }
+});
+
+test('Worker release, controlled clock: after rollback the baseline does not prune a candidate digest it batched while that batch is live',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  const w = await crossVersionWorld(); w.arm(); const as = w.who('old', 'friday');
+  await w.send('new', w.draft('jarvis', { class: 'digest', expiresAt: iso(w.clock() + 24 * HOUR) }));
+  // Rollback: a promoted 12 h handoff picks up the digest; its batch is completed directly, the handoff is not.
+  w.at(12.5 * HOUR); const h = w.draft('jarvis', { kind: 'handoff_request', class: 'sync', expiresAt: iso(w.clock() + 12 * HOUR) }); await w.send('old', h);
+  const batch = w.store.state.messages[h.id]!.syncBatchIds![0]!;
+  await w.bridges.old.read(as, { messageId: batch }); const claim = await w.bridges.old.claim(as, { messageId: batch });
+  await w.bridges.old.complete(as, { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] });
+  w.at(24 * HOUR + MINUTE); await w.tick('old');                                       // baseline retention runs
+  for (const v of ['old', 'new'] as Ver[]) assert.deepEqual((await w.liveReads(v, 'friday')).filter(r => r !== 'ok'), [], v);
+});
+
+test('Worker release, controlled clock: a live carrier whose attached batch the baseline already damaged reads and completes on the candidate',
+  { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set' }, async () => {
+  for (const from of ['jarvis', 'friday']) {
+    const w = await crossVersionWorld(), to = peer(from), subject = 'Synthetic subject';
+    await w.send('old', w.sync(from, { subject }));                                          // X, expires T+6h
+    w.at(HOUR); await w.send('old', w.draft(from, { kind: 'message' }));                     // B1, never read
+    w.at(10.5 * HOUR); await w.send('old', w.sync(from, { subject, expiresAt: iso(w.clock() + 5.5 * HOUR) }));
+    w.at(12.5 * HOUR); await w.tick('old'); w.at(13 * HOUR); await w.tick('old');           // B2 rehomes B1; X superseded
+    w.at(24 * HOUR + MINUTE); await w.tick('old');                                           // baseline prunes X
+    assert.ok((await w.liveReads('old', to)).includes('sync_batch_item_missing'), 'pre-existing baseline damage');
+    assert.deepEqual((await w.liveReads('new', to)).filter(r => r !== 'ok'), [], from);
+    const b2 = Object.values(w.store.state.messages).find(m => m.syncBatch && m.envelope.to === to && m.syncBatchIds?.length)!.envelope.id;
+    const as = w.who('new', to), read = await w.bridges.new.read(as, { messageId: b2 }), claim = await w.bridges.new.claim(as, { messageId: b2 });
+    assert.deepEqual(read.syncBatches.map((b: Out) => b.messageId), [b2], 'the damaged batch is not presented');
+    const done = await w.bridges.new.complete(as, { messageId: b2, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [b2] });
+    assert.ok(done.ackMessageId);
   }
 });

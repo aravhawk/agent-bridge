@@ -118,13 +118,18 @@ function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean
   const batch = m.syncBatch ? m : m.sync?.state === 'delivered' && m.sync.batchId ? state.messages[m.sync.batchId] : null;
   return !!batch?.syncBatch && !batch.syncBatch.ackedAt && !batch.syncBatch.reclaimedAt;
 }
+// Raises a message's persisted retention, never past its SYNC hold, so never
+// past its replay tombstone and never renewed by repeated cuts. Every Worker
+// version honors retainUntil, so a rollback keeps the bound too.
+export function retainAtLeast(m: StoredMessage, until: Millis): void {
+  m.retainUntil = Math.max(m.retainUntil as Millis, Math.min(until, m.storedAt + SYNC_HOLD_MS));
+}
 export function retainMessages(state: BridgeState, now: Millis): void {
-  // A stored batch never outlives its items, whatever state they end in. The
-  // bound is persisted in retainUntil, which every Worker version honors, so a
-  // rollback keeps it too; batches cut by an earlier version are healed here.
+  // A stored batch does not outlive its items, whatever state they end in
+  // (within the hold); batches cut by an earlier version are healed here.
   for (const batch of Object.values(state.messages)) for (const id of batch.syncBatch?.itemIds ?? []) {
     const item = state.messages[id];
-    if (item && (batch.retainUntil as Millis) > (item.retainUntil as Millis)) item.retainUntil = batch.retainUntil as Millis;
+    if (item) retainAtLeast(item, batch.retainUntil as Millis);
   }
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
