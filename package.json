@@ -31,7 +31,9 @@
   },
   "overrides": {
     "zod": "4.6.7",
-    "minimatch": "^11.0.3"
+    "minimatch": "^11.0.13",
+    "cross-spawn": "^7.1.2",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261116.1",
