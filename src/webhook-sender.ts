@@ -1,5 +1,6 @@
 import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { EVENT_NAME, digest, ownKeys } from './events.ts';
+import { MAX_SYNC_RECEIPT_RECOVERIES } from './sync.ts';
 import { callbackUrl, createPublicWebhookTransport, signedHeaders, validSecret } from './webhook.ts';
 import { WEBHOOK_AUTH_MODES, WEBHOOK_PEER, peerCode } from './config.ts';
 import type { HeaderMap, TransportRequest } from './webhook.ts';
@@ -15,7 +16,7 @@ export interface WebhookSenderOptions {
   secret?: string | undefined; auth?: string | undefined; transport?: SenderTransport | undefined; clock?: () => Millis;
 }
 /** The subset of a delivery job the sender reads. */
-export type SenderJob = Pick<Job, 'id' | 'eventId' | 'messageId' | 'recipient' | 'attempts' | 'body'>;
+export type SenderJob = Pick<Job, 'id' | 'eventId' | 'messageId' | 'recipient' | 'attempts' | 'body' | 'syncRecoveryGeneration'>;
 export interface SendResult { status: number }
 export type WebhookSend = (job: SenderJob) => Promise<SendResult>;
 
@@ -35,13 +36,23 @@ export function webhookSenderConfigured(options: WebhookDestination): boolean {
   try { destinationFor(options); return true; } catch { return false; }
 }
 
+// The one event identity appendDeliveryJobs derives for this message's job:
+// its first wake, or one bounded SYNC receipt-recovery generation (a new,
+// stable ID per generation, so a recovery is not dropped as a repeat of the
+// first wake). Anything else is refused.
+function canonicalEventId(job: SenderJob): string {
+  const generation = job.syncRecoveryGeneration;
+  if (generation === undefined) return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER]));
+  if (!Number.isSafeInteger(generation) || generation < 1 || generation > MAX_SYNC_RECEIPT_RECOVERIES) throw Error();
+  return 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER, 'sync_receipt_recovery', generation]));
+}
 // The body names only the event and stored message ID. The receiver reads the
 // message through its own authenticated MCP session; the webhook carries no
 // content, credential or instruction.
 function candidateBody(job: SenderJob | null | undefined): string {
   try {
     if (job?.recipient !== WEBHOOK_PEER || !uuid.test(job.messageId || '') ||
-        job.eventId !== 'evt_' + digest(JSON.stringify([job.messageId, WEBHOOK_PEER])) ||
+        job.eventId !== canonicalEventId(job) ||
         job.id !== 'job_' + job.eventId.slice(4) || typeof job.body !== 'string' ||
         Buffer.byteLength(job.body) > 1024) throw Error();
     // The recipient check above refused a missing job.

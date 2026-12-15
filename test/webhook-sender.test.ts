@@ -57,6 +57,26 @@ test('forged recipient/body/identity and extra payload fields fail before transp
   assert.equal(calls, 0);
 });
 
+test('a SYNC receipt recovery is sent with its own canonical per-generation identity and the unchanged body; forged generations are refused', async () => {
+  const calls: TransportRequest[] = [];
+  const recovery = (generation: unknown, id = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'sync_receipt_recovery', generation]))) =>
+    ({ ...job, id: 'job_' + id.slice(4), eventId: id, syncRecoveryGeneration: generation as number });
+  for (const auth of ['bearer', 'standard-webhooks'] as const) {
+    const send = createWebhookSender({ ...config, auth, ...(auth === 'bearer' ? {} : { secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') }),
+      transport: async (_url, request) => { calls.push(request); return { status: 202 }; } });
+    for (const generation of [1, 4]) assert.deepEqual(await send(recovery(generation)), { status: 202 });
+    // Retries of one generation carry the same identity (Standard Webhooks webhook-id).
+    if (auth === 'standard-webhooks') assert.deepEqual(calls.slice(-2).map(c => c.headers['webhook-id']), [recovery(1).eventId, recovery(4).eventId]);
+    for (const c of calls.splice(0)) assert.equal(c.body, JSON.stringify(body));
+    let refused = 0;
+    for (const item of [recovery(0), recovery(5), recovery(1.5), recovery('1'), recovery(2, recovery(1).eventId), { ...recovery(1), syncRecoveryGeneration: undefined },
+      { ...job, syncRecoveryGeneration: 1 }, { ...recovery(1), recipient: 'jarvis' }]) {
+      await assert.rejects(send(item as never), code('invalid_friday_job')); refused++;
+    }
+    assert.equal(refused, 8); assert.equal(calls.length, 0);
+  }
+});
+
 test('one-shot contract probe is fixed to one known message and cannot retry or reset through a restarted worker attempt', async () => {
   let calls = 0;
   const options = { ...config, contractVerified: false, probeMessageId: messageId,
