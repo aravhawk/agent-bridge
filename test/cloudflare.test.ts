@@ -137,7 +137,7 @@ async function admin(mf:Miniflare, command:unknown) {return mf.dispatchFetch('ht
 test('slot inventory is a pure SELECT even before initialization and with overdue cleanup', () => {
   const { db, store } = sqlite();
   try {
-    assert.throws(() => store.slots());
+    assert.throws(() => store.slots(), /migration_revision_conflict/);
     assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='bridge_state'").get()!.n, 0);
     const state = emptyState(), now = Date.now(), marker = randomUUID();
     for (const kind of ['acked', 'claimed', 'uncertain', 'pending', 'delivered', 'terminal', 'failed', 'ack', 'probe']) {

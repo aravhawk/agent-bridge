@@ -24,7 +24,7 @@ export interface SyncItemDisposition {
 export interface BatchAckEvidence { claimId: string; hostedEventId: unknown; hostedTurnId: unknown; via?: string | undefined;
   itemDispositions?: SyncItemDisposition[] }
 export interface FlushOutcome { recipient: Role; outcome: string; reason?: string; items?: number; rehomedBatches?: number }
-export interface FlushResult { boundary: Millis; results: FlushOutcome[]; dispatch: string[] }
+export interface FlushResult { deferredForCapacity?: boolean; boundary: Millis; results: FlushOutcome[]; dispatch: string[] }
 
 // WAKE/SYNC delivery classes, default off. Only recipients named in
 // BRIDGE_WAKE_SYNC_RECIPIENTS queue SYNC data. ACKs are unchanged: every
@@ -353,8 +353,9 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
 // never be presented or acknowledged, so it is retired at once: taken off every
 // carrier and claim, so no read of either version fails on it, and its other
 // live items are requeued for a fresh batch and wake instead of expiring in it.
-function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void {
+function reclaimExpired(state: BridgeState, recipient: Role, now: Millis, claimedOnly = false): void {
   for (const batch of batches(state, recipient)) {
+    if (claimedOnly && state.receipts[batch.envelope.id]?.state !== 'claimed') continue;
     const b = batch.syncBatch, damaged = !batchIntact(state, batch.envelope.id);
     if (b.ackedAt || (!damaged && (b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now))) continue;
     if (state.receipts[batch.envelope.id]?.state === 'claimed') holdClaim(state, batch);
@@ -404,6 +405,14 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
+// No queue cuts, new offers, wake counters or dispatches when the
+// maintenance transaction cannot fit. Expired claims can still retire
+// against their own allowance. Each original remains held.
+export function deferFlush(state: BridgeState, now: Millis): FlushResult {
+  for (const recipient of PEER_IDS) reclaimExpired(state, recipient, now, true);
+  return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
+}
+
 // Bring a recipient's SYNC state up to date before any read, claim or flush.
 export function reconcileSync(state: BridgeState, recipient: Role, policyIds: PolicyIds | null | undefined, now: Millis): void {
   reclaimExpired(state, recipient, now);

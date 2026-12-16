@@ -1,3 +1,4 @@
+import { queueMaintenance } from './completion-capacity.ts';
 import { directWork, dispatchHeld } from './reconciliation.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
@@ -289,7 +290,7 @@ const jobPriority = (state: BridgeState, job: Job): number => {
 export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, now: Millis,
   { pendingGraceMs = 0, limit = 100 }: { pendingGraceMs?: number; limit?: number } = {}): Promise<{ scheduled: number; failed: number; deferred: number }> {
   if (typeof enqueueJob !== 'function') throw new BridgeError('queue_configuration_required', 503);
-  const { picked, eligible } = await store.transaction(state => {
+  const { picked, eligible } = await queueMaintenance(store, (state, protectedOnly) => {
     // Receipt-recovery jobs were already reserved with their conservative
     // backoff; a lost initial enqueue must not add the ordinary grace again.
     const due = Object.values(state.jobs).filter(job => (job.state === 'pending' &&
@@ -298,14 +299,16 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
       (job.state === 'leased' && (job.leaseUntil as Millis) <= now));
     due.sort((a, b) => (a.reofferedAt ?? 0) - (b.reofferedAt ?? 0) || jobPriority(state, a) - jobPriority(state, b) ||
       a.dueAt - b.dueAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    return { picked: due.slice(0, limit).map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
+    // Commit rotation before publication. A crash cannot discard a job,
+    // and failed publications still rotate. If only reserved work fits,
+    // offer ACKs and report the other jobs as deferred for the next tick.
+    const selected = (protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due).slice(0, limit);
+    for (const job of selected) job.reofferedAt = now;
+    return { picked: selected.map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
   });
   let scheduled = 0, failed = 0;
   for (const job of picked) {
     try { await enqueueJob(job.id, job.dueAt); scheduled++; } catch { failed++; }
-  }
-  if (picked.length) {
-    await store.transaction(state => { for (const { id } of picked) if (state.jobs[id]) state.jobs[id].reofferedAt = now; });
   }
   return { scheduled, failed, deferred: eligible - picked.length };
 }

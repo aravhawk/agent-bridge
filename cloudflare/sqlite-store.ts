@@ -62,6 +62,9 @@ export class SQLiteStore implements Store {
     return {document:row.document,revision};
   }); }
   slots(revision?: number) {
+    // A dormant object has no table. Keep this route read-only even then.
+    if (!this.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_state'").toArray().length)
+      return fail('migration_revision_conflict');
     // A single SELECT gives a consistent document and revision. row() runs
     // DDL and transaction() rewrites the document even for a no-op.
     const row = this.storage.sql.exec("SELECT document,revision FROM bridge_state WHERE id=1 AND mode='active'").toArray()[0];

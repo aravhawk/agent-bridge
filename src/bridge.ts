@@ -1,3 +1,4 @@
+import { claimRecoveryOnly, queueMaintenance } from './completion-capacity.ts';
 import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
@@ -9,7 +10,7 @@ import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
   canaryReadCandidate, canaryReadStatus, observeCanaryRead } from './observability.ts';
 import { canaryEnvelope, reserveCanary, canaryReceipt } from './canary.ts';
 import { EVENTS_PEER, NAMES, WEBHOOK_PEER } from './config.ts';
-import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, flushDue, markDispatched,
+import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, deferFlush, flushDue, markDispatched,
   reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, batchIntact, batchOffered, markShown, MAX_SYNC_BATCH_IDS, MAX_SYNC_ITEMS } from './sync.ts';
 import type { BridgeErrorDetails } from './policy.ts';
 import type { ActiveSubscription } from './access.ts';
@@ -451,10 +452,15 @@ export class Bridge {
     // handling an ACK can never lead to another (batch) ACK.
     if (!dailyMessage(message.envelope) || message.envelope.kind === 'ack' ||
         !messageAccessAllowed(state, message, this.messagePolicyIds, now)) return [];
-    reconcileSync(state, role, this.messagePolicyIds, now);
+    // A claim cannot acquire more work by re-reading its ID. In debt,
+    // leave other carriers and their queue slots for independent recovery.
+    const recovery = claimRecoveryOnly(state, message.envelope.id);
+    if (!recovery) reconcileSync(state, role, this.messagePolicyIds, now);
     if (message.syncBatch && !batchIntact(state, message.envelope.id)) fail('sync_batch_item_missing', 409);
     if (message.syncBatch?.reclaimedAt) return [];
-    return [...(message.syncBatch ? [message.envelope.id] : []), ...(message.syncBatchIds || []).filter(id => batchIntact(state, id) && !needsReconciliation(state, state.messages[id]!))]
+    const attached = recovery ? [] : (message.syncBatchIds || []).filter(id =>
+      batchIntact(state, id) && !needsReconciliation(state, state.messages[id]!));
+    return [...(message.syncBatch ? [message.envelope.id] : []), ...attached]
       .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
   }
   // Start-of-turn reads omit work already held for reconciliation.
@@ -463,8 +469,12 @@ export class Bridge {
   async inboxRead(principal: Principal, params: unknown = {}) {
     authorizeRecipient(principal); ownKeys(params, [], []);
     if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
-    return this.store.transaction(state => {
+    return queueMaintenance(this.store, (state, protectedOnly) => {
       const now = this.clock(); retainMessages(state, now);
+      if (protectedOnly) {
+        deferFlush(state, now);
+        return { syncBatches: [], deferredForCapacity: true };
+      }
       cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
       return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
     });
@@ -477,13 +487,13 @@ export class Bridge {
   async flushSync({ withWakeCounts = false } = {}): Promise<FlushResult & { wakeCounts?: WakeCounts }> {
     const initial = this.syncConfiguration();
     if (!initial.valid) fail('wake_sync_configuration_invalid', 503);
-    return this.store.transaction(state => {
+    return queueMaintenance(this.store, (state, protectedOnly) => {
       // Configuration can change while this call waits for the storage lock.
       // Judge rollout and rollback at the same locked boundary as the mutation.
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
       const now = this.clock(); retainMessages(state, now);
-      const result = flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
+      const result = protectedOnly ? deferFlush(state, now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
       return withWakeCounts ? { ...result, wakeCounts: wakeCounts(state, this.clock()) } : result;
     });
   }

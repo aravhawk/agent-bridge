@@ -1,3 +1,4 @@
+import { restoreBatchProofs } from './completion-capacity.ts';
 import { held } from './reconciliation.ts';
 import { messageAccessAllowed } from './access.ts';
 import { appendDeliveryJobs } from './events.ts';
@@ -21,6 +22,7 @@ export function confirmed(state: BridgeState, id: string): boolean {
 export function settleOutbox(state: BridgeState): void {
   // Also preserve verified confirmations from pre-outbox Workers before
   // the batch ACK ages out earlier than a longer-lived digest item.
+  restoreBatchProofs(state);
   for (const [id, r] of Object.entries(state.receipts)) {
     const entry = state.messageIds?.[id], m = state.messages[id];
     if (!entry || entry.confirmation || !m || state.senderOutbox?.[id] || !confirmed(state, id)) continue;

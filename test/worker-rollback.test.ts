@@ -536,7 +536,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), '55caa9bd5584c0c9f29f14bd005236f92b6e83ce4201d7703e216984f3612404');
+  if (guarded) assert.equal(sha256(guarded), '4a46568e512ed81ddb4160d86d0964c3ccde6dbe8d001a794fb5d2c23d2b3342');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -981,7 +981,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   // All swaps reopen one persisted Durable Object. Never import a clean
   // snapshot across a release/rollback boundary.
-  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs') => {
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs' | 'combined') => {
     reset();
     let dir = await mkdtemp(join(tmpdir(), 'bridge-capacity-'));
     const swap = async (script: string, ms: number) => {
@@ -1000,6 +1000,99 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       await admin({ operation: 'import', transfer });
       await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
     };
+    if (mode === 'combined') {
+      // Compose an underfunded upgrade, a claim before read and an unrelated
+      // expiry. Reclaiming the other carrier would spend the claim's space.
+      const sendItem = async (i: number, lane: 'wake' | 'digest' | 'sync', end: number) => {
+        const id = randomUUID();
+        const sent = await call('jarvis', 'bridge_message_send', {
+          protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'jarvis', to: 'friday',
+          kind: 'status', route: 'inbox', class: lane, text: 'Synthetic transition ' + i,
+          ...(lane === 'wake' ? {} : { subject: ['あ', '\u0958', '"', '\\'][i % 4]!.repeat(193) + String(i).padStart(4, '0') }),
+          sentAt: iso(now()), expiresAt: iso(end) });
+        assert.equal(sent.messageId, id, sent.error);
+        return id;
+      };
+      await swap(oldScript, start);
+      await install(JSON.parse(cleanTransfer.document), MAX_STATE_BYTES - 8192);
+      for (let i = 0; i < 80; i++) {
+        if (i && i % 10 === 0) await swap(oldScript, now() + MINUTE + 1);
+        ids.push(await sendItem(i, 'wake', now() + HOUR));
+      }
+      await drain(); cursor = notified.length;
+      const cutAt = nextFlushBoundary(start + 30 * MINUTE), expiry = cutAt + 12 * HOUR;
+      const older: string[] = [], current: string[] = [];
+      await swap(rollback, cutAt - 15 * MINUTE);
+      for (let i = 0; i < 10; i++) older.push(await sendItem(i, 'digest', expiry + HOUR));
+      await drain(); await swap(rollback, cutAt); await tick(randomUUID());
+      const carrier = (await state()).messages[older[0]!]!.sync!.batchId!;
+      assert.ok(carrier);
+      await swap(newScript, expiry - 150 * MINUTE);
+      for (let i = 0; i < 100; i++) {
+        if (i && i % 10 === 0) await swap(newScript, now() + MINUTE + 1);
+        current.push(await sendItem(200 + i, 'sync', expiry + 2 * HOUR));
+      }
+      await drain(); await swap(rollback, expiry - 120 * MINUTE); await tick(randomUUID());
+      const target = (await state()).messages[current[0]!]!.sync!.batchId!;
+      assert.ok(target);
+      await swap(rollback, expiry - 10000);
+      const claim = await call('friday', 'bridge_receipt_claim', { messageId: target });
+      assert.ok(claim.claimId, claim.error);
+      const seed = await state();
+      assert.equal(seed.messages[target]!.syncBatch!.offeredAt, undefined);
+      // Model a partial index with four prior holds. Every source remains.
+      for (const id of ids.slice(4)) delete seed.legacyUnresolved![id];
+      for (const [id, entry] of Object.entries(seed.senderOutbox!))
+        Object.assign(entry, { envelope: undefined, envelopeRef: id });
+      for (const first of [newScript, rollback]) {
+        const second = first === newScript ? rollback : newScript;
+        dir = await mkdtemp(join(tmpdir(), 'bridge-combined-'));
+        await swap(first, expiry + 1); await install(structuredClone(seed), 180000);
+        // Check both deficits against the actual serialized row, including
+        // across the two version changes. The protected reserve is a subset.
+        let full = Infinity, protectedTotal = Infinity;
+        const checkDebt = async () => {
+          const s = await state(), used = Buffer.byteLength(JSON.stringify(s));
+          const nextFull = used + completionReserve(s), nextProtected = used + completionReserve(s, true);
+          assert.ok(used <= MAX_STATE_BYTES);
+          assert.ok(nextFull <= Math.max(full, MAX_STATE_BYTES));
+          assert.ok(nextProtected <= Math.max(protectedTotal, MAX_STATE_BYTES));
+          full = nextFull; protectedTotal = nextProtected;
+          return s;
+        };
+        await checkDebt();
+        assert.ok(protectedTotal > MAX_STATE_BYTES);
+        assert.ifError((await call('jarvis', 'bridge_status', { messageId: target })).error);
+        assert.ifError((await call('friday', 'bridge_read', { messageId: target })).error);
+        const isolated = await checkDebt();
+        assert.ok(!isolated.messages[carrier]!.syncBatch!.reclaimedAt);
+        assert.ok(older.every(id => isolated.messages[id]!.sync!.batchId === carrier));
+        assert.ok(ids.slice(0, 4).every(id => isolated.legacyUnresolved![id]));
+        await swap(second, now() + 1);
+        assert.ifError((await call('friday', 'bridge_read', { messageId: target })).error);
+        await checkDebt();
+        const input = { messageId: target, claimId: claim.claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) };
+        const done = await call('friday', 'bridge_receipt_complete', input);
+        assert.ok(done.ackMessageId, done.error);
+        await checkDebt();
+        assert.ok(protectedTotal <= MAX_STATE_BYTES);
+        await swap(first, now() + 1);
+        const replay = await call('friday', 'bridge_receipt_complete', input);
+        assert.equal(replay.duplicate, true);
+        assert.equal(replay.ackMessageId, done.ackMessageId);
+        await drain(); await tick(randomUUID());
+        const resumed = await checkDebt();
+        assert.equal(Object.values(resumed.messages).filter(m => m.envelope.kind === 'ack').length, 1);
+        assert.ok(current.every(id => resumed.receipts[id]?.batchAckMessageId === done.ackMessageId));
+        assert.ok(resumed.messages[carrier]!.syncBatch!.reclaimedAt);
+        const next = resumed.messages[older[0]!]!.sync!.batchId!;
+        assert.ok(next && next !== carrier);
+        assert.deepEqual([...resumed.messages[next]!.syncBatch!.itemIds].sort(), [...older].sort());
+        assert.ok(older.every(id => !resumed.receipts[id] && !resumed.messageIds![id]?.confirmation));
+        assert.ok(ids.every(id => resumed.legacyUnresolved![id] && !resumed.receipts[id]));
+      }
+      return;
+    }
     if (mode === 'preoutbox' || mode === 'proofs') {
       const proofs = mode === 'proofs';
       // Real pre-outbox writer, with four completed effects awaiting ACKs.
@@ -1391,7 +1484,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
-      for (const mode of ['preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
+      for (const mode of ['combined', 'preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);

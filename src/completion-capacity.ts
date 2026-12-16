@@ -1,7 +1,7 @@
 import { EVENTS_PEER, NAMES } from './config.ts';
 import { BridgeError } from './policy.ts';
 import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES, SYNC_BATCH_TTL_MS } from './sync.ts';
-import type { BridgeState, SyncInfo } from './types.ts';
+import type { BridgeState, Store, SyncInfo } from './types.ts';
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
@@ -47,6 +47,34 @@ const fullCutCarriers = 1 + cuts(1) + cuts(0);
 const queueBudget = (carrier: number, remaining: number) =>
   (remaining + 1) * (REQUEUE + Math.ceil(fullCutCarriers * carrier / MAX_SYNC_ITEMS));
 const lapsesOf = (s: SyncInfo) => Math.max(0, (s.redeliveries ?? 0) - Number(!!s.nativeFailed));
+
+// Both builds must be able to reconstruct a deferred proof from the same
+// immutable sources. An expired item may have only a dated handled outcome.
+function priorBatchProof(state: BridgeState, id: string) {
+  const m = state.messages[id], batchId = m?.sync?.batchId;
+  if (!m || !batchId || m.hash !== state.messageIds?.[id]?.hash) return;
+  const carrier = state.messages[batchId], parent = state.receipts[batchId];
+  if (!carrier?.syncBatch?.itemIds.includes(id) || parent?.state !== 'complete' ||
+      !parent.ackMessageId || !parent.completedAt) return;
+  const ack = state.messages[parent.ackMessageId], e = ack?.envelope;
+  if (e?.kind !== 'ack' || e.id !== parent.ackMessageId || e.correlationId !== batchId ||
+      e.from !== carrier.envelope.to || e.to !== carrier.envelope.from || e.threadId !== carrier.envelope.threadId ||
+      m.envelope.from !== e.to || m.envelope.to !== e.from || ack?.syncBatchOutcome?.batchMessageId !== batchId) return;
+  const item = ack.syncBatchOutcome.items.find(i => i.messageId === id);
+  const receipt = state.receipts[id];
+  if (item?.disposition !== 'handled' || !(item.handledAt ||
+      (receipt?.state === 'complete' && receipt.viaBatch === batchId && receipt.batchAckMessageId === e.id))) return;
+  return { sender: m.envelope.from, ackId: e.id, batch: true, at: parent.completedAt };
+}
+
+export function restoreBatchProofs(state: BridgeState): void {
+  for (const [id, m] of Object.entries(state.messages)) {
+    const entry = state.messageIds?.[id];
+    if (!m.sync?.batchId || !entry || entry.confirmation || state.senderOutbox?.[id]) continue;
+    const proof = priorBatchProof(state, id);
+    if (proof) entry.confirmation = proof;
+  }
+}
 
 // Recompute under the existing writer lock, including work admitted by older
 // versions. No counters to migrate, double-release on retry, or lose on restart.
@@ -94,7 +122,9 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
         needsRegister = true;
       }
       const ackId = r?.batchAckMessageId ?? r?.ackMessageId;
-      if (r?.state === 'complete' && ackId && state.messageIds?.[id])
+      const prior = priorBatchProof(state, id);
+      if (prior) prerequisites += field('confirmation', prior);
+      else if (r?.state === 'complete' && ackId && state.messageIds?.[id])
         prerequisites += field('confirmation', { sender: e.from, ackId, batch: false, at: r.completedAt });
     }
     if (r?.state === 'complete' || (claimsOnly && !r)) continue;
@@ -119,6 +149,8 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
           prerequisites += field('reconciliation', 'batch');
       }
       if (b.ackedAt || b.reclaimedAt) continue;
+      // Retirement of an expired claim must not depend on a new lease.
+      if (r?.state === 'claimed') prerequisites += field('reclaimedAt', Number.MAX_SAFE_INTEGER);
       // Reading a claimed batch is a prerequisite to completing it. Spend
       // its existing allowance on presentation without requiring a new lease.
       if (b.offeredAt === undefined) prerequisites += 384 + 128 * b.itemIds.length;
@@ -137,14 +169,18 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
         reserve += retries(e.to, b.recovery?.generation);
         if (!m.jobIds.length) reserve += dispatch;
         if (!b.rehomedTo) reserve += 256;
-        // On expiry the item and presentation allowances transfer back
-        // to the pending queue. Budget the carrier(s), native option and
-        // queue links only for originals that can outlive this batch.
-        const end = Date.parse(e.expiresAt as string);
+      }
+      // Fence work per original. A single held item prevents a new claim
+      // on the whole carrier, but does not prevent its peers requeueing.
+      if (claim) {
+        // Damage can retire a carrier before its deadline. Every surviving
+        // original may then requeue, even one due to expire before the carrier.
+        const end = b.itemIds.every(key => state.messages[key]) ? Date.parse(e.expiresAt as string) : -Infinity;
         const groups = new Set<number>();
         for (const key of b.itemIds) {
           const original = state.messages[key];
-          if (!original?.sync || !(Date.parse(original.envelope.expiresAt as string) > end)) continue;
+          if (!original?.sync || original.reconciliation || state.receipts[key] ||
+              !(Date.parse(original.envelope.expiresAt as string) > end)) continue;
           const remaining = Math.max(0, 1 - lapsesOf(original.sync));
           const budget = cuts(remaining) * carrier;
           if (!groups.has(remaining)) { groups.add(remaining); reserve += budget; }
@@ -209,6 +245,29 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
   return { work: reserve, prerequisites };
 }
 
+// Only the full admission budget funds recipient-wide queue maintenance.
+// An earlier writer may have issued a claim without that budget. Its exact
+// read must be able to spend just the protected presentation allowance.
+export function claimRecoveryOnly(state: BridgeState, id: string): boolean {
+  const claimed = state.receipts[id]?.state === 'claimed';
+  return bytes(state) + completionReserve(state, !claimed) > MAX_STATE_BYTES;
+}
+
+// Queue maintenance is speculative until the writer accepts its whole
+// post-image. If an older row is short of space, retry only the protected
+// work under a fresh lock. No network calls, publications or leases may
+// escape the first transaction. Never mask a funded writer's invariant error.
+export async function queueMaintenance<T>(store: Store, run: (state: BridgeState, protectedOnly: boolean) => T): Promise<T> {
+  try { return await store.transaction(state => run(state, false)); }
+  catch (error) {
+    if (!(error instanceof BridgeError && error.code === 'bridge_store_capacity_reached')) throw error;
+    return store.transaction(state => {
+      if (bytes(state) + completionReserve(state) <= MAX_STATE_BYTES) throw error;
+      return run(state, true);
+    });
+  }
+}
+
 // The pending native allowance already includes each new job, queue
 // pointer and direct receipt. Price independent recovery before splitting
 // the window. If it cannot fit, use the already-funded rollback batch.
@@ -257,18 +316,24 @@ function deferInventory(old: BridgeState, state: BridgeState): BridgeState {
   if (entries.length || (old.legacyUnresolved && state.legacyUnresolved))
     projection.legacyUnresolved = Object.fromEntries(entries);
   else delete projection.legacyUnresolved;
-  // A matching older receipt and its own ACK prove completion on both builds.
-  // Only defer a redundant backfill while both sources remain. Never
-  // defer a new completion, an existing proof or a batch disposition.
-  for (const [id, prior] of Object.entries(old.receipts)) {
-    if (prior.state !== 'complete' || !prior.ackMessageId || old.messageIds?.[id]?.confirmation ||
-        old.senderOutbox?.[id] || old.legacyUnresolved?.[id]) continue;
-    const entry = state.messageIds?.[id], m = state.messages[id], receipt = state.receipts[id];
-    const ack = state.messages[prior.ackMessageId]?.envelope;
-    if (!entry?.confirmation || entry.confirmation.batch || entry.confirmation.ackId !== prior.ackMessageId ||
-        !m || m.sync || receipt?.state !== 'complete' || receipt.ackMessageId !== prior.ackMessageId ||
-        ack?.kind !== 'ack' || ack.id !== prior.ackMessageId || ack.correlationId !== id ||
-        ack.from !== m.envelope.to || ack.to !== m.envelope.from || ack.threadId !== m.envelope.threadId) continue;
+  // Defer only a second copy. The original proof must predate this
+  // transaction and remain recoverable on both builds after retention.
+  for (const [id, entry] of Object.entries(state.messageIds ?? {})) {
+    const proof = entry.confirmation;
+    if (!proof || old.messageIds?.[id]?.confirmation || old.senderOutbox?.[id] || old.legacyUnresolved?.[id]) continue;
+    if (proof.batch) {
+      const before = priorBatchProof(old, id), after = priorBatchProof(state, id);
+      if (!before || !after || before.ackId !== proof.ackId || after.ackId !== proof.ackId ||
+          before.sender !== proof.sender || after.sender !== proof.sender ||
+          before.at !== proof.at || after.at !== proof.at) continue;
+    } else {
+      const prior = old.receipts[id], receipt = state.receipts[id], m = state.messages[id];
+      const ack = state.messages[proof.ackId]?.envelope;
+      if (prior?.state !== 'complete' || prior.ackMessageId !== proof.ackId || !old.messages[proof.ackId] ||
+          !m || m.sync || receipt?.state !== 'complete' || receipt.ackMessageId !== proof.ackId ||
+          ack?.kind !== 'ack' || ack.id !== proof.ackId || ack.correlationId !== id ||
+          ack.from !== m.envelope.to || ack.to !== m.envelope.from || ack.threadId !== m.envelope.threadId) continue;
+    }
     if (projection.messageIds === state.messageIds) projection.messageIds = { ...state.messageIds };
     const copy = { ...entry };
     delete copy.confirmation;

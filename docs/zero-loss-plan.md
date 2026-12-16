@@ -179,3 +179,66 @@ reservation code. Only the matching rebuilt fallback understands this storage
 format and enforces the 100-item limit. Do not revert to the old guarded
 bundle or the earlier capacity candidate. Check the pinned bundle digest,
 run the persistent Worker tests and coordinate both artifacts before cutover.
+
+### Reading a claim when space is short
+
+An exact read of an existing claim must be able to spend its own presentation
+allowance. When the expanded document and its obligations exceed the bound,
+both builds restrict that read to the requested work. They still check the
+recipient, authority, batch contents and prior holds. They leave unrelated
+expiry, native recovery and additional offers to independent queue operations.
+The scheduler can reclaim those originals once completion releases space.
+Lease expiry alone cannot authorize a second attempt at an uncertain effect.
+
+Both builds try queue maintenance under the writer lock. If the storage
+check rolls it back on an already overcommitted row, the retry takes a
+fresh lock and does only protected work. It can retire claimed carriers
+and deliver ACKs. It cannot cut a batch or offer new work. A deferred inbox
+read or scheduled flush returns `deferredForCapacity`. An empty result with
+that flag means work may still be waiting. The scheduler commits its job
+rotation before publishing and reports skipped jobs in `outboxDeferred`.
+The next tick considers those same jobs again. If even protected work
+cannot fit, the write still fails explicitly and needs reconciliation.
+
+For an older batch, a matching parent receipt and ACK must identify the
+same carrier, item and handled disposition. A live item has its own receipt.
+A late report carries the time it was handled. Keep the original evidence
+and charge the cost of a separate confirmation until the copy fits. The
+transaction that removes the original evidence must preserve the proof.
+A skipped item never acquires one. A missing item can retire a damaged
+carrier immediately, so budget every eligible survivor for requeue even
+when it expires before the old carrier.
+
+The combined Worker test starts with 180,000 physical bytes free, a partial
+legacy index (4 of 80 IDs), a 100-item claim before its first read and an
+unclaimed 10-item carrier expiring at the same time. It checks the physical
+limit and both deficits on the stored JSON in each rollout order. Completion
+must pay down the protected deficit. The next tick must recover exactly the
+ten other IDs, with no ACK for any of them.
+
+These are example byte changes measured on local synthetic Workers and a
+three-subscription retry fixture. Positive values consume space. The reserve
+column includes the protected portion, so add it only once. The rows cover
+separate fixtures and are not cumulative. IDs, timestamps and input keys
+can change the counts.
+
+| Transition | Stored bytes | Reserve bytes | Required behavior under pressure |
+| --- | ---: | ---: | --- |
+| Initialize ten missing holds on an expired or previously reclaimed claim | +250 | −250 | Record every hold, including on reclaimed originals |
+| Initialize with 76 missing index entries and their sources intact | 0 | 0 | Keep existing entries and defer only redundant copies |
+| Admit one urgent message with room | +2,267 | +17,915 | Refuse unfunded intake atomically (0, 0) |
+| Claim a single-item carrier before reading | +234 | −9,825 | Grant a new lease only when protected work fits |
+| Retire an expired claimed batch with its originals already fenced | +28 | −31 for the timestamp alone | Release the expired carrier allowance and keep every hold |
+| Defer an overdue non-ACK job with no room for rotation | 0 | 0 | Leave the job pending and report it before publishing anything |
+| Defer a redundant legacy batch confirmation | 0 | 0 | Keep its cost reserved and preserve the source ACK |
+| Repeat an urgent or batch claim after the lease expires | 0 | 0 | Leave uncertain work fenced |
+| Read 100 claimed items on candidate, then switch to fallback | +13,949 | −18,559 | Present the claim, defer unrelated requeue. Fallback reread costs zero |
+| Read the same claim first on fallback | +8,574 | −13,184 | Preserve the remaining retention allowance |
+| Reread on candidate after fallback | +5,375 | −5,375 | Apply retention without increasing debt |
+| Complete on fallback after candidate read | +98,715 | −222,031 | Persist one ACK and all 100 dispositions |
+| Complete on candidate after fallback read | +98,879 | −222,146 | Reduce the protected deficit in this order too |
+| Repeat completion on candidate | −5,260 | −115 | Restore retention and return the same ACK |
+| Deliver the return ACK | +190 | −874 | Spend the reserved job allowance |
+| First pre-dispatch urgent retry | +2,718 | −3,301 | Retry only when safe. Later replacement releases 160 and reserves 70 |
+| Reclaim the ten unrelated originals after completion on fallback | +4,148 | −233,608 | Put each original in one replacement batch |
+| Retention after 25 hours in that rollout order | −168,116 | −611,139 | Keep confirmation proof and unresolved inventory |
