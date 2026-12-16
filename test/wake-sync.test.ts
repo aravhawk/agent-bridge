@@ -1718,6 +1718,24 @@ async function strandMany(f: Fx, n: number) {
   }
   return out;
 }
+test('a full 100-item flush leaves stranded batches unmarked for the next run', async () => {
+  const f = await fixture({ legacyCarriers: true });
+  const [stranded] = await strandMany(f, 1);
+  for (let i = 0; i < 100; i++) {
+    if (i && i % 10 === 0) f.advance(MINUTE + 1);
+    await f.send(f.sync('jarvis', { subject: 'fresh' + i }));
+  }
+  f.set(noon + 5000);
+  const { dispatch } = await f.bridge.flushSync(), carrier = dispatch[0]!;
+  await f.bridge.markSyncDispatched(dispatch);
+  assert.equal(f.snapshot().messages[carrier]!.syncBatch!.itemIds.length, 100);
+  assert.equal(f.snapshot().messages[carrier]!.syncBatchIds, undefined);
+  await f.receive(carrier);
+  assert.equal(f.snapshot().messages[stranded!.batch!]!.syncBatch!.rehomedTo, undefined);
+  f.advance(HOUR);
+  assert.deepEqual((await f.bridge.flushSync()).dispatch, [stranded!.batch]);
+});
+
 test('completion capacity (repro): 33 stranded batches re-homed at one run stay completable with the documented flow', async () => {
   const f = await fixture({ legacyCarriers: true });
   await strandMany(f, 33);
@@ -3142,6 +3160,23 @@ test('an early urgent callback retries in place and repeated queue deliveries ne
   assert.equal(published.size, 5);
 });
 
+test('overflow remains queued for the next binding Jarvis batch', async () => {
+  const f = await fixture({ recipients: ['jarvis'] });
+  for (let i = 0; i < 101; i++) {
+    if (i && !(i % 10)) f.advance(MINUTE + 1);
+    await f.send(f.sync('friday', { text: 'Update ' + i }));
+  }
+  f.set(noon);
+  const first = (await f.bridge.flushSync()).dispatch[0]!;
+  assert.equal(f.snapshot().messages[first]!.syncBatch!.itemIds.length, 100);
+  assert.equal(Object.keys(f.snapshot().syncQueues!.jarvis!.pending).length, 1);
+  await f.bridge.markSyncDispatched([first]);
+  await f.receive(first, jarvis);
+  f.set(noon + 2 * HOUR);
+  const second = (await f.bridge.flushSync()).dispatch[0]!;
+  assert.equal(f.snapshot().messages[second]!.syncBatch!.itemIds.length, 1);
+});
+
 test('100 superseded or expired copies leave the live queue without losing sender evidence or blocking the next send', async () => {
   const f = await fixture(), threadId = randomUUID(), sent: Draft[] = [];
   for (let i = 0; i < 100; i++) {
@@ -3149,7 +3184,8 @@ test('100 superseded or expired copies leave the live queue without losing sende
     const m = f.sync('jarvis', i % 2 ? { subject: 'Update ' + (i % 4) } : { threadId });
     await f.send(m); sent.push(m);
   }
-  await assert.rejects(f.send(f.message()), /message_capacity_reached/);
+  f.advance(MINUTE + 1);
+  assert.equal((await f.send(f.message())).queued, true);
   f.advance(6 * 86400000 + HOUR);
   const first = sent[0]!;
   const sender = await f.bridge.status(jarvis, { messageId: first.id });
@@ -3157,7 +3193,7 @@ test('100 superseded or expired copies leave the live queue without losing sende
   assert.ok(sender.sync?.supersededBy);
   assert.equal(sender.needsAttention, false);
   const archived = f.snapshot().senderArchive!;
-  assert.equal(Object.keys(archived).length, 100);
+  assert.equal(Object.keys(archived).length, 101);
   assert.ok(sent.every(m => archived[m.id]?.envelope.text === m.text));
   assert.equal((await f.send(f.message(), who('jarvis', f.clock() + HOUR))).duplicate, false);
   f.advance(2 * 86400000);

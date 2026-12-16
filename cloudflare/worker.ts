@@ -59,6 +59,9 @@ export class BridgeObject extends DurableObject<Bindings> {
         switch (c.operation) {
           case 'identity': return Response.json({ identity: this.store.identity });
           case 'status': return Response.json(this.store.status());
+          case 'slots':
+            if (c.revision !== undefined && typeof c.revision !== 'number') throw Error();
+            return Response.json(this.store.slots(c.revision), { headers: { 'cache-control': 'no-store' } });
           case 'inspect': if(typeof c.revision!=='number')throw Error();return Response.json(this.store.inspect(c.revision));
           case 'import': return Response.json(this.store.importFrozen(c.transfer, keyIdentity(key)));
           case 'activate':

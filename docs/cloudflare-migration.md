@@ -190,6 +190,16 @@ inspect contain private metadata/state and require the migration authorization p
 No coordinator is mounted remotely. Operator phase evidence and private transfer
 transport still need remote wiring/review.
 
+For a metadata-only inventory, POST `{"operation":"slots"}` to `/migration`
+with the same migration authorization. An optional numeric `revision` pins
+the active snapshot. One SELECT returns the revision, snapshot time, counts
+and retained daily non-ACK IDs (including batch pointers), directions, ages,
+states, legacy flags and stored retention deadlines. Times are Unix milliseconds
+and ages are elapsed milliseconds. An optional `syncHoldUntil` is the upper
+bound of a current SYNC hold. Deadlines do not guarantee physical cleanup.
+`delivered` denotes batch routing or pointer acceptance. Only `acked` proves
+confirmation. The operation never initializes storage or performs cleanup.
+
 The PG destination measures its actual JSONB text size before reverse transfer;
 SQLite-to-SQLite rehearsal alone does not qualify that constraint. Every module's
 state and pending job evidence is copied without resetting identities or revisions.

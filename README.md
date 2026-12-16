@@ -424,8 +424,8 @@ does not prove any of those operations succeeded.
 ## Limitations
 
 - Exactly two peers and one owner (a single allowed subject), with state in
-  one database row: sized for one owner's traffic (at most 100 live messages,
-  with backpressure beyond that).
+  one database row: sized for one owner's traffic (100 direct sources per dispatch
+  window, with durable overflow within the 4 MiB store).
 - The OAuth issuer must be a bare HTTPS origin serving `/.well-known/jwks.json`.
 - Queueing uses Vercel Queues (`queue/v2beta` triggers).
 

@@ -160,6 +160,8 @@ export interface SyncBatch {
   rollbackRetention?: Record<string, Millis>;
   ackedAt?: Millis;
   reclaimedAt?: Millis;
+  /** Retention removed an item only after the carrier expired. */
+  prunedAfterExpiry?: true;
   rehomedTo?: string;
   rehomedAt?: Millis;
   outcome?: SyncBatchOutcome;
@@ -380,7 +382,7 @@ export interface BridgeState {
 /** A synchronous state transition under the store's row lock. */
 export type Transition<T> = (state: BridgeState) => T;
 export interface Store {
-  transaction<T>(operation: Transition<T>): Promise<T>;
+  transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T>;
 }
 
 // --- Delivery adapter evidence -------------------------------------------------

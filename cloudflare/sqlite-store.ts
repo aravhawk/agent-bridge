@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { slotSnapshot } from './slots.ts';
 import { BridgeError } from '../src/policy.ts';
 import type { BridgeState, Store, Transition } from '../src/types.ts';
-
-export const MAX_STATE_BYTES = 4 * 1024 * 1024;
+import { commitDocument, expandOutbox, MAX_STATE_BYTES } from '../src/completion-capacity.ts';
+export { MAX_STATE_BYTES };
 export interface SqlStorage {
   exec(sql: string, ...values: (string | number | null)[]): { toArray(): Record<string, unknown>[] };
 }
@@ -12,10 +13,13 @@ export interface Transfer {
   format: 'bridge-transfer/1'; document: string; revision: number; epoch: string; keyId: string; target: string; handoff: string; checksum: string;
 }
 const fail = (code: string): never => { throw new BridgeError(code, 503); };
-export function serialize(state: BridgeState): string {
+function validate(state: BridgeState) {
   if (!state || state.version !== 1 || ['messages', 'subscriptions', 'jobs', 'receipts'].some(k => {
     const v = state[k as keyof BridgeState]; return !v || typeof v !== 'object' || Array.isArray(v);
   })) fail('storage_version_mismatch');
+}
+export function serialize(state: BridgeState): string {
+  validate(state);
   const text = JSON.stringify(state);
   if (Buffer.byteLength(text) > MAX_STATE_BYTES) fail('bridge_store_capacity_reached');
   return text;
@@ -57,15 +61,28 @@ export class SQLiteStore implements Store {
     const row=this.row();if(!row||row.mode!=='active'||row.revision!==revision)return fail('migration_revision_conflict');
     return {document:row.document,revision};
   }); }
+  slots(revision?: number) {
+    // A dormant object has no table. Keep this route read-only even then.
+    if (!this.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_state'").toArray().length)
+      return fail('migration_revision_conflict');
+    // A single SELECT gives a consistent document and revision. row() runs
+    // DDL and transaction() rewrites the document even for a no-op.
+    const row = this.storage.sql.exec("SELECT document,revision FROM bridge_state WHERE id=1 AND mode='active'").toArray()[0];
+    if (!row || typeof row.document !== 'string' || typeof row.revision !== 'number' ||
+        (revision !== undefined && row.revision !== revision)) return fail('migration_revision_conflict');
+    return slotSnapshot(JSON.parse(row.document) as BridgeState, row.revision, Date.now());
+  }
   async validateCapacity(document:string) { let state:BridgeState;try{state=JSON.parse(document);}catch{fail('migration_invalid');}serialize(state!); }
-  async transaction<T>(operation: Transition<T>): Promise<T> {
+  async transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T> {
     return this.storage.transactionSync(() => {
       const row = this.row(); if (!row || row.mode !== 'active') return fail('storage_writer_frozen');
       const state = JSON.parse(row.document) as BridgeState;
+      expandOutbox(state);
       const output = operation(state);
       if ((output as { then?: unknown } | null)?.then) return fail('async_storage_operation_forbidden');
       if (row.revision >= Number.MAX_SAFE_INTEGER) return fail('storage_revision_exhausted');
-      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', serialize(state));
+      validate(state);
+      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document, mode));
       return structuredClone(output);
     });
   }

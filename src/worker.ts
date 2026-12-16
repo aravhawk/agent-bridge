@@ -1,16 +1,43 @@
+import { queueMaintenance } from './completion-capacity.ts';
 import { directWork, dispatchHeld } from './reconciliation.ts';
 import { randomUUID } from 'node:crypto';
 import { BridgeError, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
 import { subscriptionAccessAllowed, messageAccessAllowed, testEnvelopeAllowed } from './access.ts';
 import { signedHeaders } from './webhook.ts';
 import { EVENTS_PEER, PEER_IDS, peerCode } from './config.ts';
-import { URGENT_RETRY_MS } from './outbox.ts';
+import { confirmed, URGENT_RETRY_MS } from './outbox.ts';
 import { syncReceiptRecoveryAllowed } from './sync.ts';
 import type { DenialView } from './access.ts';
 import type { Protector, TransportRequest } from './webhook.ts';
 import type { WebhookSend } from './webhook-sender.ts';
 import type { BridgeState, Job, Millis, PolicyIds, Role, SealedCallback, Store, StoredMessage, Subscription,
   TransportOutcome } from './types.ts';
+
+// Overflow stays in the durable outbox. Recompute under the lease lock so
+// an ACK or a terminal job releases its place without a promotion write.
+// ACKs and batch pointers must be able to drain independently of direct work.
+function waitsForCapacity(state: BridgeState, message: StoredMessage, now: Millis, policies: PolicyIds | undefined): boolean {
+  if (!directWork(message)) return false;
+  // Urgent work precedes native FYIs. Share one global window evenly
+  // between backlogged peers and lend idle places to the busier peer.
+  const eligible = Object.values(state.messages).filter(other => directWork(other) &&
+    !confirmed(state, other.envelope.id) && messageAccessAllowed(state, other, policies, now) &&
+    other.jobIds.some(id => {
+      const job = state.jobs[id];
+      return job?.state === 'pending' || job?.state === 'leased';
+    }));
+  if (eligible.length <= 100) return false;
+  const urgent = eligible.filter(m => !m.sync);
+  const pool = message.sync ? eligible.filter(m => m.sync) : urgent;
+  const room = message.sync ? 100 - urgent.length : 100;
+  if (room <= 0) return true;
+  const same = pool.filter(m => m.envelope.to === message.envelope.to);
+  const half = Math.floor(room / 2);
+  const share = half + (message.envelope.to === EVENTS_PEER ? room % 2 : 0);
+  const limit = Math.max(share, room - (pool.length - same.length));
+  return same.filter(m => m.storedAt < message.storedAt ||
+    (m.storedAt === message.storedAt && m.envelope.id < message.envelope.id)).length >= limit;
+}
 
 /** Adapter evidence under DELIVERY_TRANSPORT_OUTCOME (restricted adapters mark one-shot sends terminal). */
 interface AdapterOutcome { terminal?: boolean; error?: string }
@@ -99,6 +126,11 @@ export class DeliveryWorker {
       }
       if (dispatchHeld(state, message, job)) {
         job.state = 'dead'; job.lastError = 'needs_reconciliation'; return null;
+      }
+      if (waitsForCapacity(state, message, now, this.messagePolicyIds)) {
+        job.state = 'pending'; job.leaseId = null; job.leaseUntil = null;
+        job.dueAt = Math.min(now + URGENT_RETRY_MS, message.authorization.expiresAt);
+        return null;
       }
       if (directWork(message)) job.beforeDispatch = true;
       job.state = 'leased'; job.leaseId = randomUUID(); job.leaseUntil = now + this.leaseMs; job.attempts++;
@@ -258,7 +290,7 @@ const jobPriority = (state: BridgeState, job: Job): number => {
 export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, now: Millis,
   { pendingGraceMs = 0, limit = 100 }: { pendingGraceMs?: number; limit?: number } = {}): Promise<{ scheduled: number; failed: number; deferred: number }> {
   if (typeof enqueueJob !== 'function') throw new BridgeError('queue_configuration_required', 503);
-  const { picked, eligible } = await store.transaction(state => {
+  const { picked, eligible } = await queueMaintenance(store, (state, protectedOnly) => {
     // Receipt-recovery jobs were already reserved with their conservative
     // backoff; a lost initial enqueue must not add the ordinary grace again.
     const due = Object.values(state.jobs).filter(job => (job.state === 'pending' &&
@@ -267,14 +299,20 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
       (job.state === 'leased' && (job.leaseUntil as Millis) <= now));
     due.sort((a, b) => (a.reofferedAt ?? 0) - (b.reofferedAt ?? 0) || jobPriority(state, a) - jobPriority(state, b) ||
       a.dueAt - b.dueAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    return { picked: due.slice(0, limit).map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
+    // Persist normal rotation before publication. Under pressure, even
+    // an ACK rotation timestamp can crowd out another claim. Walk the
+    // sorted ACK backlog one page per five-minute scheduler interval
+    // without growing the row. Duplicate hints are safe across retries.
+    const jobs = protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due;
+    const page = protectedOnly && limit > 0 && jobs.length > limit
+      ? Math.floor(now / 300000) % Math.ceil(jobs.length / limit) : 0;
+    const selected = jobs.slice(page * limit, (page + 1) * limit);
+    if (!protectedOnly) for (const job of selected) job.reofferedAt = now;
+    return { picked: selected.map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
   });
   let scheduled = 0, failed = 0;
   for (const job of picked) {
     try { await enqueueJob(job.id, job.dueAt); scheduled++; } catch { failed++; }
-  }
-  if (picked.length) {
-    await store.transaction(state => { for (const { id } of picked) if (state.jobs[id]) state.jobs[id].reofferedAt = now; });
   }
   return { scheduled, failed, deferred: eligible - picked.length };
 }

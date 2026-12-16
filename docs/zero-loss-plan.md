@@ -85,9 +85,11 @@ authority leaves the work unresolved and visible to the sender.
 Each retention transaction checks for retained direct messages admitted by
 older code before pruning. It records unresolved original IDs, expiry and
 recovery state in `legacyUnresolved`. This includes arrivals after an initial
-inventory. Matching confirmations clear entries. The register grants no
-access and schedules no work. It cannot reconstruct data already pruned by
-an old writer. No public enumeration or live reconciliation is enabled.
+inventory. While older claims are underfunded, a retained original can
+stand in for a new index entry as described below. Matching confirmations
+clear entries. The register grants no access and schedules no work. It
+cannot reconstruct data already pruned by an old writer. No public enumeration
+or live reconciliation is enabled.
 
 Use the historical dependencies prepared by the Worker qualification step in
 `.github/workflows/ci.yml`. Run `sh scripts/rollback/build.sh "$recovery" "$output"`
@@ -117,6 +119,130 @@ outage can still delay a batch past expiry. The four early checks back off
 from five to forty minutes. Unconfirmed items remain visible, even after
 expiry, withdrawal or replacement by a newer update. When ordinary
 cleanup runs, move terminal copies to a sender archive. They no longer
-occupy the 100 live slots. Keep replacement links for collapsed updates.
+occupy dispatch slots. Keep replacement links for collapsed updates.
 The archive shares the existing 4 MiB store limit. Storage exhaustion rejects
 writes explicitly. This change adds no automatic deletion of unconfirmed data.
+
+## Space for receipts during a rollout
+
+Both replacement builds count the bytes in the durable document and reserve
+room for each outstanding claim, its completion, the correlated ACK, the
+return jobs and the ACK's terminal receipt. The writer recomputes the total
+under the same lock as a send, flush or completion. It includes work that
+arrived under the previous version. If a new message would exceed 4 MiB, the
+write fails explicitly before admission. An early queue callback for that ID
+cannot find work to dispatch. A retry of a committed completion returns its
+existing ACK.
+
+The batch limit is 100 original items across the carrier and all attached
+batches, with at most 32 batch IDs. Both builds leave excess work in its
+existing queue or batch for the next eligible window. They keep uncertain
+work fenced by original ID. Each skipped item stays unconfirmed.
+
+A previous writer could leave less than one ACK's worth of free space. If
+that happens the writer can store an identical outbox envelope as a reference
+to its original in the same row. It checks the ID, hash and exact envelope
+before folding. Every write expands references first, so normal retention
+still preserves the sender's copy. While over budget, new admissions stop,
+and a new claim must leave enough space to complete all claims. If even
+lossless sharing cannot fit a write, it fails explicitly and requires operator
+reconciliation. Never discard items to make space.
+
+The storage invariant is `stored bytes + prerequisites + outstanding work
+≤ 4,194,304`. Count UTF-8 bytes of the serialized row, including normalized
+and JSON-escaped queue keys. Prerequisites include recording
+old IDs and ACKs, updating expired holds, presenting claimed batches,
+restoring retention deadlines and sending return ACKs. Writing those fields
+spends the allowance already reserved for them. An expired batch that
+still has a claim must retain the hold on each original item.
+
+An older row may start above that budget. Compare the same compact form
+before and after each write. The stored row itself must always fit, and
+the excess over the budget cannot increase. Protect prerequisites and
+already claimed work first. If those alone exceed available space, take
+no new receiver leases. A write that increases stored bytes plus prerequisites
+must complete an existing claim and strictly reduce both outstanding claim
+cost and the protected shortfall.
+
+During that shortage, a retained original with the same ID and expiry can
+stand in for a new inventory entry. A previously completed receipt
+and its matching ACK can stand in for a new copy of their proof. Keep both
+costs reserved. Existing holds, new completions and previously saved proofs
+stay recorded. The next retention pass scans the originals again and
+must save the entry in the same transaction that removes an unresolved
+source. If the write cannot fit, the whole transaction fails. Checking a
+status or replaying a completion never authorizes a second effect.
+
+Build the fallback from the same reviewed revision as the candidate.
+The rollback recipe applies both patches to a35763b and includes the shared
+reservation code. Only the matching rebuilt fallback understands this storage
+format and enforces the 100-item limit. Do not revert to the old guarded
+bundle or the earlier capacity candidate. Check the pinned bundle digest,
+run the persistent Worker tests and coordinate both artifacts before cutover.
+
+### Reading a claim when space is short
+
+An exact read of an existing claim must be able to spend its own presentation
+allowance. When the expanded document and its obligations exceed the bound,
+both builds restrict that read to the requested work. They still check the
+recipient, authority, batch contents and prior holds. They leave unrelated
+expiry, native recovery and additional offers to independent queue operations.
+The scheduler can reclaim those originals once completion releases space.
+Lease expiry alone cannot authorize a second attempt at an uncertain effect.
+
+Both builds try queue maintenance under the writer lock. If the storage
+check rolls it back on an already overcommitted row, the retry takes a
+fresh lock and leaves the queue unchanged. While claims are underfunded,
+maintenance may retire a carrier only if the compact row does not grow
+or the result fully funds protected work. Pruning after carrier expiry
+preserves that expiry as the earliest possible requeue time. Earlier
+damage still reserves immediate recovery for every eligible survivor. A deferred inbox
+read or scheduled flush returns `deferredForCapacity`. An empty result with
+that flag means work may still be waiting. The scheduler normally commits
+rotation before publishing. The read-only retry offers only ACKs, one
+page per five-minute interval, and reports skipped jobs in `outboxDeferred`.
+The next tick considers those same jobs again. If even protected work
+cannot fit, the write still fails explicitly and needs reconciliation.
+
+For an older batch, a matching parent receipt and ACK must identify the
+same carrier, item and handled disposition. A live item has its own receipt.
+A late report carries the time it was handled. Keep the original evidence
+and charge the cost of a separate confirmation until the copy fits. The
+transaction that removes the original evidence must preserve the proof.
+A skipped item never acquires one. A missing item can retire a damaged
+carrier immediately, so budget every eligible survivor for requeue even
+when it expires before the old carrier.
+
+The combined Worker test starts with 180,000 physical bytes free, a partial
+legacy index (4 of 80 IDs), a 100-item claim before its first read and an
+unclaimed 10-item carrier expiring at the same time. It checks the physical
+limit and both deficits on the stored JSON in each rollout order. Completion
+must pay down the protected deficit. The next tick must recover exactly the
+ten other IDs, with no ACK for any of them.
+
+These are example byte changes measured on local synthetic Workers and a
+three-subscription retry fixture. Positive values consume space. The reserve
+column includes the protected portion, so add it only once. The rows cover
+separate fixtures and are not cumulative. IDs, timestamps and input keys
+can change the counts.
+
+| Transition | Stored bytes | Reserve bytes | Required behavior under pressure |
+| --- | ---: | ---: | --- |
+| Initialize ten missing holds on an expired or previously reclaimed claim | +250 | −250 | Record every hold, including on reclaimed originals |
+| Initialize with 76 missing index entries and their sources intact | 0 | 0 | Keep existing entries and defer only redundant copies |
+| Admit one urgent message with room | +2,267 | +17,915 | Refuse unfunded intake atomically (0, 0) |
+| Claim a single-item carrier before reading | +234 | −9,825 | Grant a new lease only when protected work fits |
+| Retire an expired claimed batch with its originals already fenced | +28 | −31 for the timestamp alone | Release the expired carrier allowance and keep every hold |
+| Defer an overdue non-ACK job with no room for rotation | 0 | 0 | Leave the job pending and report it before publishing anything |
+| Defer a redundant legacy batch confirmation | 0 | 0 | Keep its cost reserved and preserve the source ACK |
+| Repeat an urgent or batch claim after the lease expires | 0 | 0 | Leave uncertain work fenced |
+| Read 100 claimed items on candidate, then switch to fallback | +13,949 | −18,559 | Present the claim, defer unrelated requeue. Fallback reread costs zero |
+| Read the same claim first on fallback | +8,574 | −13,184 | Preserve the remaining retention allowance |
+| Reread on candidate after fallback | +5,375 | −5,375 | Apply retention without increasing debt |
+| Complete on fallback after candidate read | +98,715 | −222,031 | Persist one ACK and all 100 dispositions |
+| Complete on candidate after fallback read | +98,879 | −222,146 | Reduce the protected deficit in this order too |
+| Repeat completion on candidate | −5,260 | −115 | Restore retention and return the same ACK |
+| Deliver the return ACK | +190 | −874 | Spend the reserved job allowance |
+| First pre-dispatch urgent retry | +2,718 | −3,301 | Retry only when safe. Later replacement releases 160 and reserves 70 |
+| Reclaim the ten unrelated originals after completion on fallback | +4,148 | −233,608 | Put each original in one replacement batch |
+| Retention after 25 hours in that rollout order | −168,116 | −611,139 | Keep confirmation proof and unresolved inventory |

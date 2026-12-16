@@ -1,3 +1,4 @@
+import { nativeDispatchFits } from './completion-capacity.ts';
 import { held, holdClaim } from './reconciliation.ts';
 import { retryUrgent, urgentAllowed } from './outbox.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,7 +24,7 @@ export interface SyncItemDisposition {
 export interface BatchAckEvidence { claimId: string; hostedEventId: unknown; hostedTurnId: unknown; via?: string | undefined;
   itemDispositions?: SyncItemDisposition[] }
 export interface FlushOutcome { recipient: Role; outcome: string; reason?: string; items?: number; rehomedBatches?: number }
-export interface FlushResult { boundary: Millis; results: FlushOutcome[]; dispatch: string[] }
+export interface FlushResult { deferredForCapacity?: boolean; boundary: Millis; results: FlushOutcome[]; dispatch: string[] }
 
 // WAKE/SYNC delivery classes, default off. Only recipients named in
 // BRIDGE_WAKE_SYNC_RECIPIENTS queue SYNC data. ACKs are unchanged: every
@@ -48,6 +49,7 @@ export const SYNC_TIME_ZONE = 'America/Chicago';
 // batch is attached to, or held by, one message stays within it, so the
 // documented read -> claim -> complete flow always fits one completion.
 export const MAX_SYNC_BATCH_IDS = 32;
+export const MAX_SYNC_ITEMS = 100;
 // One original notification generation plus at most four receipt-recovery
 // generations. Recovery jobs have ONE transport attempt each (original jobs
 // keep their existing five-attempt limit), so this is not a physical exactly-
@@ -366,6 +368,10 @@ function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void 
     }
     if (b.reclaimedAt) continue;
     b.reclaimedAt = now;
+    // A claim can present every item at the same instant. Retiring that
+    // carrier need not cost space for a third copy of the same evidence.
+    if (b.livePresentedAt && Object.entries(b.livePresentedAt).every(([id, at]) =>
+      at === b.presentedAt && at === state.messages[id]?.sync?.livePresentedAt)) delete b.livePresentedAt;
     for (const id of b.itemIds) {
       const item = state.messages[id];
       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
@@ -402,6 +408,21 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
+// Expiring carriers and stale slots may release bytes needed for an ACK.
+// Commit that cleanup without cutting, presenting or dispatching new work.
+export function pruneQueues(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, role?: Role): void {
+  // Requeueing survivors can grow the row. Keep retention alone if that
+  // would spend its savings. Queue cleanup never changes outbox folding.
+  const cleaned = structuredClone(state);
+  for (const recipient of role ? [role] : PEER_IDS) {
+    if (queueOf(cleaned, recipient)) livePending(cleaned, recipient, policyIds, now);
+  }
+  if (Buffer.byteLength(JSON.stringify(cleaned)) <= Buffer.byteLength(JSON.stringify(state))) Object.assign(state, cleaned);
+}
+export function deferFlush(now: Millis): FlushResult {
+  return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
+}
+
 // Bring a recipient's SYNC state up to date before any read, claim or flush.
 export function reconcileSync(state: BridgeState, recipient: Role, policyIds: PolicyIds | null | undefined, now: Millis): void {
   reclaimExpired(state, recipient, now);
@@ -443,7 +464,7 @@ export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMess
 // publication is recovered from these same pending jobs by the existing outbox;
 // it never resets accepted jobs or reserves a second generation.
 function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[],
-  recipients: readonly string[]): void {
+  _recipients: readonly string[]): void {
   const day = chicagoDate(now);
   for (const recipient of PEER_IDS) {
     if (results.some(r => r.recipient === recipient && ['daily_cap', 'no_destination'].includes(r.outcome))) continue;
@@ -544,7 +565,8 @@ export function cutBatch(state: BridgeState, recipient: Role, now: Millis,
   const live = livePending(state, recipient, policyIds, now).filter(m => (m.sync?.queuedAt ?? m.storedAt) < before);
   if (!live.length) return null;
   // One owner per batch so its derived authority names a single principal.
-  const owner = live.at(-1)!.authorization.owner, items = live.filter(m => m.authorization.owner === owner);
+  const owner = live.at(-1)!.authorization.owner;
+  const items = live.filter(m => m.authorization.owner === owner).slice(0, MAX_SYNC_ITEMS);
   const sender = counterpart(recipient)!, id = randomUUID(); // Recipients are peer IDs.
   const expiresAt = now + SYNC_BATCH_TTL_MS;
   let envelope!: DailyEnvelope, serialized!: string;
@@ -585,17 +607,21 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
   const batch = state.messages[batchId], b = batch?.syncBatch;
   if (!b) return null;
   if (b.itemIds.some(id => !state.messages[id])) throw new BridgeError('sync_batch_item_missing', 409);
-  if (!b.outcome) for (const id of b.itemIds) {
-    const item = state.messages[id]!, expires = Date.parse(item.envelope.expiresAt as string);
-    if (expires > now && state.receipts[id]?.state !== 'complete') (b.livePresentedAt ||= {})[id] ??= now;
-    const presented = livePresentation(state, id, expires);
-    if (presented !== undefined && item.sync) item.sync.livePresentedAt = presented;
-  }
-  // A read only offers the batch: it is shown (presentedAt) once a claim holds
-  // it, so a read whose response is lost leaves it on the redelivery paths.
-  b.offeredAt = now;
+  // A read after lease expiry is historical. Preserve the existing
+  // presentation evidence without recording another offer.
   const claim = state.receipts[batchId];
-  if (claim?.state === 'claimed' && (claim.leaseUntil ?? 0) > now) markShown(batch, now, state);
+  if (claim?.state !== 'claimed' || (claim.leaseUntil ?? 0) > now) {
+    if (!b.outcome) for (const id of b.itemIds) {
+      const item = state.messages[id]!, expires = Date.parse(item.envelope.expiresAt as string);
+      if (expires > now && state.receipts[id]?.state !== 'complete') (b.livePresentedAt ||= {})[id] ??= now;
+      const presented = livePresentation(state, id, expires);
+      if (presented !== undefined && item.sync) item.sync.livePresentedAt = presented;
+    }
+    // A read only offers the batch: it is shown (presentedAt) once a claim holds
+    // it, so a read whose response is lost leaves it on the redelivery paths.
+    b.offeredAt = now;
+    if (claim?.state === 'claimed') markShown(batch, now, state);
+  }
   return { messageId: batchId, reason: b.reason, createdAt: new Date(b.createdAt).toISOString(), acknowledged: !!b.ackedAt,
     ...(b.outcome ? { outcome: structuredClone(b.outcome) } : {}),
     items: b.itemIds.map(id => {
@@ -760,9 +786,9 @@ export function flushDue(state: BridgeState, now: Millis,
     let reason: string | null;
     if (!recipients.includes(recipient)) {
       const native: string[] = [];
-      for (const item of live) {
-        // Live items are pending SYNC data.
-        if (item.sync!.nativeFailed || !messageAccessAllowed(state, item, policyIds, now)) continue;
+      const eligible = live.filter(item => !item.sync!.nativeFailed && messageAccessAllowed(state, item, policyIds, now));
+      const fits = nativeDispatchFits(state, new Set(eligible.map(item => item.envelope.id)));
+      for (const item of fits ? eligible : []) {
         const jobIds = appendDeliveryJobs(state, item.envelope, now, { cause: 'native' });
         if (!jobIds.length) continue;
         item.jobIds = jobIds; native.push(item.envelope.id);
@@ -802,7 +828,17 @@ export function flushDue(state: BridgeState, now: Millis,
     if (!batch) { results.push({ recipient, outcome: 'no_destination' }); continue; }
     // Attach only what fits one completion, oldest first. The rest stay
     // stranded, unchanged and unmarked, and are due again at the next run.
-    const fitting = carried.slice(0, Math.max(0, attachRoom(state, batch)));
+    let itemRoom = MAX_SYNC_ITEMS - batch.syncBatch.itemIds.length;
+    for (const id of batch.syncBatchIds ?? []) {
+      const attached = state.messages[id]?.syncBatch;
+      if (attached && !attached.ackedAt && !attached.reclaimedAt) itemRoom -= attached.itemIds.length;
+    }
+    const fitting: BatchMessage[] = [], room = attachRoom(state, batch);
+    for (const other of carried) {
+      if (fitting.length >= room || other.syncBatch.itemIds.length > itemRoom) break;
+      fitting.push(other);
+      itemRoom -= other.syncBatch.itemIds.length;
+    }
     for (const other of fitting) {
       (batch.syncBatchIds ||= []).push(other.envelope.id);
       Object.assign(other.syncBatch, { rehomedTo: batch.envelope.id, rehomedAt: now });

@@ -112,7 +112,7 @@ function classification(input: In): Classification {
 // past content retention (bounded by SYNC_HOLD_MS and capacity backpressure)
 // so queued context is never silently purged before the recipient has it.
 export const SYNC_HOLD_MS = 6 * 86400000;
-function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
+export function heldForSync(state: BridgeState, m: StoredMessage, now: Millis): boolean {
   if (!(m.storedAt + SYNC_HOLD_MS > now)) return false;
   if (m.sync?.state === 'pending') return true;
   // Re-sent natively after a rollback: held until completed or recovered.
@@ -160,6 +160,7 @@ export function retainMessages(state: BridgeState, now: Millis): void {
     const item = state.messages[id];
     if (item) retainAtLeast(item, batch.retainUntil as Millis);
   }
+  const pruned = new Set<string>();
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {
@@ -171,24 +172,26 @@ export function retainMessages(state: BridgeState, now: Millis): void {
         delete state.senderOutbox![id];
       }
       for (const jobId of m.jobIds) delete state.jobs[jobId];
+      pruned.add(id);
       delete state.receipts[id]; delete state.messages[id];
     }
+  }
+  // Keep the expiry bound for recovery pricing across restarts. A missing
+  // item alone cannot tell a later writer when the batch became damaged.
+  if (pruned.size) for (const m of Object.values(state.messages)) {
+    const b = m.syncBatch;
+    if (b && !b.ackedAt && !b.reclaimedAt && Date.parse(m.envelope.expiresAt as string) <= now &&
+        b.itemIds.some(id => pruned.has(id))) b.prunedAfterExpiry = true;
   }
   for (const [id, entry] of Object.entries(state.messageIds || {})) {
     if (entry.until <= now) delete state.messageIds![id];
   }
 }
-export function checkMessageCapacity(state: BridgeState): void {
-  if (Object.values(state.messages).filter(m => dailyMessage(m.envelope) && m.envelope.kind !== 'ack').length >= 100 ||
-      Object.values(state.messageIds || {}).filter(m => m.kind !== 'ack').length >= 1000) fail('message_capacity_reached', 429);
-}
 export function reserveMessage(state: BridgeState, envelope: Envelope, hash: string, now: Millis): Millis | undefined {
   state.messageIds ||= {};
   if (state.messageIds[envelope.id]) fail('message_id_conflict', 409);
-  // At most 100 live source messages + their 100 atomic ACKs. Seven-day
-  // tombstones cap at 1,000 source IDs + their ACKs. Backpressure beats eviction
-  // that would silently allow a replay or discard an unhandled request.
-  if (envelope.kind !== 'ack') checkMessageCapacity(state);
+  // Keep replay evidence independently of dispatch capacity. The store's
+  // byte limit applies to the entire transaction, including queued work.
   // An ACK carries correlationId; its original's ID entry was reserved by this same path.
   const original = envelope.kind === 'ack' ? state.messages[envelope.correlationId as string] : null;
   const until = original ? state.messageIds[envelope.correlationId as string]!.until : now + IDEMPOTENCY_RETENTION_MS;

@@ -4,7 +4,7 @@ import { MESSAGE_PROTOCOL } from './messages.ts';
 import { BridgeError, SCOPES } from './policy.ts';
 import { ownKeys, authorizeRecipient } from './events.ts';
 import { TASK_TOOLS } from './task-integration.ts';
-import { MAX_SYNC_BATCH_IDS } from './sync.ts';
+import { MAX_SYNC_BATCH_IDS, MAX_SYNC_ITEMS } from './sync.ts';
 import type { PeerScopes } from './config.ts';
 import type { ToolDefinition } from './task-integration.ts';
 import type { JsonObject, Principal, VerifiedPrincipal } from './types.ts';
@@ -67,7 +67,7 @@ const completeSchema = pinnedObject({ messageId: idSchema, claimId: idSchema, ho
   hostedTurnId: { type: ['string', 'null'], maxLength: 160 } });
 completeSchema.properties.syncBatchIds = { type: 'array', items: idSchema, maxItems: MAX_SYNC_BATCH_IDS, uniqueItems: true,
   description: 'Batch messageIds you handled: this batch itself (direct completion; also implied) and attached batches your read returned and your claim holds. Omit to acknowledge no attached batch.' };
-completeSchema.properties.syncItemDispositions = { type: 'array', maxItems: 100, items: {
+completeSchema.properties.syncItemDispositions = { type: 'array', maxItems: MAX_SYNC_ITEMS, items: {
   ...object({ batchMessageId: idSchema, messageId: idSchema, disposition: { enum: ['handled', 'skipped_expired'] },
     handledAt: { type: 'string', format: 'date-time' } }), required: ['batchMessageId', 'messageId', 'disposition'] },
   description: 'Only for items presented live that expired before completion (sync_batch_disposition_required). Report skipped_expired if not handled, or handled with the actual handledAt timestamp before expiry. Server validates the held batch, presentation and expiry; expired original receipts stay uncompleted. Never use to skip live items.' };

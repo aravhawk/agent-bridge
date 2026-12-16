@@ -457,6 +457,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
         const failed = dispatchPending || outboxFailed || attachmentsFailed;
         const response = reply({ status: dispatchPending ? (unconfirmed ? 'dispatch_unconfirmed' : 'dispatch_pending')
           : outboxFailed ? 'outbox_pending' : attachmentsFailed ? 'attachment_cleanup_pending' : 'ok',
+          ...(flush.deferredForCapacity ? { deferredForCapacity: true } : {}),
           boundary: new Date(boundary).toISOString(),
           flushed: results.filter(r => r.outcome === 'flushed').length, capped: results.filter(r => r.outcome === 'daily_cap').length,
           redeliveredNative: results.filter(r => r.outcome === 'native').reduce((n, r) => n + (r.items as number), 0), // Native outcomes always count items.

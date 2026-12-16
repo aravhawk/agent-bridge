@@ -133,7 +133,7 @@ to an independent preview or rollback instance.
 
 There is no auto-migration and no in-memory production fallback. State is a
 single row locked per transaction, sized for a single owner's workload
-(at most 100 live source messages and a 4 MiB document).
+(100 direct sources per dispatch window and a 4 MiB document).
 
 ## Readiness gates
 
@@ -280,7 +280,7 @@ the scheduler can recover an undispatched urgent message. After the Worker
 reserves the external call, it cannot tell whether a missing reply means the
 receiver already acted. It stops automatic delivery and omits `nextRetryAt`.
 The sender copy can outlast ordinary content retention and the replay marker.
-Terminal sender copies move to an archive outside the 100 live slots. They
+Terminal sender copies move to an archive outside the dispatch window. They
 still count toward the shared 4 MiB storage limit. Full storage rejects sends.
 Expired, withdrawn and superseded copies require intervention and grant no
 permission to replay their content.
@@ -408,7 +408,7 @@ For an enabled recipient:
   is still stored. No ACK, receipt or disposition is recorded for it.
   Pending items, items in unacknowledged batches and items re-sent natively
   after a rollback but not yet completed are held past the 24-hour content
-  retention (up to 6 days, within the 100-message capacity). Only a policy
+  retention (up to 6 days, within the shared storage limit). Only a policy
   change or a durable access denial withdraws queued data (`bridge_status`
   then shows `sync.state: "withdrawn"`). When items are re-queued (live items
   of an expired, unacknowledged batch, or a failed native re-send), the newest update per
