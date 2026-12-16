@@ -536,7 +536,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), 'e7e8f98ef2c8af026630650ec05d7473996131509cdd60cf5ce0de21c71ede7b');
+  if (guarded) assert.equal(sha256(guarded), 'f3c360f6e49ccd529d743837b16792f836c1cfefd6d7fd34fdde2d724e8f37a4');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');

@@ -454,7 +454,7 @@ export class Bridge {
         !messageAccessAllowed(state, message, this.messagePolicyIds, now)) return [];
     // A claim cannot acquire more work by re-reading its ID. In debt,
     // leave other carriers and their queue slots for independent recovery.
-    const recovery = claimRecoveryOnly(state, message.envelope.id);
+    const recovery = claimRecoveryOnly(state, message.envelope.id, now);
     if (!recovery) reconcileSync(state, role, this.messagePolicyIds, now);
     if (message.syncBatch && !batchIntact(state, message.envelope.id)) fail('sync_batch_item_missing', 409);
     if (message.syncBatch?.reclaimedAt) return [];

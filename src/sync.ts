@@ -598,17 +598,21 @@ export function presentBatch(state: BridgeState, batchId: string, now: Millis) {
   const batch = state.messages[batchId], b = batch?.syncBatch;
   if (!b) return null;
   if (b.itemIds.some(id => !state.messages[id])) throw new BridgeError('sync_batch_item_missing', 409);
-  if (!b.outcome) for (const id of b.itemIds) {
-    const item = state.messages[id]!, expires = Date.parse(item.envelope.expiresAt as string);
-    if (expires > now && state.receipts[id]?.state !== 'complete') (b.livePresentedAt ||= {})[id] ??= now;
-    const presented = livePresentation(state, id, expires);
-    if (presented !== undefined && item.sync) item.sync.livePresentedAt = presented;
-  }
-  // A read only offers the batch: it is shown (presentedAt) once a claim holds
-  // it, so a read whose response is lost leaves it on the redelivery paths.
-  b.offeredAt = now;
+  // A read after lease expiry is historical. Preserve the existing
+  // presentation evidence without recording another offer.
   const claim = state.receipts[batchId];
-  if (claim?.state === 'claimed' && (claim.leaseUntil ?? 0) > now) markShown(batch, now, state);
+  if (claim?.state !== 'claimed' || (claim.leaseUntil ?? 0) > now) {
+    if (!b.outcome) for (const id of b.itemIds) {
+      const item = state.messages[id]!, expires = Date.parse(item.envelope.expiresAt as string);
+      if (expires > now && state.receipts[id]?.state !== 'complete') (b.livePresentedAt ||= {})[id] ??= now;
+      const presented = livePresentation(state, id, expires);
+      if (presented !== undefined && item.sync) item.sync.livePresentedAt = presented;
+    }
+    // A read only offers the batch: it is shown (presentedAt) once a claim holds
+    // it, so a read whose response is lost leaves it on the redelivery paths.
+    b.offeredAt = now;
+    if (claim?.state === 'claimed') markShown(batch, now, state);
+  }
   return { messageId: batchId, reason: b.reason, createdAt: new Date(b.createdAt).toISOString(), acknowledged: !!b.ackedAt,
     ...(b.outcome ? { outcome: structuredClone(b.outcome) } : {}),
     items: b.itemIds.map(id => {

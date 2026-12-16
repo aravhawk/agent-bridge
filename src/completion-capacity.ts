@@ -1,7 +1,7 @@
 import { EVENTS_PEER, NAMES } from './config.ts';
 import { BridgeError } from './policy.ts';
 import { MAX_SYNC_ITEMS, MAX_SYNC_RECEIPT_RECOVERIES, SYNC_BATCH_TTL_MS } from './sync.ts';
-import type { BridgeState, Store, SyncInfo } from './types.ts';
+import type { BridgeState, Millis, Store, SyncInfo } from './types.ts';
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
@@ -257,10 +257,13 @@ export function protectCompletionSpace(state: BridgeState): void {
 // Only the full admission budget funds recipient-wide queue maintenance.
 // An earlier writer may have issued a claim without that budget. Its exact
 // read must be able to spend just the protected presentation allowance.
-export function claimRecoveryOnly(state: BridgeState, id: string): boolean {
-  const claimed = state.receipts[id]?.state === 'claimed';
-  if (!claimed) protectCompletionSpace(state);
-  return bytes(state) + completionReserve(state, !claimed) > MAX_STATE_BYTES;
+export function claimRecoveryOnly(state: BridgeState, id: string, now: Millis): boolean {
+  const receipt = state.receipts[id];
+  // A lapsed lease still fences the original, but reading it is no
+  // longer a prerequisite for completion.
+  const live = receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now;
+  if (!live) protectCompletionSpace(state);
+  return bytes(state) + completionReserve(state, !live) > MAX_STATE_BYTES;
 }
 
 // Queue maintenance is speculative until the writer accepts its whole

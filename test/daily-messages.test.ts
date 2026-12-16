@@ -1148,6 +1148,45 @@ test('pruning space belongs to the live claim before queue cuts and unclaimed re
   });
 });
 
+test('an unread batch with an expired claim cannot spend a live completion’s space', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  for (let i = 0; i < 30; i++) {
+    if (i && i % 10 === 0) z.advance(60001);
+    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'unread-' + i,
+      expiresAt: new Date(start + 8 * 3600000).toISOString() }));
+  }
+  const batch = (await z.flush())!.envelope.id;
+  const expired = await z.bridge.claim(friday, { messageId: batch });
+  z.advance(60000);
+  const { messageId } = await z.bridge.sendMessage(jarvis, z.message());
+  const live = await z.bridge.claim(friday, { messageId });
+  const seed = z.snap();
+  assert.equal(seed.receipts[batch]!.leaseUntil, z.clock());
+  assert.equal(seed.messages[batch]!.syncBatch!.offeredAt, undefined);
+  for (const [id, entry] of Object.entries(seed.senderOutbox!))
+    Object.assign(entry, { envelope: undefined, envelopeRef: id });
+  for (const prune of [false, true]) for (const read of [false, true]) {
+    const row = structuredClone(seed);
+    if (prune) for (let i = 0; i < 22; i++)
+      row.messageIds![randomUUID()] = { kind: 'status', hash: policy, until: z.clock() };
+    row.padding = '';
+    row.padding = 'x'.repeat(MAX_STATE_BYTES - (prune ? 100 : 3000) - Buffer.byteLength(serialize(row)));
+    const { db, store } = sqlite(); t.after(() => db.close());
+    store.seedForTest(row, 1, keyIdentity(randomBytes(32)));
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'],
+      messagePolicyIds: { jarvis: policy, friday: policy } });
+    if (read) await b.read(friday, { messageId: batch });
+    assert.ok((await complete(b, friday, messageId, live.claimId)).ackMessageId);
+    const after = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
+    assert.equal(after.receipts[batch]!.claimId, expired.claimId);
+    const carrier = after.messages[batch]!.syncBatch!;
+    assert.equal(carrier.offeredAt, undefined);
+    assert.equal(carrier.presentedAt, undefined);
+    assert.equal(carrier.livePresentedAt, undefined);
+    assert.ok(carrier.itemIds.every(id => after.messages[id]!.sync!.livePresentedAt === undefined));
+  }
+});
+
 test('an expired legacy batch retires under claim debt without reoffering its originals', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
   const item = z.message('jarvis', { class: 'digest', expiresAt: new Date(start + 23 * 3600000).toISOString() });
