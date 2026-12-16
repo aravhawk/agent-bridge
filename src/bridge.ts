@@ -1,4 +1,4 @@
-import { claimRecoveryOnly, queueMaintenance } from './completion-capacity.ts';
+import { claimRecoveryOnly, protectCompletionSpace, queueMaintenance } from './completion-capacity.ts';
 import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
@@ -472,6 +472,7 @@ export class Bridge {
     return queueMaintenance(this.store, (state, protectedOnly) => {
       if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
       const now = this.clock(); retainMessages(state, now);
+      protectCompletionSpace(state);
       cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
       return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
     });
@@ -490,7 +491,7 @@ export class Bridge {
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
       const now = this.clock();
-      if (!protectedOnly) retainMessages(state, now);
+      if (!protectedOnly) { retainMessages(state, now); protectCompletionSpace(state); }
       const result = protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
       return withWakeCounts ? { ...result, wakeCounts: wakeCounts(state, this.clock()) } : result;
     });

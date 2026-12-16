@@ -245,11 +245,21 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
   return { work: reserve, prerequisites };
 }
 
+// Keep the compact size after retention, before optional queue work. A net
+// decrease from the previous row can hide spending the bytes just pruned.
+// Store transactions give each operation its own state object.
+const retainedBytes = new WeakMap<BridgeState, number>();
+export function protectCompletionSpace(state: BridgeState): void {
+  if (Object.values(state.receipts).some(r => r.state === 'claimed'))
+    retainedBytes.set(state, Buffer.byteLength(compactDocument(state)));
+}
+
 // Only the full admission budget funds recipient-wide queue maintenance.
 // An earlier writer may have issued a claim without that budget. Its exact
 // read must be able to spend just the protected presentation allowance.
 export function claimRecoveryOnly(state: BridgeState, id: string): boolean {
   const claimed = state.receipts[id]?.state === 'claimed';
+  if (!claimed) protectCompletionSpace(state);
   return bytes(state) + completionReserve(state, !claimed) > MAX_STATE_BYTES;
 }
 
@@ -374,6 +384,9 @@ export function commitDocument(state: BridgeState, previous: string, mode?: 'mai
     // underfunded, defer redundant inventory before spending actual bytes.
     const before = recoveryBudget(old, oldReserve);
     let after = recoveryBudget(state, reserve);
+    // Deferring a redundant index must not disguise optional growth either.
+    const retained = retainedBytes.get(state);
+    const optionalGrowth = retained !== undefined && after.used > retained;
     if (after.protectedBytes > MAX_STATE_BYTES)
       after = recoveryBudget(deferInventory(old, state));
     if (after.used > MAX_STATE_BYTES || after.total > Math.max(MAX_STATE_BYTES, before.total))
@@ -384,7 +397,7 @@ export function commitDocument(state: BridgeState, previous: string, mode?: 'mai
     // byte. Maintenance may shrink the row or fully fund recovery, but never
     // consume space that a live completion could use. Retry with a read-only
     // view under the next writer lock.
-    if (mode === 'maintenance' && after.used > before.used)
+    if (optionalGrowth || (mode === 'maintenance' && after.used > before.used))
       throw new BridgeError('bridge_store_capacity_reached', 503);
     const newLease = Object.entries(state.receipts).some(([id, r]) =>
       r.state === 'claimed' && old.receipts[id]?.claimId !== r.claimId);

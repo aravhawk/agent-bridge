@@ -1105,6 +1105,49 @@ test('old batch proofs share their original ACK while a live claim needs the las
   for (const id of [ids[0]!, ...ids.slice(2)]) assert.equal(after[id]!.confirmation?.ackId, old.ackMessageId);
 });
 
+test('pruning space belongs to the live claim before queue cuts and unclaimed reads', async t => {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const sendGroup = async (group: string) => {
+    for (let i = 0; i < 10; i++) await z.bridge.sendMessage(jarvis, z.message('jarvis', {
+      class: 'sync', subject: group + i, expiresAt: new Date(start + 8 * 3600000).toISOString() }));
+    z.advance(60001);
+  };
+  await sendGroup('claimed');
+  const messageId = (await z.flush())!.envelope.id;
+  await sendGroup('unread');
+  const unread = (await z.flush())!.envelope.id;
+  await sendGroup('pending');
+  z.advance(2 * 3600000);
+  await z.bridge.read(friday, { messageId });
+  const { claimId } = await z.bridge.claim(friday, { messageId });
+  const seed = z.snap();
+  for (const [id, entry] of Object.entries(seed.senderOutbox!))
+    Object.assign(entry, { envelope: undefined, envelopeRef: id });
+  // Expiring replay records free enough space for the ACK or optional
+  // presentation, but not both. Inbox cuts need more room than reads.
+  for (let i = 0; i < 45; i++) seed.messageIds![randomUUID()] = { kind: 'status', hash: policy, until: z.clock() };
+  seed.padding = '';
+  const size = Buffer.byteLength(serialize(seed));
+  assert.ok(completionReserve(seed, true) > 4000);
+  for (const action of ['direct', 'tick', 'inbox', 'read']) await t.test(action, async t => {
+    const { db, store } = sqlite(); t.after(() => db.close());
+    const free = action === 'inbox' || action === 'tick' ? 4000 : 1600;
+    seed.padding = 'x'.repeat(MAX_STATE_BYTES - free - size);
+    store.seedForTest(structuredClone(seed), 1, keyIdentity(randomBytes(32)));
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'],
+      messagePolicyIds: { jarvis: policy, friday: policy } });
+    if (action === 'tick') await b.flushSync();
+    if (action === 'inbox') await b.inboxRead(friday);
+    if (action === 'read') await b.read(friday, { messageId: unread }).catch((error: BridgeError) => {
+      assert.equal(error.code, 'bridge_store_capacity_reached');
+    });
+    assert.ok((await complete(b, friday, messageId, claimId)).ackMessageId);
+    const after = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
+    assert.equal(after.messages[unread]!.syncBatch!.offeredAt, undefined);
+    assert.equal(Object.values(after.messages).filter(m => m.syncBatch).length, 2);
+  });
+});
+
 test('an expired legacy batch retires under claim debt without reoffering its originals', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
   const item = z.message('jarvis', { class: 'digest', expiresAt: new Date(start + 23 * 3600000).toISOString() });

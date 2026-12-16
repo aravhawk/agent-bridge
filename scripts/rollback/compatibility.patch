@@ -75,7 +75,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
 --- a/src/bridge.ts
 +++ b/src/bridge.ts
 @@ -1,6 +1,7 @@
-+import { claimRecoveryOnly, queueMaintenance } from './completion-capacity.ts';
++import { claimRecoveryOnly, protectCompletionSpace, queueMaintenance } from './completion-capacity.ts';
  import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
  import { confirmed, recordAck, MINUTE } from './recovery.ts';
 -import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
@@ -142,7 +142,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
        .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
    }
    // Start-of-turn reads omit work already held for reconciliation.
-@@ -440,7 +447,8 @@
+@@ -440,7 +447,9 @@
    async inboxRead(principal: Principal, params: unknown = {}) {
      authorizeRecipient(principal); ownKeys(params, [], []);
      if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
@@ -150,6 +150,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
 +    return queueMaintenance(this.store, (state, protectedOnly) => {
 +      if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
        const now = this.clock(); retainMessages(state, now);
++      protectCompletionSpace(state);
        cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
        return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
 @@ -451,13 +459,14 @@
@@ -165,7 +166,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
 -      const now = this.clock(); retainMessages(state, now);
 -      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
 +      const now = this.clock();
-+      if (!protectedOnly) retainMessages(state, now);
++      if (!protectedOnly) { retainMessages(state, now); protectCompletionSpace(state); }
 +      return protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
      });
    }
