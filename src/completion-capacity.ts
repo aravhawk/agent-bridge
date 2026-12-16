@@ -195,7 +195,9 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
       continue;
     }
     const sync = m.sync;
-    const viaNative = sync?.via === 'native';
+    // Supersession keeps the native marker as history. Only a live native
+    // attempt can still be claimed, recovered or returned to the queue.
+    const viaNative = sync?.via === 'native' && sync.state === 'delivered';
     if (sync && !viaNative && sync.state !== 'pending') continue;
     if (sync && !r && !m.reconciliation) {
       // A native rollback can fail before dispatch and return to the

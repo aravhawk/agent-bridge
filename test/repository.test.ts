@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { resourceFor, ORIGIN } from '../src/resource.ts';
 import { SCOPES } from '../src/policy.ts';
 import { VERSION } from '../src/release.ts';
 import { ISSUER } from './fixtures/provider.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 test('portable template is neutral, versioned and has no live origin, issuer or client metadata', () => {
   // JSON.parse coerces the Buffer to its UTF-8 text.
@@ -37,7 +37,7 @@ test('packaging fixture stays temporary and preserves any prepared release artif
   const release = new URL('../.reports/plugin-' + VERSION + '.zip', import.meta.url);
   const fingerprint = () => existsSync(release) ? createHash('sha256').update(readFileSync(release)).digest('hex') : null;
   const before = fingerprint();
-  const temporary = mkdtempSync(join(tmpdir(), 'agent-inbox-package-test-'));
+  const temporary = tempDir('agent-inbox-package-test-');
   const output = join(temporary, 'fixture.zip');
   const run = (args: string[]) => spawnSync('python3', ['scripts/package_plugin.py', '--output', output, ...args],
     { cwd, env: { ...process.env, BRIDGE_PUBLIC_ORIGIN: ORIGIN } });

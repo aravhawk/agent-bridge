@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { writeFileSync, readFileSync, rmSync, truncateSync, statSync, openSync, readSync, writeSync, closeSync, readdirSync, mkdtempSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, readFileSync, rmSync, truncateSync, statSync, openSync, readSync, writeSync, closeSync, readdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { presignUrl as realPresignUrl } from '@vercel/blob';
 import { Bridge } from '../src/bridge.ts';
@@ -23,6 +22,7 @@ import type { FetchInit, MultipartCheckpoint, MultipartOptions, UploadBegun } fr
 import type { AttachmentRecord } from '../src/types.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
 import type { Principal, VerifiedPrincipal } from '../src/types.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 /** bridge_attachment_begin's result. */
 type Begun = BeginResult;
@@ -67,7 +67,7 @@ async function fixture({ env = { ...FAKE }, lean = false, blobOptions = {} }:
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
   await events.subscribe(jarvis, { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
-  const dir = mkdtempSync(path.join(tmpdir(), 'bridge-blob-multipart-'));
+  const dir = tempDir('bridge-blob-multipart-');
   const prepare = async ({ bytes = SHARED, as = jarvis }: { bytes?: Buffer; as?: VerifiedPrincipal } = {}) => {
     const src = path.join(dir, `src-${randomUUID()}.bin`); writeFileSync(src, bytes);
     const plan = await planMultipart(src, { partSize: PART });

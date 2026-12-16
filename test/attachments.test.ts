@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, truncateSync, openSync, writeSync, closeSync, chmodSync, promises as fs } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, readFileSync, existsSync, readdirSync, rmSync, truncateSync, openSync, writeSync, closeSync, chmodSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { generateKeyPair, SignJWT } from 'jose';
 import { Bridge } from '../src/bridge.ts';
@@ -37,6 +36,7 @@ import type { AttachmentStore, BridgeState, JsonObject, Principal, ResourceDenia
 import type { RuntimePoolConstructor, RuntimeQueueClient } from '../src/runtime.ts';
 import type { QueueClient } from '../src/queue.ts';
 import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 /** Runtime tool output as the default-off tests read it (a localized test view). */
 type RtOutput = { [field: string]: unknown; error?: string; readiness: Record<string, unknown> };
@@ -63,7 +63,7 @@ function who(role: string, until = start + 7 * DAY) {
 }
 const jarvis = who('jarvis'), friday = who('friday');
 const fakeR2 = (clock: () => number, options: Partial<FakeBlobOptions> = {}) => createFakeBlob({ storeId: FAKE.BLOB_STORE_ID, clock, ...options });
-const tmp = () => mkdtempSync(path.join(tmpdir(), 'bridge-attachment-test-'));
+const tmp = () => tempDir('bridge-attachment-test-');
 function file(bytes: string | Uint8Array) { const dir = tmp(), p = path.join(dir, 'input.bin'); writeFileSync(p, bytes); return p; }
 
 // An owner-approved retention policy, supplied only by tests that exercise

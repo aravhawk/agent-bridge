@@ -819,6 +819,56 @@ for (const separate of [true, false]) test('failed native digests fit at capacit
   assert.equal(z.hits.length, 0);
 });
 
+for (const paths of [1, 5]) for (const step of ['completion', 'tick', 'inbox read'])
+test('a superseded native item releases its reservation before a ' + step + ' at capacity with ' + paths + ' destinations', async t => {
+  const z = await durableFixture(paths); t.after(() => z.db.close());
+  const policies = { jarvis: policy, friday: policy };
+  const [from, to, sender, recipient] = paths === 1 ? ['jarvis', 'friday', jarvis, friday] : ['friday', 'jarvis', friday, jarvis];
+  const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
+  const fyi = (text: string) => z.message(from, { class: 'sync', subject: 'status', text,
+    expiresAt: new Date(start + 11 * 3600000).toISOString() });
+  const old = fyi('first');
+  await z.bridge.sendMessage(sender, old);
+  // A rollback re-sent the item natively and every job died before dispatch.
+  await z.store.transaction(s => {
+    const m = s.messages[old.id]!, sync = m.sync!;
+    delete s.syncQueues![to]!.pending[sync.slot ?? sync.key!];
+    Object.assign(sync, { state: 'delivered', via: 'native', deliveredAt: z.clock() });
+    m.jobIds = appendDeliveryJobs(s, m.envelope, z.clock());
+    for (const key of m.jobIds) s.jobs[key]!.state = 'dead';
+  });
+  // A newer urgent update for the same subject arrives and is claimed.
+  z.advance(1000);
+  const { messageId } = await z.bridge.sendMessage(sender, z.message(from, { subject: 'status' }));
+  const live = await z.bridge.claim(recipient, { messageId });
+  await z.fill();
+  const seed = z.snap();
+  assert.equal(charge(seed), MAX_STATE_BYTES);
+
+  // The exact release: afterwards the item costs what a never-native one does.
+  const s = structuredClone(seed);
+  reconcileSync(s, to, policies, z.clock());
+  const item = s.messages[old.id]!;
+  assert.equal(item.sync!.state, 'superseded');
+  assert.equal(item.sync!.supersededBy, messageId);
+  assert.ok(!s.receipts[old.id] && !item.reconciliation);
+  const plain = structuredClone(s);
+  delete plain.messages[old.id]!.sync!.via;
+  assert.equal(completionReserve(s), completionReserve(plain));
+  assert.ok(charge(s) <= MAX_STATE_BYTES, 'stale reservation of ' + (charge(s) - charge(plain)) + ' bytes');
+
+  if (step === 'completion') {
+    await z.bridge.read(recipient, { messageId });
+    assert.ok((await complete(z.bridge, recipient, messageId, live.claimId)).ackMessageId);
+  }
+  else if (step === 'tick') assert.equal((await z.bridge.flushSync()).deferredForCapacity, undefined);
+  else assert.equal((await z.bridge.inboxRead(recipient) as { deferredForCapacity?: boolean }).deferredForCapacity, undefined);
+  const end = z.snap();
+  assert.ok(charge(end) <= MAX_STATE_BYTES);
+  assert.ok(end.senderOutbox?.[old.id] && end.messages[old.id]);
+  assert.equal(end.messages[old.id]!.sync!.state, 'superseded');
+});
+
 test('a mixed full cut funds digest expiry even when both lanes still have pending items', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
   for (let i = 0; i < 102; i++) {

@@ -14,8 +14,7 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, readFile, cp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, cp } from 'node:fs/promises';
 import { Webhook } from 'standardwebhooks';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
 import { build } from 'esbuild';
@@ -34,6 +33,7 @@ import type { TransactionStorage } from '../cloudflare/sqlite-store.ts';
 import type { QueuePayload, QueueMetadata } from '../src/queue.ts';
 import type { Fetcher } from '../cloudflare/protocol.ts';
 import type { BridgeState, VerifiedPrincipal } from '../src/types.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 const baseline = process.env.BRIDGE_BASELINE_DIR;
 const skip = { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' };
@@ -289,7 +289,7 @@ test('W2 real workerd: a due Friday receipt recovery dies unsent on the live bun
     if (u.origin === issuer && u.pathname === '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
     if (u.origin === 'https://effects.example.test') { const r = await effects(request); if (!r.ok) effectErrors.push(await r.clone().text()); return r; }
     unexpected++; return new Response(null, { status: 503 }); };
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-worker-recovery-'));
+  const dir = tempDir('bridge-worker-recovery-');
   let mf = worker(oldScript, dir, outbound);
   const frontend = () => createCloudflareFrontend({ endpoint: 'https://gateway.example.test', key: gatewayKey, fetcher: async request => {
     const r = await mf.dispatchFetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body: await request.text() });
@@ -325,7 +325,7 @@ test('W2 real workerd: a due Friday receipt recovery dies unsent on the live bun
     await mf.dispose();
 
     // ======== Control: the live bundle alone on a copy of the same state ========
-    const control = await mkdtemp(join(tmpdir(), 'bridge-worker-recovery-control-')); await cp(dir, control, { recursive: true });
+    const control = tempDir('bridge-worker-recovery-control-'); await cp(dir, control, { recursive: true });
     mf = worker(oldScript, control, outbound);
     { await (await signedTick('tick_A'))(); const s = await state(), jobs = jobsOf(s);
       assert.equal(jobs.length, 2); assert.equal(jobs[1]!.eventId, recoveryId);

@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeBlob } from './fixtures/fake-blob.ts';
 import { createBlobProvider } from '../src/blob.ts';
@@ -33,6 +31,7 @@ import { Bridge } from '../src/bridge.ts';
 import { VERIFIED_AUTHORIZATION, SCOPES } from '../src/policy.ts';
 import { MESSAGE_PROTOCOL } from '../src/messages.ts';
 import type { VerifiedPrincipal, Store, StoredMessage } from '../src/types.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 test('Vercel routes paused and unavailable Cloudflare deployments without a Postgres fallback', async () => {
   const original = 'https://bridge.example.test/api/cron';
@@ -78,7 +77,7 @@ function sqlite(file = ':memory:') {
 }
 const keyId = keyIdentity(randomBytes(32));
 test('Cloudflare SQLite: atomic revisions, rollback, async/poison/size refusal, concurrent writes and restart', async () => {
-  const path = join(await mkdtemp(join(tmpdir(), 'bridge-cf-sqlite-')), 'state.sqlite');
+  const path = join(tempDir('bridge-cf-sqlite-'), 'state.sqlite');
   let { db, store } = sqlite(path); store.seedForTest(emptyState(), 33731, keyId);
   await Promise.all(Array.from({length:100}, () => store.transaction(s => { s.schedulerTicks ??= {}; (s.schedulerTicks as Record<string, number>).counter = ((s.schedulerTicks as Record<string, number>).counter || 0) + 1; })));
   assert.equal(await store.transaction(s => (s.schedulerTicks as Record<string, number> | undefined)?.counter), 100);
@@ -230,7 +229,7 @@ test('slots uses migration auth and only returns allowlisted metadata, without p
 });
 
 test('Cloudflare real workerd: gateway auth before DO, SQLite import/activation/freeze and durable eviction/restart', async()=>{
- const directory=await mkdtemp(join(tmpdir(),'bridge-cf-workerd-'));let mf=await worker(directory);
+ const directory=tempDir('bridge-cf-workerd-');let mf=await worker(directory);
  try {
   assert.equal((await mf.dispatchFetch('https://gateway.example.test/migration',{method:'POST',body:'malformed'})).status,401);
   const a=sqlite();a.store.seedForTest(emptyState(),33731,keyIdentity(storageKey));const transfer=a.store.freeze(33731,'test:cloudflare');
@@ -402,7 +401,7 @@ test('Cloudflare state capacity and transfer: exact 4MiB, escaping, unknown sect
 
 // These are SQLite protocol failure-window tests, not PostgreSQL qualification.
 test('Cloudflare handoff outage windows: no automatic source fallback, late writes fenced, restart and lost activation reconcile', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bridge-cf-handoff-'));
+  const directory = tempDir('bridge-cf-handoff-');
   let source = sqlite(join(directory, 'source.sqlite'));
   let destination = sqlite(join(directory, 'destination.sqlite'));
   const target = () => new SQLiteStore(destination.store.storage, 'test:target');

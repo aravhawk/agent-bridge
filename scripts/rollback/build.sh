@@ -9,6 +9,9 @@ root="$PWD"
 patch="$root/scripts/rollback/a35763b.patch"
 case "$output" in /*) ;; *) exit 2 ;; esac
 mkdir "$output"
+# Never leave a partial tree behind. A verified build keeps only its sources
+# and bundle. The copied dependency tree is removed on every exit.
+trap 'status=$?; cd "$root"; if [ "$status" -eq 0 ]; then rm -rf "$output/node_modules"; else rm -rf "$output"; fi' EXIT
 git archive "$reference" | tar -xf - -C "$output"
 cmp "$dependencies/package-lock.json" "$output/package-lock.json"
 cp -R "$dependencies/node_modules" "$output/"
@@ -23,6 +26,6 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 const digest = createHash('sha256').update(readFileSync('dist-cloudflare/worker.js')).digest('hex');
-assert.equal(digest, '721dd4de90eb370d051cc12ebc8df331b177847f7f349977aeaa0debda34c59a');
+assert.equal(digest, '196d0a16a13c1b94392451a42efd6888e326f5e3e12f9c2dfb1796316d361128');
 console.log('Verified rollback Worker', digest);
 JS

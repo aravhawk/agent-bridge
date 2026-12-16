@@ -12,8 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sqlite } from './fixtures/sqlite.ts';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { mkdtemp, readFile, cp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, cp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Webhook } from 'standardwebhooks';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
@@ -28,6 +27,7 @@ import { QSTASH_TICK_BODY } from '../src/qstash.ts';
 import { TOPIC } from '../src/queue.ts';
 import { keyIdentity, makeTransfer, MAX_STATE_BYTES } from '../cloudflare/sqlite-store.ts';
 import { completionReserve } from '../src/completion-capacity.ts';
+import { appendDeliveryJobs } from '../src/events.ts';
 import { TaskKernel } from '../src/tasks.ts';
 import { emptyState } from '../src/store.ts';
 import { LegacyCarriers } from './fixtures/legacy-carriers.ts';
@@ -36,6 +36,7 @@ import { MESSAGE_PROTOCOL } from '../src/messages.ts';
 import type { QueuePayload, QueueMetadata } from '../src/queue.ts';
 import type { Fetcher } from '../cloudflare/protocol.ts';
 import type { BridgeState, VerifiedPrincipal } from '../src/types.ts';
+import { tempDir } from './fixtures/temp.ts';
 
 // The live Worker's source (0e2dfb0; its Worker bundle equals beeec65's).
 const BASELINE_SHA256 = 'de54023ad676e0859a202ca36e61688d50db538b2b9d818ae670c6f3f4677931';
@@ -127,7 +128,7 @@ test('Worker release: baseline -> candidate -> baseline on one SQLite Durable Ob
     if (u.origin === issuer && u.pathname === '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
     if (u.origin === 'https://effects.example.test') { const r = await effects(request); if (!r.ok) effectErrors.push(await r.clone().text()); return r; }
     unexpected++; return new Response(null, { status: 503 }); };
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-worker-rollback-'));
+  const dir = tempDir('bridge-worker-rollback-');
   let mf = worker(oldScript, dir, outbound);
   const frontend = () => createCloudflareFrontend({ endpoint: 'https://gateway.example.test', key: gatewayKey, fetcher: async request => {
     const r = await mf.dispatchFetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body: await request.text() });
@@ -536,7 +537,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), '721dd4de90eb370d051cc12ebc8df331b177847f7f349977aeaa0debda34c59a');
+  if (guarded) assert.equal(sha256(guarded), '196d0a16a13c1b94392451a42efd6888e326f5e3e12f9c2dfb1796316d361128');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -607,7 +608,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   const outbound: Fetcher = async request => { const u = new URL(request.url);
     if (u.origin === issuer) return Response.json({ keys: [jwk] }); if (u.origin === 'https://effects.example.test') return effects(request);
     unexpected++; return new Response(null, { status: 503 }); };
-  let mf = worker(oldScript, await mkdtemp(join(tmpdir(), 'bridge-acceptance-')), outbound);
+  let mf = worker(oldScript, tempDir('bridge-acceptance-'), outbound);
   const frontend = () => createCloudflareFrontend({ endpoint: 'https://gateway.example.test', key: gatewayKey, fetcher: async request => {
     const r = await mf.dispatchFetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body: await request.text() });
     return new Response(await r.text(), { status: r.status, headers: Object.fromEntries(r.headers) }); } });
@@ -721,7 +722,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     return delivered.length;
   };
   const run = async (name: string, versions: [string, string], required: boolean) => {
-    reset(); const dir = await mkdtemp(join(tmpdir(), 'bridge-acceptance-'));
+    reset(); const dir = tempDir('bridge-acceptance-');
     await mf.dispose(); await cp(template, dir, { recursive: true }); mf = worker(versions[0], dir, outbound);
     const lost = await Promise.all(['jarvis', 'friday'].map(role => call(role, 'bridge_inbox_read', {})));
     if (required) {
@@ -739,7 +740,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   const scenario = async (script: string, version: string, fault: string, rollback?: string) => {
     reset();
-    const dir = await mkdtemp(join(tmpdir(), 'bridge-scenario-'));
+    const dir = tempDir('bridge-scenario-');
     // Each restart uses the same SQLite directory. An operator grant is
     // supplied only after the durable result has been checked for every ID.
     const atTime = async (ms: number, grant?: string) => {
@@ -889,7 +890,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       // Fork the identical outstanding state to test expiry without
       // advancing the successful delivery history past authorization.
       await mf.dispose();
-      const expired = await mkdtemp(join(tmpdir(), 'bridge-expired-'));
+      const expired = tempDir('bridge-expired-');
       await cp(dir, expired, { recursive: true });
       mf = worker('Date.now = () => ' + (now() + 7 * HOUR) + ';\n' + script, expired, outbound);
       await checkSender('uncertain');
@@ -981,9 +982,9 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   // All swaps reopen one persisted Durable Object. Never import a clean
   // snapshot across a release/rollback boundary.
-  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs' | 'combined' | 'maintenance' | 'pruning') => {
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs' | 'combined' | 'maintenance' | 'pruning' | 'superseded') => {
     reset();
-    let dir = await mkdtemp(join(tmpdir(), 'bridge-capacity-'));
+    let dir = tempDir('bridge-capacity-');
     const swap = async (script: string, ms: number) => {
       await mf.dispose(); simulated = ms;
       mf = worker('Date.now = () => ' + ms + ';\n' + script, dir, outbound);
@@ -1000,6 +1001,66 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       await admin({ operation: 'import', transfer });
       await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
     };
+    if (mode === 'superseded') {
+      // A rollback re-sent a routine update natively and every job died
+      // before dispatch. A newer urgent update for its subject is claimed.
+      // Superseding the old item must release its whole recovery budget.
+      const send = async (lane: 'sync' | 'wake') => {
+        const id = randomUUID();
+        const result = await call('friday', 'bridge_message_send', {
+          protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'friday', to: 'jarvis',
+          kind: 'status', route: 'inbox', class: lane, subject: 'status', text: 'Synthetic supersession',
+          sentAt: iso(now()), expiresAt: iso(now() + (lane === 'sync' ? 11 : 1) * HOUR) });
+        assert.equal(result.messageId, id, result.error);
+        return id;
+      };
+      await swap(newScript, start);
+      await install(JSON.parse(cleanTransfer.document), MAX_STATE_BYTES - 8192);
+      const old = await send('sync');
+      await swap(newScript, start + 1000);
+      const messageId = await send('wake');
+      await drain();
+      const claim = await call('jarvis', 'bridge_receipt_claim', { messageId });
+      assert.ok(claim.claimId, claim.error);
+      const snapshot = await state(), item = snapshot.messages[old]!;
+      assert.equal(item.sync!.supersededBy, messageId);
+      item.sync = { state: 'delivered', via: 'native', key: item.sync!.key!, queuedAt: item.storedAt, deliveredAt: item.storedAt };
+      item.jobIds = appendDeliveryJobs(snapshot, item.envelope, item.storedAt);
+      assert.equal(item.jobIds.length, 1);
+      for (const key of item.jobIds) snapshot.jobs[key]!.state = 'dead';
+      const reserve = completionReserve(snapshot);
+      for (const first of [newScript, rollback]) for (const action of ['direct', 'tick', 'inbox']) {
+        reset();
+        dir = tempDir('bridge-superseded-');
+        await swap(first, start + 5000);
+        await install(structuredClone(snapshot), reserve);
+        if (action === 'direct') assert.ifError((await call('jarvis', 'bridge_read', { messageId })).error);
+        if (action === 'tick') await tick(randomUUID());
+        if (action === 'inbox') assert.ifError((await call('jarvis', 'bridge_inbox_read', {})).error);
+        const released = await state(), plain = structuredClone(released);
+        assert.equal(released.messages[old]!.sync!.state, 'superseded');
+        assert.equal(released.messages[old]!.sync!.supersededBy, messageId);
+        delete plain.messages[old]!.sync!.via;
+        assert.equal(completionReserve(released), completionReserve(plain));
+        assert.ok(completionReserve(released) < reserve);
+        assert.ok(Buffer.byteLength(JSON.stringify(released)) + completionReserve(released) <= MAX_STATE_BYTES);
+        await swap(first === newScript ? rollback : newScript, now() + 1);
+        const args = { messageId, claimId: claim.claimId, hostedEventId: 'e'.repeat(48), hostedTurnId: 't'.repeat(48) };
+        const done = await call('jarvis', 'bridge_receipt_complete', args);
+        assert.ok(done.ackMessageId, done.error);
+        await drain();
+        await swap(first, now() + 1);
+        const duplicate = await call('jarvis', 'bridge_receipt_complete', args);
+        assert.equal(duplicate.duplicate, true);
+        assert.equal(duplicate.ackMessageId, done.ackMessageId);
+        assert.equal(notified.filter(m => m.messageId === done.ackMessageId).length, 1);
+        const end = await state();
+        assert.ok(end.messages[old] && end.senderOutbox?.[old] && !end.receipts[old]);
+        assert.ok(Buffer.byteLength(JSON.stringify(end)) + completionReserve(end) <= MAX_STATE_BYTES);
+      }
+      console.log('Worker supersession: native reservation released before read, tick and inbox on each build');
+      return;
+    }
     if (mode === 'maintenance' || mode === 'pruning') {
       const pruning = mode === 'pruning', initial = pruning ? newScript : oldScript;
       const edge = start + 12 * HOUR;
@@ -1046,7 +1107,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const free = pruning ? completionReserve(snapshot) + 1000 : 2451;
       for (const first of [newScript, rollback]) for (const action of pruning ? ['retain'] : ['direct', 'tick', 'inbox']) {
         reset();
-        dir = await mkdtemp(join(tmpdir(), 'bridge-maintenance-'));
+        dir = tempDir('bridge-maintenance-');
         await swap(first, edge + 100);
         await install(structuredClone(snapshot), free);
         if (action === 'tick') await tick(randomUUID());
@@ -1119,7 +1180,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
         Object.assign(entry, { envelope: undefined, envelopeRef: id });
       for (const first of [newScript, rollback]) {
         const second = first === newScript ? rollback : newScript;
-        dir = await mkdtemp(join(tmpdir(), 'bridge-combined-'));
+        dir = tempDir('bridge-combined-');
         await swap(first, expiry + 1); await install(structuredClone(seed), 180000);
         // Check both deficits against the actual serialized row, including
         // across the two version changes. The protected reserve is a subset.
@@ -1210,7 +1271,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       assert.ok(!prior.senderOutbox && !prior.legacyUnresolved);
       const upgradeAt = now() + 1;
       for (const first of [newScript, rollback]) for (const free of proofs ? [12000] : [24000, 30000]) {
-        dir = await mkdtemp(join(tmpdir(), 'bridge-prior-'));
+        dir = tempDir('bridge-prior-');
         await swap(first, upgradeAt);
         await install(structuredClone(prior), free);
         if (free === 30000) assert.ifError((await call('jarvis', 'bridge_status', { messageId: ids[0] })).error);
@@ -1264,7 +1325,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       const cut = await state();
       const batch = cut.messages[id]!.sync!.batchId!;
       assert.deepEqual(notified, [{ to: 'friday', messageId: batch }]);
-      dir = await mkdtemp(join(tmpdir(), 'bridge-recovery-pressure-'));
+      dir = tempDir('bridge-recovery-pressure-');
       await swap(newScript, boundary);
       await install(cut, completionReserve(cut) + 87);
       for (let generation = 1; generation <= 4; generation++) {
@@ -1344,7 +1405,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       });
       for (const [first, second] of [[newScript, rollback], [rollback, newScript]] as const) {
         reset();
-        dir = await mkdtemp(join(tmpdir(), 'bridge-mixed-pressure-'));
+        dir = tempDir('bridge-mixed-pressure-');
         await swap(first, boundary);
         await install(structuredClone(admitted), completionReserve(admitted));
         await tick(randomUUID());
@@ -1380,7 +1441,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       assert.ok(claim.claimId, claim.error);
       const s = await state();
       assert.equal(Object.keys(s.messages[carrier]!.syncBatch!.rollbackRetention!).length, 101);
-      dir = await mkdtemp(join(tmpdir(), 'bridge-retention-pressure-'));
+      dir = tempDir('bridge-retention-pressure-');
       await swap(newScript, now()); await install(s, completionReserve(s));
       await swap(rollback, now() + 31000);
       const args = { messageId, claimId: claim.claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) };
@@ -1395,7 +1456,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       // A standalone read must be able to restore all 100 normalized
       // subject keys before a later cut can release any of their space.
       for (const script of [newScript, rollback]) {
-        dir = await mkdtemp(join(tmpdir(), 'bridge-slot-pressure-'));
+        dir = tempDir('bridge-slot-pressure-');
         await swap(script, now()); await install(structuredClone(end), completionReserve(end));
         const read = await call('friday', 'bridge_read', { messageId: ids[0] });
         assert.ifError(read.error);
@@ -1407,7 +1468,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       // terminal ACK and item read under the same writer lock. The old
       // carrier cannot acquire a receipt or lose an original to the race.
       for (const script of [newScript, rollback]) {
-        dir = await mkdtemp(join(tmpdir(), 'bridge-expiry-race-'));
+        dir = tempDir('bridge-expiry-race-');
         await swap(script, boundary + 12 * HOUR + 1000);
         await install(structuredClone(s), completionReserve(s));
         const [ack, item] = await Promise.all([call('friday', 'bridge_receipt_complete', args),
@@ -1441,7 +1502,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
           // From this point both builds must share the same persisted row.
           const previous = await state();
           await mf.dispose();
-          dir = await mkdtemp(join(tmpdir(), 'legacy-debt-'));
+          dir = tempDir('legacy-debt-');
           mf = worker('Date.now = () => ' + now() + ';\n' + newScript, dir, outbound);
           await install(previous, 655);
         }
@@ -1509,7 +1570,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       // the same SQLite file on the candidate while the lease is live.
       const claimed = await state(), b = claimed.messages[messageId]!.syncBatch!;
       assert.ok(b.offeredAt && b.presentedAt && !b.rollbackRetention);
-      dir = await mkdtemp(join(tmpdir(), 'bridge-claimed-pressure-'));
+      dir = tempDir('bridge-claimed-pressure-');
       await swap(rollback, boundary);
       await install(claimed, completionReserve(claimed));
       await swap(newScript, boundary + 1);
@@ -1538,7 +1599,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
     assert.equal(handled.size, 1); assert.equal(duplicateEffects, 0);
     console.log('Worker', mode, '1 attested live effect, 99 explicit skips, 1 unconfirmed remainder');
   };
-  const template = await mkdtemp(join(tmpdir(), 'bridge-acceptance-template-'));
+  const template = tempDir('bridge-acceptance-template-');
   try {
     await mf.dispose(); mf = worker(oldScript, template, outbound);
     const transfer = source.store.freeze(source.store.status().revision!, 'test:cloudflare');
@@ -1557,7 +1618,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
-      for (const mode of ['maintenance', 'pruning', 'combined', 'preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
+      for (const mode of ['superseded', 'maintenance', 'pruning', 'combined', 'preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);
