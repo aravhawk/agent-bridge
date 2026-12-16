@@ -1,4 +1,4 @@
-import { claimRecoveryOnly, protectCompletionSpace, queueMaintenance } from './completion-capacity.ts';
+import { claimRecoveryOnly, completionUnderfunded, queueMaintenance } from './completion-capacity.ts';
 import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
@@ -10,7 +10,7 @@ import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
   canaryReadCandidate, canaryReadStatus, observeCanaryRead } from './observability.ts';
 import { canaryEnvelope, reserveCanary, canaryReceipt } from './canary.ts';
 import { EVENTS_PEER, NAMES, WEBHOOK_PEER } from './config.ts';
-import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, deferFlush, flushDue, markDispatched,
+import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, pruneQueues, deferFlush, flushDue, markDispatched,
   reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, batchIntact, batchOffered, markShown, MAX_SYNC_BATCH_IDS, MAX_SYNC_ITEMS } from './sync.ts';
 import type { BridgeErrorDetails } from './policy.ts';
 import type { ActiveSubscription } from './access.ts';
@@ -437,6 +437,10 @@ export class Bridge {
         ...(syncBatches.length ? { syncBatches } : {}),
         ...(message.syncBatchOutcome ? { syncBatchOutcome: structuredClone(message.syncBatchOutcome) } : {}) };
     }); } catch (error) {
+      // A rejected offer rolls back retention too. Keep the released bytes
+      // available to a pending ACK job, which does not itself run retention.
+      if (error instanceof BridgeError && error.code === 'bridge_store_capacity_reached')
+        await this.store.transaction(state => retainMessages(state, this.clock()), 'maintenance');
       if (candidate) await observeDiagnosticRead({ store: this.store, principal, messageId: params.messageId as string, error, failed: true, clock: this.clock });
       if (canary) await observeCanaryRead({ store: this.store, principal, messageId: params.messageId as string, error, failed: true, clock: this.clock });
       throw error;
@@ -471,8 +475,12 @@ export class Bridge {
     if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
     return queueMaintenance(this.store, (state, protectedOnly) => {
       if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
-      const now = this.clock(); retainMessages(state, now);
-      protectCompletionSpace(state);
+      const now = this.clock(), cleanupOnly = completionUnderfunded(state);
+      retainMessages(state, now);
+      if (cleanupOnly) {
+        pruneQueues(state, now, this.messagePolicyIds, principal.role);
+        return { syncBatches: [], deferredForCapacity: true };
+      }
       cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
       return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
     });
@@ -491,7 +499,11 @@ export class Bridge {
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
       const now = this.clock();
-      if (!protectedOnly) { retainMessages(state, now); protectCompletionSpace(state); }
+      if (!protectedOnly) {
+        protectedOnly = completionUnderfunded(state);
+        retainMessages(state, now);
+        if (protectedOnly) pruneQueues(state, now, this.messagePolicyIds);
+      }
       const result = protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
       return withWakeCounts ? { ...result, wakeCounts: wakeCounts(state, this.clock()) } : result;
     });

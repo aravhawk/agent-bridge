@@ -245,14 +245,15 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
   return { work: reserve, prerequisites };
 }
 
-// Keep the compact size after retention, before optional queue work. A net
-// decrease from the previous row can hide spending the bytes just pruned.
-// Store transactions give each operation its own state object.
-const retainedBytes = new WeakMap<BridgeState, number>();
-export function protectCompletionSpace(state: BridgeState): void {
-  if (Object.values(state.receipts).some(r => r.state === 'claimed'))
-    retainedBytes.set(state, Buffer.byteLength(compactDocument(state)));
+// Check before pruning. Until the entire protected budget (including
+// outstanding ACK jobs) fits, a queue pass may only clean up old work.
+export function completionUnderfunded(state: BridgeState): boolean {
+  const reserve = completionReserve(state, true);
+  return reserve > 0 && Buffer.byteLength(compactDocument(state)) + reserve > MAX_STATE_BYTES;
 }
+
+// A non-claim read may not spend newly pruned bytes on an offer.
+const retainedBytes = new WeakMap<BridgeState, number>();
 
 // Only the full admission budget funds recipient-wide queue maintenance.
 // An earlier writer may have issued a claim without that budget. Its exact
@@ -262,7 +263,7 @@ export function claimRecoveryOnly(state: BridgeState, id: string, now: Millis): 
   // A lapsed lease still fences the original, but reading it is no
   // longer a prerequisite for completion.
   const live = receipt?.state === 'claimed' && (receipt.leaseUntil ?? 0) > now;
-  if (!live) protectCompletionSpace(state);
+  if (!live) retainedBytes.set(state, Buffer.byteLength(compactDocument(state)));
   return bytes(state) + completionReserve(state, !live) > MAX_STATE_BYTES;
 }
 

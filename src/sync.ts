@@ -408,8 +408,17 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
-// A deferred tick leaves the entire queue untouched. The original claims
-// still fence their items. Retire carriers on a later funded pass.
+// Expiring carriers and stale slots may release bytes needed for an ACK.
+// Commit that cleanup without cutting, presenting or dispatching new work.
+export function pruneQueues(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, role?: Role): void {
+  // Requeueing survivors can grow the row. Keep retention alone if that
+  // would spend its savings. Queue cleanup never changes outbox folding.
+  const cleaned = structuredClone(state);
+  for (const recipient of role ? [role] : PEER_IDS) {
+    if (queueOf(cleaned, recipient)) livePending(cleaned, recipient, policyIds, now);
+  }
+  if (Buffer.byteLength(JSON.stringify(cleaned)) <= Buffer.byteLength(JSON.stringify(state))) Object.assign(state, cleaned);
+}
 export function deferFlush(now: Millis): FlushResult {
   return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
 }
@@ -455,7 +464,7 @@ export function syncReceiptRecoveryAllowed(state: BridgeState, batch: StoredMess
 // publication is recovered from these same pending jobs by the existing outbox;
 // it never resets accepted jobs or reserves a second generation.
 function recoverSyncReceipts(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, results: FlushOutcome[],
-  recipients: readonly string[]): void {
+  _recipients: readonly string[]): void {
   const day = chicagoDate(now);
   for (const recipient of PEER_IDS) {
     if (results.some(r => r.recipient === recipient && ['daily_cap', 'no_destination'].includes(r.outcome))) continue;

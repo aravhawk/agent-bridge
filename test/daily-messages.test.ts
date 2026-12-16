@@ -15,7 +15,6 @@ import { createRuntime } from '../src/runtime.ts';
 import { resourceFor } from '../src/resource.ts';
 import { ISSUER } from './fixtures/provider.ts';
 import { TOPIC } from '../src/queue.ts';
-import type { BridgeError } from '../src/policy.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
 import type { BridgeState, JsonObject, Principal, ResourceDenial, StoredMessage, Subscription, VerifiedPrincipal } from '../src/types.ts';
 import type { RuntimePoolConstructor, RuntimeQueueClient } from '../src/runtime.ts';
@@ -1105,11 +1104,23 @@ test('old batch proofs share their original ACK while a live claim needs the las
   for (const id of [ids[0]!, ...ids.slice(2)]) assert.equal(after[id]!.confirmation?.ackId, old.ackMessageId);
 });
 
-test('pruning space belongs to the live claim before queue cuts and unclaimed reads', async t => {
+for (const source of ['replay', 'carrier', 'ack']) test('pruning space protects receipt work during queue cuts and reads: ' + source, async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
+  if (source === 'carrier') {
+    for (let i = 0; i < 100; i++) {
+      if (i && i % 10 === 0) z.advance(60001);
+      await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'old' + i,
+        expiresAt: new Date(start + 10 * 3600000).toISOString() }));
+    }
+    const old = (await z.flush())!.envelope.id;
+    await z.bridge.read(friday, { messageId: old });
+    await z.bridge.claim(friday, { messageId: old });
+    // Leave 15 seconds on the old carrier when the new claim is taken.
+    z.advance(10 * 3600000 - 3 * 60001 - 15000);
+  }
   const sendGroup = async (group: string) => {
     for (let i = 0; i < 10; i++) await z.bridge.sendMessage(jarvis, z.message('jarvis', {
-      class: 'sync', subject: group + i, expiresAt: new Date(start + 8 * 3600000).toISOString() }));
+      class: 'sync', subject: group + i, expiresAt: new Date(z.clock() + 8 * 3600000).toISOString() }));
     z.advance(60001);
   };
   await sendGroup('claimed');
@@ -1120,31 +1131,39 @@ test('pruning space belongs to the live claim before queue cuts and unclaimed re
   z.advance(2 * 3600000);
   await z.bridge.read(friday, { messageId });
   const { claimId } = await z.bridge.claim(friday, { messageId });
+  if (source === 'carrier') z.advance(30000);
+  const ack = source === 'ack' ? (await complete(z.bridge, friday, messageId, claimId)).ackMessageId : undefined;
   const seed = z.snap();
+  // Isolate the carrier cleanup from retention of its rollback metadata.
+  if (source === 'carrier') retainMessages(seed, z.clock());
   for (const [id, entry] of Object.entries(seed.senderOutbox!))
     Object.assign(entry, { envelope: undefined, envelopeRef: id });
-  // Expiring replay records free enough space for the ACK or optional
-  // presentation, but not both. Inbox cuts need more room than reads.
-  for (let i = 0; i < 45; i++) seed.messageIds![randomUUID()] = { kind: 'status', hash: policy, until: z.clock() };
-  seed.padding = '';
-  const size = Buffer.byteLength(serialize(seed));
-  assert.ok(completionReserve(seed, true) > 4000);
-  for (const action of ['direct', 'tick', 'inbox', 'read']) await t.test(action, async t => {
+  const actions = source === 'carrier' ? ['tick', 'inbox'] : source === 'ack' ? ['tick', 'read'] : ['direct', 'tick', 'inbox', 'read'];
+  for (const action of actions) await t.test(action, async t => {
     const { db, store } = sqlite(); t.after(() => db.close());
-    const free = action === 'inbox' || action === 'tick' ? 4000 : 1600;
-    seed.padding = 'x'.repeat(MAX_STATE_BYTES - free - size);
-    store.seedForTest(structuredClone(seed), 1, keyIdentity(randomBytes(32)));
-    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'],
-      messagePolicyIds: { jarvis: policy, friday: policy } });
+    const row = structuredClone(seed);
+    // Free enough for completion or optional presentation, but not both.
+    const records = source === 'carrier' ? 0 : source === 'ack' ? (action === 'read' ? 6 : 22) : 45;
+    for (let i = 0; i < records; i++) row.messageIds![randomUUID()] = { kind: 'status', hash: policy, until: z.clock() };
+    const free = source === 'carrier' ? 3500 : source === 'ack' ? 10 : action === 'inbox' || action === 'tick' ? 4000 : 1600;
+    assert.ok(completionReserve(row, true) > free);
+    row.padding = '';
+    row.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(serialize(row)));
+    store.seedForTest(row, 1, keyIdentity(randomBytes(32)));
+    const policies = { jarvis: policy, friday: policy };
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'], messagePolicyIds: policies });
     if (action === 'tick') await b.flushSync();
     if (action === 'inbox') await b.inboxRead(friday);
-    if (action === 'read') await b.read(friday, { messageId: unread }).catch((error: BridgeError) => {
-      assert.equal(error.code, 'bridge_store_capacity_reached');
-    });
-    assert.ok((await complete(b, friday, messageId, claimId)).ackMessageId);
+    if (action === 'read') await assert.rejects(b.read(friday, { messageId: unread }), { code: 'bridge_store_capacity_reached' });
+    if (ack) {
+      assert.ok(!Object.values(row.receipts).some(r => r.state === 'claimed'));
+      const worker = new DeliveryWorker({ store, clock: z.clock, enabled: true, accessAllowed: async () => true,
+        messagePolicyIds: policies, policyId: policy, protector: z.protector, transport: async () => ({ status: 200 }) });
+      assert.ok((await worker.run(row.messages[ack]!.jobIds[0]!)).transportAccepted);
+    } else assert.ok((await complete(b, friday, messageId, claimId)).ackMessageId);
     const after = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
     assert.equal(after.messages[unread]!.syncBatch!.offeredAt, undefined);
-    assert.equal(Object.values(after.messages).filter(m => m.syncBatch).length, 2);
+    assert.equal(Object.values(after.messages).filter(m => m.syncBatch).length, source === 'carrier' ? 3 : 2);
   });
 });
 

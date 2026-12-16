@@ -75,7 +75,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
 --- a/src/bridge.ts
 +++ b/src/bridge.ts
 @@ -1,6 +1,7 @@
-+import { claimRecoveryOnly, protectCompletionSpace, queueMaintenance } from './completion-capacity.ts';
++import { claimRecoveryOnly, completionUnderfunded, queueMaintenance } from './completion-capacity.ts';
  import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompletion } from './reconciliation.ts';
  import { confirmed, recordAck, MINUTE } from './recovery.ts';
 -import { dailyMessage, validateMessage, retainMessages, reserveMessage, checkMessageCapacity, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
@@ -89,7 +89,7 @@ diff --git a/src/bridge.ts b/src/bridge.ts
  import { EVENTS_PEER, NAMES } from './config.ts';
 -import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, flushDue, markDispatched,
 -  reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, batchIntact, show, MAX_SYNC_BATCH_IDS } from './sync.ts';
-+import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, deferFlush, flushDue, markDispatched,
++import { classify, enqueueSync, supersedeBySubject, cutBatch, presentBatch, batchEnvelopeView, ackBatch, batchOutcome, outstandingBatches, pruneQueues, deferFlush, flushDue, markDispatched,
 +  reconcileSync, syncItemClaimRedirect, batchItemsBusy, stampAdmission, batchIntact, show, MAX_SYNC_BATCH_IDS, MAX_SYNC_ITEMS } from './sync.ts';
  import type { BridgeErrorDetails } from './policy.ts';
  import type { ActiveSubscription } from './access.ts';
@@ -124,6 +124,14 @@ diff --git a/src/bridge.ts b/src/bridge.ts
          state.messagePreparations ||= {};
          for (const [id, entry] of Object.entries(state.messagePreparations)) if (entry.until <= now) delete state.messagePreparations[id];
          const pending = state.messagePreparations[validated.envelope.id];
+@@ -415,3 +417,7 @@
+         ...(message.syncBatchOutcome ? { syncBatchOutcome: structuredClone(message.syncBatchOutcome) } : {}) };
+     }); } catch (error) {
++      // A rejected offer rolls back retention too. Keep the released bytes
++      // available to a pending ACK job, which does not itself run retention.
++      if (error instanceof BridgeError && error.code === 'bridge_store_capacity_reached')
++        await this.store.transaction(state => retainMessages(state, this.clock()), 'maintenance');
+       if (candidate) await observeDiagnosticRead({ store: this.store, principal, messageId: params.messageId as string, error, failed: true, clock: this.clock });
 @@ -428,10 +430,15 @@
      // handling an ACK can never lead to another (batch) ACK.
      if (!dailyMessage(message.envelope) || message.envelope.kind === 'ack' ||
@@ -142,18 +150,23 @@ diff --git a/src/bridge.ts b/src/bridge.ts
        .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
    }
    // Start-of-turn reads omit work already held for reconciliation.
-@@ -440,7 +447,9 @@
+@@ -440,7 +447,13 @@
    async inboxRead(principal: Principal, params: unknown = {}) {
      authorizeRecipient(principal); ownKeys(params, [], []);
      if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
 -    return this.store.transaction(state => {
 +    return queueMaintenance(this.store, (state, protectedOnly) => {
 +      if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
-       const now = this.clock(); retainMessages(state, now);
-+      protectCompletionSpace(state);
+-      const now = this.clock(); retainMessages(state, now);
++      const now = this.clock(), cleanupOnly = completionUnderfunded(state);
++      retainMessages(state, now);
++      if (cleanupOnly) {
++        pruneQueues(state, now, this.messagePolicyIds, principal.role);
++        return { syncBatches: [], deferredForCapacity: true };
++      }
        cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
        return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
-@@ -451,13 +459,14 @@
+@@ -451,13 +459,18 @@
    async flushSync(): Promise<FlushResult> {
      const initial = this.syncConfiguration();
      if (!initial.valid) fail('wake_sync_configuration_invalid', 503);
@@ -166,7 +179,11 @@ diff --git a/src/bridge.ts b/src/bridge.ts
 -      const now = this.clock(); retainMessages(state, now);
 -      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
 +      const now = this.clock();
-+      if (!protectedOnly) { retainMessages(state, now); protectCompletionSpace(state); }
++      if (!protectedOnly) {
++        protectedOnly = completionUnderfunded(state);
++        retainMessages(state, now);
++        if (protectedOnly) pruneQueues(state, now, this.messagePolicyIds);
++      }
 +      return protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
      });
    }
@@ -306,12 +323,21 @@ diff --git a/src/sync.ts b/src/sync.ts
      for (const id of b.itemIds) {
        const item = state.messages[id];
        if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
-@@ -314,6 +320,12 @@
+@@ -314,6 +320,21 @@
      requeue(state, recipient, item, now, { nativeFailed: true });
    }
  }
-+// A deferred tick leaves the entire queue untouched. The original claims
-+// still fence their items. Retire carriers on a later funded pass.
++// Expiring carriers and stale slots may release bytes needed for an ACK.
++// Commit that cleanup without cutting, presenting or dispatching new work.
++export function pruneQueues(state: BridgeState, now: Millis, policyIds: PolicyIds | null | undefined, role?: Role): void {
++  // Requeueing survivors can grow the row. Keep retention alone if that
++  // would spend its savings. Queue cleanup never changes outbox folding.
++  const cleaned = structuredClone(state);
++  for (const recipient of role ? [role] : PEER_IDS) {
++    if (queueOf(cleaned, recipient)) livePending(cleaned, recipient, policyIds, now);
++  }
++  if (Buffer.byteLength(JSON.stringify(cleaned)) <= Buffer.byteLength(JSON.stringify(state))) Object.assign(state, cleaned);
++}
 +export function deferFlush(now: Millis): FlushResult {
 +  return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
 +}
