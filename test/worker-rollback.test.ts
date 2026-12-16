@@ -537,7 +537,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   { skip: baseline ? false : 'BRIDGE_BASELINE_DIR not set (CI builds the live baseline)' }, async () => {
   const fallback = process.env.BRIDGE_FALLBACK_DIR;
   const guarded = fallback && await readFile(join(fallback, 'dist-cloudflare/worker.js'), 'utf8');
-  if (guarded) assert.equal(sha256(guarded), '196d0a16a13c1b94392451a42efd6888e326f5e3e12f9c2dfb1796316d361128');
+  if (guarded) assert.equal(sha256(guarded), 'ad8b4936d70648d3f411ee647fc2744cd43f1f32bdc3eb8cd39f5ac23f48bdd6');
   const main = process.env.BRIDGE_MAIN_DIR;
   const recovery = process.env.BRIDGE_RECOVERY_DIR;
   const recoveryScript = recovery && await readFile(join(recovery, 'dist-cloudflare/worker.js'), 'utf8');
@@ -982,7 +982,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
   };
   // All swaps reopen one persisted Durable Object. Never import a clean
   // snapshot across a release/rollback boundary.
-  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs' | 'combined' | 'maintenance' | 'pruning' | 'superseded') => {
+  const capacityRun = async (rollback: string, mode: 'live' | 'expire' | 'return' | 'urgent' | 'pressure' | 'legacy' | 'recovery' | 'reread' | 'retention' | 'mixed' | 'preoutbox' | 'proofs' | 'combined' | 'maintenance' | 'pruning' | 'superseded' | 'historical') => {
     reset();
     let dir = tempDir('bridge-capacity-');
     const swap = async (script: string, ms: number) => {
@@ -1001,6 +1001,95 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       await admin({ operation: 'import', transfer });
       await admin({ operation: 'activate', handoff: transfer.handoff, revision: transfer.revision });
     };
+    if (mode === 'historical') {
+      // The historical a35763b build recovered a dead native attempt without
+      // checking for a claim, and wrote no hold when it issued one. It left
+      // the lapsed receipt on an original it superseded or requeued.
+      const send = async (lane: 'sync' | 'wake') => {
+        const id = randomUUID();
+        const result = await call('friday', 'bridge_message_send', {
+          protocol: MESSAGE_PROTOCOL, id, threadId: randomUUID(), from: 'friday', to: 'jarvis',
+          kind: 'status', route: 'inbox', class: lane, subject: 'status', text: 'Synthetic historical claim',
+          sentAt: iso(now()), expiresAt: iso(now() + (lane === 'sync' ? 11 : 1) * HOUR) });
+        assert.equal(result.messageId, id, result.error);
+        return id;
+      };
+      const charge = (s: BridgeState) => Buffer.byteLength(JSON.stringify(s)) + completionReserve(s);
+      await swap(newScript, start);
+      await install(JSON.parse(cleanTransfer.document), MAX_STATE_BYTES - 8192);
+      const old = await send('sync');
+      await drain();
+      const sent = await state(), native = sent.messages[old]!, key = native.sync!.key!;
+      delete sent.syncQueues!.jarvis!.pending[key];
+      native.sync = { state: 'delivered', via: 'native', key, queuedAt: native.storedAt, deliveredAt: native.storedAt };
+      native.jobIds = appendDeliveryJobs(sent, native.envelope, native.storedAt);
+      assert.equal(native.jobIds.length, 1);
+      dir = tempDir('bridge-historical-');
+      await swap(newScript, start + 1);
+      await install(sent, MAX_STATE_BYTES - 65536);
+      const claim = await call('jarvis', 'bridge_receipt_claim', { messageId: old });
+      assert.ok(claim.claimId, claim.error);
+      const requeued = await state();
+      await swap(newScript, start + 1000);
+      const newer = await send('wake');
+      await drain();
+      const superseded = await state(), lapsed = start + 62000;
+      for (const s of [requeued, superseded]) {
+        const item = s.messages[old]!;
+        assert.equal(s.receipts[old]!.state, 'claimed');
+        assert.ok(s.receipts[old]!.leaseUntil! < lapsed);
+        for (const id of item.jobIds) s.jobs[id]!.state = 'dead';
+        delete item.reconciliation;
+        if (s === superseded) Object.assign(item.sync!, { state: 'superseded', supersededBy: newer, supersededAt: lapsed });
+        else {
+          item.sync = { state: 'pending', key, queuedAt: item.storedAt, redeliveries: 1, nativeFailed: true };
+          s.syncQueues!.jarvis!.pending[key] = old;
+        }
+      }
+      // An operator attests the exact expired claim on the superseded item.
+      const grant = JSON.stringify({ outcome: 'handled', messageId: old, receiver: 'jarvis', claimId: claim.claimId,
+        originalIds: [old], from: lapsed, until: lapsed + MINUTE });
+      for (const first of [newScript, rollback]) {
+        reset();
+        dir = tempDir('bridge-historical-');
+        await mf.dispose(); simulated = lapsed;
+        mf = worker('Date.now = () => ' + lapsed + ';\n' + first, dir, outbound, grant);
+        await install(structuredClone(superseded), completionReserve(superseded));
+        const args = { messageId: old, claimId: claim.claimId, hostedEventId: 'e'.repeat(48), hostedTurnId: 't'.repeat(48) };
+        const done = await call('jarvis', 'bridge_receipt_complete', args);
+        assert.ok(done.ackMessageId, done.error);
+        await drain();
+        await swap(first === newScript ? rollback : newScript, now() + 1);
+        const duplicate = await call('jarvis', 'bridge_receipt_complete', args);
+        assert.equal(duplicate.duplicate, true);
+        assert.equal(duplicate.ackMessageId, done.ackMessageId);
+        assert.equal(notified.filter(m => m.messageId === done.ackMessageId).length, 1);
+        const end = await state();
+        assert.equal(end.receipts[old]?.state, 'complete');
+        assert.ok(charge(end) <= MAX_STATE_BYTES);
+      }
+      // The requeued item still joins a batch. Its cut must be funded.
+      for (const first of [newScript, rollback]) for (const action of ['tick', 'inbox']) {
+        reset();
+        dir = tempDir('bridge-historical-');
+        await swap(first, boundary);
+        await install(structuredClone(requeued), completionReserve(requeued));
+        if (action === 'tick') await tick(randomUUID());
+        else assert.ifError((await call('jarvis', 'bridge_inbox_read', {})).error);
+        const cut = await state(), carrier = cut.messages[old]!.sync!.batchId!;
+        assert.deepEqual(cut.messages[carrier]?.syncBatch?.itemIds, [old]);
+        assert.equal(cut.receipts[old]?.state, 'claimed');
+        assert.ok(charge(cut) <= MAX_STATE_BYTES);
+        await swap(first === newScript ? rollback : newScript, now() + 1);
+        await tick(randomUUID());
+        assert.ifError((await call('jarvis', 'bridge_inbox_read', {})).error);
+        const end = await state();
+        assert.ok(end.messages[old] && end.senderOutbox?.[old] && end.receipts[old]?.state === 'claimed');
+        assert.ok(charge(end) <= MAX_STATE_BYTES);
+      }
+      console.log('Worker historical claims: superseded completion and requeued batch cut funded on each build');
+      return;
+    }
     if (mode === 'superseded') {
       // A rollback re-sent a routine update natively and every job died
       // before dispatch. A newer urgent update for its subject is claimed.
@@ -1618,7 +1707,7 @@ test('Worker release acceptance: ten completed receipts in both directions, incl
       if (recoveryScript) await scenario(script, label, 'claim rollback a35763b', recoveryScript);
     }
     if (guarded) {
-      for (const mode of ['superseded', 'maintenance', 'pruning', 'combined', 'preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
+      for (const mode of ['superseded', 'historical', 'maintenance', 'pruning', 'combined', 'preoutbox', 'proofs', 'mixed', 'retention', 'recovery', 'pressure', 'legacy', 'expire', 'return', 'reread', 'live', 'urgent'] as const) await capacityRun(guarded, mode);
       await run('head lost read then guarded fallback then head', [newScript, guarded], true);
       for (const fault of ['claim rollback guarded', 'after work', 'urgent after work', 'lost urgent dispatch'])
         await scenario(newScript, 'head', fault, guarded);

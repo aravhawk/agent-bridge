@@ -24,7 +24,7 @@ import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 import { sqlite } from './fixtures/sqlite.ts';
 import { MAX_STATE_BYTES, serialize, keyIdentity } from '../cloudflare/sqlite-store.ts';
 import { completionReserve, expandOutbox } from '../src/completion-capacity.ts';
-import { cutBatch, reconcileSync } from '../src/sync.ts';
+import { cutBatch, reconcileSync, nextFlushBoundary } from '../src/sync.ts';
 
 type SendArgs = Parameters<QueueClient['send']>;
 type Consumer = (payload: unknown, metadata: object) => Promise<unknown>;
@@ -867,6 +867,98 @@ test('a superseded native item releases its reservation before a ' + step + ' at
   assert.ok(charge(end) <= MAX_STATE_BYTES);
   assert.ok(end.senderOutbox?.[old.id] && end.messages[old.id]);
   assert.equal(end.messages[old.id]!.sync!.state, 'superseded');
+});
+
+// The historical a35763b build recovered a dead native attempt without
+// checking for a claim. Build the rows it leaves behind after the lease.
+async function claimedNativeFixture(t: { after(fn: () => void): void }) {
+  const z = await durableFixture(); t.after(() => z.db.close());
+  const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
+  const old = z.message('jarvis', { class: 'sync', subject: 'status', expiresAt: new Date(start + 11 * 3600000).toISOString() });
+  await z.bridge.sendMessage(jarvis, old);
+  await z.store.transaction(s => {
+    const m = s.messages[old.id]!, sync = m.sync!;
+    delete s.syncQueues!.friday!.pending[sync.slot ?? sync.key!];
+    Object.assign(sync, { state: 'delivered', via: 'native', deliveredAt: z.clock() });
+    m.jobIds = appendDeliveryJobs(s, m.envelope, z.clock());
+  });
+  const claim = await z.bridge.claim(friday, { messageId: old.id });
+  assert.ok(claim.claimId);
+  // That build also wrote no reconciliation hold when it issued the claim.
+  const kill = (s: BridgeState) => {
+    for (const key of s.messages[old.id]!.jobIds) s.jobs[key]!.state = 'dead';
+    delete s.messages[old.id]!.reconciliation;
+  };
+  return { z, charge, id: old.id, claimId: claim.claimId, kill };
+}
+
+test('a claimed native item superseded by an older build keeps its completion reserve at capacity', async t => {
+  const { z, charge, id, claimId, kill } = await claimedNativeFixture(t);
+  z.advance(1000);
+  const newer = await z.bridge.sendMessage(jarvis, z.message('jarvis', { subject: 'status' }));
+  z.advance(61000);
+  await z.store.transaction(s => {
+    kill(s);
+    Object.assign(s.messages[id]!.sync!, { state: 'superseded', supersededBy: newer.messageId, supersededAt: z.clock() });
+  });
+  await z.fill();
+  const seed = z.snap();
+  assert.equal(charge(seed), MAX_STATE_BYTES);
+  assert.deepEqual([seed.messages[id]!.sync!.via, seed.receipts[id]!.state, seed.messages[id]!.reconciliation], ['native', 'claimed', undefined]);
+  // The operator attests the exact expired claim. Its ACK must still fit.
+  z.bridge.receiptReconciliation = () => JSON.stringify({ outcome: 'handled', messageId: id, receiver: 'friday', claimId,
+    originalIds: [id], from: z.clock(), until: z.clock() + 60000 });
+  // Other writers come first. None may spend the claim's space.
+  assert.equal((await z.bridge.flushSync()).deferredForCapacity, undefined);
+  await z.bridge.read(friday, { messageId: newer.messageId });
+  assert.ok(charge(z.snap()) <= MAX_STATE_BYTES);
+  const done = await complete(z.bridge, friday, id, claimId);
+  assert.ok(done.ackMessageId);
+  assert.equal((await complete(z.bridge, friday, id, claimId)).duplicate, true);
+  const end = z.snap();
+  assert.equal(end.receipts[id]!.state, 'complete');
+  assert.equal(end.messageIds?.[id]?.confirmation?.ackId, done.ackMessageId);
+  assert.ok(charge(end) <= MAX_STATE_BYTES);
+});
+
+for (const step of ['tick', 'inbox read'])
+test('a claimed item requeued by an older build funds its batch before a ' + step + ' at capacity', async t => {
+  const { z, charge, id, kill } = await claimedNativeFixture(t);
+  z.advance(61000);
+  await z.store.transaction(s => {
+    kill(s);
+    const m = s.messages[id]!, key = m.sync!.key!;
+    m.sync = { state: 'pending', key, queuedAt: m.storedAt, redeliveries: 1, nativeFailed: true };
+    s.syncQueues!.friday!.pending[key] = id;
+  });
+  await z.fill();
+  const seed = z.snap();
+  assert.equal(charge(seed), MAX_STATE_BYTES);
+  assert.deepEqual([seed.receipts[id]!.state, seed.messages[id]!.reconciliation], ['claimed', undefined]);
+  // The lapsed claim is not live work. Its queue budget is not protected.
+  const unclaimed = structuredClone(seed);
+  delete unclaimed.receipts[id];
+  assert.equal(completionReserve(seed), completionReserve(unclaimed));
+  assert.equal(completionReserve(seed, true), completionReserve(unclaimed, true));
+  z.advance(nextFlushBoundary(z.clock() + 2 * 3600000) - z.clock());
+  if (step === 'tick') {
+    const result = await z.bridge.flushSync();
+    assert.equal(result.deferredForCapacity, undefined);
+    assert.equal(result.dispatch.length, 1);
+  } else assert.equal((await z.bridge.inboxRead(friday) as { deferredForCapacity?: boolean }).deferredForCapacity, undefined);
+  const end = z.snap(), batch = end.messages[id]!.sync!.batchId!;
+  assert.deepEqual(end.messages[batch]!.syncBatch!.itemIds, [id]);
+  assert.equal(end.receipts[id]!.state, 'claimed');
+  assert.ok(charge(end) <= MAX_STATE_BYTES);
+  // The uncertain claim still fences the carrier, through its expiry too.
+  await z.fill();
+  await assert.rejects(z.bridge.claim(friday, { messageId: batch }), { code: 'receipt_reconciliation_required' });
+  z.advance(12 * 3600000 + 1);
+  assert.equal((await z.bridge.flushSync()).deferredForCapacity, undefined);
+  const last = z.snap();
+  assert.ok(last.messages[batch]!.syncBatch!.reclaimedAt && last.senderOutbox?.[id]);
+  assert.equal(last.messages[id]!.reconciliation, 'batch');
+  assert.ok(charge(last) <= MAX_STATE_BYTES);
 });
 
 test('a mixed full cut funds digest expiry even when both lanes still have pending items', async t => {

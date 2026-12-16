@@ -196,10 +196,16 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
     }
     const sync = m.sync;
     // Supersession keeps the native marker as history. Only a live native
-    // attempt can still be claimed, recovered or returned to the queue.
-    const viaNative = sync?.via === 'native' && sync.state === 'delivered';
+    // attempt can still be claimed, recovered or returned to the queue. An
+    // older build could supersede one under a claim, which an operator may
+    // still complete. Keep that receipt's completion budget.
+    const viaNative = sync?.via === 'native' && (sync.state === 'delivered' || !!r);
     if (sync && !viaNative && sync.state !== 'pending') continue;
-    if (sync && !r && !m.reconciliation) {
+    // The same build could requeue a claimed original without a hold. Its
+    // lapsed receipt is not claim work, but the item still joins a batch.
+    const requeued = !!r && sync?.state === 'pending';
+    if (requeued && claimsOnly) continue;
+    if (sync && (!r || requeued) && !m.reconciliation) {
       // A native rollback can fail before dispatch and return to the
       // same queue. Its native jobs and the future batch are independent.
       const lapses = lapsesOf(sync);
