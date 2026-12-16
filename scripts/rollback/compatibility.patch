@@ -1,5 +1,4 @@
 diff --git a/cloudflare/postgres-migration.ts b/cloudflare/postgres-migration.ts
-index bd43443..ede0654 100644
 --- a/cloudflare/postgres-migration.ts
 +++ b/cloudflare/postgres-migration.ts
 @@ -1,3 +1,4 @@
@@ -7,8 +6,12 @@ index bd43443..ede0654 100644
  import { randomUUID } from 'node:crypto';
  import { BridgeError } from '../src/policy.ts';
  import { STATE_TABLE } from '../src/release.ts';
-@@ -34,9 +35,11 @@ export class FencedPostgresStore implements Store {
-   transaction<T>(operation:Transition<T>):Promise<T> {
+@@ -31,12 +32,14 @@
+     const r=await db.query<{bytes:number}>('SELECT octet_length($1::jsonb::text) AS bytes',[document]);
+     if(!r.rows[0]||r.rows[0].bytes>4194304)throw new BridgeError('bridge_store_capacity_reached',503);
+   }); }
+-  transaction<T>(operation:Transition<T>):Promise<T> {
++  transaction<T>(operation:Transition<T>, mode?: 'maintenance'):Promise<T> {
      return this.locked(async(db,row,a)=>{
        if(a.mode!=='active')throw new BridgeError('storage_writer_frozen',503);
 +      const previous=serialize(row.document);
@@ -16,12 +19,11 @@ index bd43443..ede0654 100644
        const result=operation(row.document);if((result as {then?:unknown}|null)?.then)throw new BridgeError('async_storage_operation_forbidden',503);
        if(Number(row.revision)>=Number.MAX_SAFE_INTEGER)throw new BridgeError('storage_revision_exhausted',503);
 -      await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[serialize(row.document)]);return result;
-+      await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[commitDocument(row.document,previous)]);return result;
++      await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[commitDocument(row.document,previous,mode)]);return result;
      });
    }
    freeze(expectedRevision:number,target:string):Promise<Transfer> {
 diff --git a/cloudflare/sqlite-store.ts b/cloudflare/sqlite-store.ts
-index d1c9567..3c0d67a 100644
 --- a/cloudflare/sqlite-store.ts
 +++ b/cloudflare/sqlite-store.ts
 @@ -1,8 +1,8 @@
@@ -35,7 +37,7 @@ index d1c9567..3c0d67a 100644
  export interface SqlStorage {
    exec(sql: string, ...values: (string | number | null)[]): { toArray(): Record<string, unknown>[] };
  }
-@@ -12,10 +12,13 @@ export interface Transfer {
+@@ -12,10 +12,13 @@
    format: 'bridge-transfer/1'; document: string; revision: number; epoch: string; keyId: string; target: string; handoff: string; checksum: string;
  }
  const fail = (code: string): never => { throw new BridgeError(code, 503); };
@@ -50,7 +52,12 @@ index d1c9567..3c0d67a 100644
    const text = JSON.stringify(state);
    if (Buffer.byteLength(text) > MAX_STATE_BYTES) fail('bridge_store_capacity_reached');
    return text;
-@@ -62,10 +65,12 @@ export class SQLiteStore implements Store {
+@@ -58,14 +61,16 @@
+     return {document:row.document,revision};
+   }); }
+   async validateCapacity(document:string) { let state:BridgeState;try{state=JSON.parse(document);}catch{fail('migration_invalid');}serialize(state!); }
+-  async transaction<T>(operation: Transition<T>): Promise<T> {
++  async transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T> {
      return this.storage.transactionSync(() => {
        const row = this.row(); if (!row || row.mode !== 'active') return fail('storage_writer_frozen');
        const state = JSON.parse(row.document) as BridgeState;
@@ -60,7 +67,7 @@ index d1c9567..3c0d67a 100644
        if (row.revision >= Number.MAX_SAFE_INTEGER) return fail('storage_revision_exhausted');
 -      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', serialize(state));
 +      validate(state);
-+      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document));
++      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document, mode));
        return structuredClone(output);
      });
    }
@@ -135,21 +142,17 @@ diff --git a/src/bridge.ts b/src/bridge.ts
        .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
    }
    // Start-of-turn reads omit work already held for reconciliation.
-@@ -440,8 +447,12 @@
+@@ -440,7 +447,8 @@
    async inboxRead(principal: Principal, params: unknown = {}) {
      authorizeRecipient(principal); ownKeys(params, [], []);
      if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
 -    return this.store.transaction(state => {
 +    return queueMaintenance(this.store, (state, protectedOnly) => {
++      if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
        const now = this.clock(); retainMessages(state, now);
-+      if (protectedOnly) {
-+        deferFlush(state, now);
-+        return { syncBatches: [], deferredForCapacity: true };
-+      }
        cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
        return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
-     });
-@@ -451,13 +462,13 @@
+@@ -451,13 +459,14 @@
    async flushSync(): Promise<FlushResult> {
      const initial = this.syncConfiguration();
      if (!initial.valid) fail('wake_sync_configuration_invalid', 503);
@@ -159,13 +162,15 @@ diff --git a/src/bridge.ts b/src/bridge.ts
        // Judge rollout and rollback at the same locked boundary as the mutation.
        const config = this.syncConfiguration();
        if (!config.valid) fail('wake_sync_configuration_invalid', 503);
-       const now = this.clock(); retainMessages(state, now);
+-      const now = this.clock(); retainMessages(state, now);
 -      return flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
-+      return protectedOnly ? deferFlush(state, now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
++      const now = this.clock();
++      if (!protectedOnly) retainMessages(state, now);
++      return protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
      });
    }
    async markSyncDispatched(ids: readonly string[]): Promise<void> {
-@@ -514,7 +525,7 @@
+@@ -514,7 +523,7 @@
      if (!Array.isArray(ackIds) || ackIds.length > MAX_SYNC_BATCH_IDS || new Set(ackIds).size !== ackIds.length ||
          ackIds.some(id => typeof id !== 'string' || !uuid.test(id))) fail('invalid_params');
      const rawDispositions = params.syncItemDispositions === undefined ? [] : params.syncItemDispositions;
@@ -190,7 +195,30 @@ diff --git a/src/messages.ts b/src/messages.ts
    // Rescan inside every retention transaction, including the one that
    // prunes a source. A legacy writer can commit after an earlier inventory.
    const canary = (state[NAMES.canaryState] as { messageId?: string } | undefined)?.messageId;
-@@ -181,17 +183,11 @@
+@@ -163,6 +165,7 @@
+     const item = state.messages[id];
+     if (item) retainAtLeast(item, batch.retainUntil as Millis);
+   }
++  const pruned = new Set<string>();
+   for (const [id, m] of Object.entries(state.messages)) {
+     // Daily messages always record retainUntil.
+     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {
+@@ -174,24 +177,26 @@
+         delete state.senderOutbox![id];
+       }
+       for (const jobId of m.jobIds) delete state.jobs[jobId];
++      pruned.add(id);
+       delete state.receipts[id]; delete state.messages[id];
+     }
+   }
++  // Keep the expiry bound for recovery pricing across restarts. A missing
++  // item alone cannot tell a later writer when the batch became damaged.
++  if (pruned.size) for (const m of Object.values(state.messages)) {
++    const b = m.syncBatch;
++    if (b && !b.ackedAt && !b.reclaimedAt && Date.parse(m.envelope.expiresAt as string) <= now &&
++        b.itemIds.some(id => pruned.has(id))) b.prunedAfterExpiry = true;
++  }
+   for (const [id, entry] of Object.entries(state.messageIds || {})) {
      if (entry.until <= now) delete state.messageIds![id];
    }
  }
@@ -211,7 +239,6 @@ diff --git a/src/messages.ts b/src/messages.ts
    const original = envelope.kind === 'ack' ? state.messages[envelope.correlationId as string] : null;
    const until = original ? state.messageIds[envelope.correlationId as string]!.until : now + IDEMPOTENCY_RETENTION_MS;
 diff --git a/src/store.ts b/src/store.ts
-index 8186a1a..3612733 100644
 --- a/src/store.ts
 +++ b/src/store.ts
 @@ -1,3 +1,4 @@
@@ -219,7 +246,16 @@ index 8186a1a..3612733 100644
  import { STATE_TABLE } from './release.ts';
  import { BridgeError } from './policy.ts';
  import type { BridgeState, Store, Transition } from './types.ts';
-@@ -56,10 +57,11 @@ export class PostgresStore implements Store {
+@@ -48,7 +49,7 @@
+     if (!pool?.connect) throw new BridgeError('storage_configuration_required', 503);
+     this.pool = pool;
+   }
+-  async transaction<T>(operation: Transition<T>): Promise<T> {
++  async transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T> {
+     let db: StoreClient | undefined;
+     try {
+       db = await this.pool.connect();
+@@ -56,10 +57,11 @@
        await db.query("SET LOCAL lock_timeout = '5s'");
        const result = await db.query<{ document: BridgeState | undefined }>(`SELECT document FROM ${STATE_TABLE} WHERE id=1 FOR UPDATE`);
        const state = result.rows[0]?.document; checkState(state);
@@ -229,7 +265,7 @@ index 8186a1a..3612733 100644
        if ((output as { then?: unknown } | null | undefined)?.then) throw new BridgeError('async_storage_operation_forbidden', 503);
 -      const serialized = JSON.stringify(state);
 -      if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw new BridgeError('bridge_store_capacity_reached', 503);
-+      const serialized = commitDocument(state, previous);
++      const serialized = commitDocument(state, previous, mode);
        await db.query(`UPDATE ${STATE_TABLE} SET document=$1, revision=revision+1 WHERE id=1`, [serialized]);
        await db.query('COMMIT');
        return output;
@@ -258,33 +294,31 @@ diff --git a/src/sync.ts b/src/sync.ts
  // One original notification generation plus at most four receipt-recovery
  // generations. Recovery jobs have ONE transport attempt each (original jobs
  // keep their existing five-attempt limit), so this is not a physical exactly-
-@@ -263,8 +265,9 @@
- }
- // Unacknowledged batches whose replay lifetime is over: their unhandled items
- // go back to the queue (a newer same-subject update supersedes them).
--function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void {
-+function reclaimExpired(state: BridgeState, recipient: Role, now: Millis, claimedOnly = false): void {
-   for (const batch of batches(state, recipient)) {
-+    if (claimedOnly && state.receipts[batch.envelope.id]?.state !== 'claimed') continue;
-     const b = batch.syncBatch, damaged = !batchIntact(state, batch.envelope.id);
-     if (b.ackedAt || (!damaged && (b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now))) continue;
-     if (state.receipts[batch.envelope.id]?.state === 'claimed') holdClaim(state, batch);
-@@ -314,6 +317,14 @@
+@@ -278,6 +280,10 @@
+     }
+     if (b.reclaimedAt) continue;
+     b.reclaimedAt = now;
++    // A claim can present every item at the same instant. Retiring that
++    // carrier need not cost space for a third copy of the same evidence.
++    if (b.livePresentedAt && Object.entries(b.livePresentedAt).every(([id, at]) =>
++      at === b.presentedAt && at === state.messages[id]?.sync?.livePresentedAt)) delete b.livePresentedAt;
+     for (const id of b.itemIds) {
+       const item = state.messages[id];
+       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
+@@ -314,6 +320,12 @@
      requeue(state, recipient, item, now, { nativeFailed: true });
    }
  }
-+// No queue cuts, new offers, wake counters or dispatches when the
-+// maintenance transaction cannot fit. Expired claims can still retire
-+// against their own allowance. Each original remains held.
-+export function deferFlush(state: BridgeState, now: Millis): FlushResult {
-+  for (const recipient of PEER_IDS) reclaimExpired(state, recipient, now, true);
++// A deferred tick leaves the entire queue untouched. The original claims
++// still fence their items. Retire carriers on a later funded pass.
++export function deferFlush(now: Millis): FlushResult {
 +  return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
 +}
 +
  // Bring a recipient's SYNC state up to date before any read, claim or flush.
  export function reconcileSync(state: BridgeState, recipient: Role, policyIds: PolicyIds | null | undefined, now: Millis): void {
    reclaimExpired(state, recipient, now);
-@@ -457,7 +468,8 @@
+@@ -457,7 +469,8 @@
    const live = livePending(state, recipient, policyIds, now).filter(m => (m.sync?.queuedAt ?? m.storedAt) < cutoff);
    if (!live.length) return null;
    // One owner per batch so its derived authority names a single principal.
@@ -294,7 +328,7 @@ diff --git a/src/sync.ts b/src/sync.ts
    const sender = counterpart(recipient)!, id = randomUUID(); // Recipients are peer IDs.
    const expiresAt = now + SYNC_BATCH_TTL_MS;
    let envelope!: DailyEnvelope, serialized!: string;
-@@ -661,9 +673,9 @@
+@@ -661,9 +674,9 @@
      let reason: string | null;
      if (!recipients.includes(recipient)) {
        const native: string[] = [];
@@ -307,7 +341,7 @@ diff --git a/src/sync.ts b/src/sync.ts
          const jobIds = appendDeliveryJobs(state, item.envelope, now);
          if (!jobIds.length) continue;
          item.jobIds = jobIds; native.push(item.envelope.id);
-@@ -701,7 +713,17 @@
+@@ -701,7 +714,17 @@
      if (!batch) { results.push({ recipient, outcome: 'no_destination' }); continue; }
      // Attach only what fits one completion, oldest first. The rest stay
      // stranded, unchanged and unmarked, and are due again at the next run.
@@ -395,16 +429,20 @@ diff --git a/src/worker.ts b/src/worker.ts
      // Receipt-recovery jobs were already reserved with their conservative
      // backoff; a lost initial enqueue must not add the ordinary grace again.
      const due = Object.values(state.jobs).filter(job => (job.state === 'pending' &&
-@@ -267,14 +299,16 @@
+@@ -267,14 +299,20 @@
        (job.state === 'leased' && (job.leaseUntil as Millis) <= now));
      due.sort((a, b) => (a.reofferedAt ?? 0) - (b.reofferedAt ?? 0) || jobPriority(state, a) - jobPriority(state, b) ||
        a.dueAt - b.dueAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 -    return { picked: due.slice(0, limit).map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
-+    // Commit rotation before publication. A crash cannot discard a job,
-+    // and failed publications still rotate. If only reserved work fits,
-+    // offer ACKs and report the other jobs as deferred for the next tick.
-+    const selected = (protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due).slice(0, limit);
-+    for (const job of selected) job.reofferedAt = now;
++    // Persist normal rotation before publication. Under pressure, even
++    // an ACK rotation timestamp can crowd out another claim. Walk the
++    // sorted ACK backlog one page per five-minute scheduler interval
++    // without growing the row. Duplicate hints are safe across retries.
++    const jobs = protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due;
++    const page = protectedOnly && limit > 0 && jobs.length > limit
++      ? Math.floor(now / 300000) % Math.ceil(jobs.length / limit) : 0;
++    const selected = jobs.slice(page * limit, (page + 1) * limit);
++    if (!protectedOnly) for (const job of selected) job.reofferedAt = now;
 +    return { picked: selected.map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
    });
    let scheduled = 0, failed = 0;
@@ -508,3 +546,24 @@ diff --git a/src/runtime.ts b/src/runtime.ts
            boundary: new Date(boundary).toISOString(),
            flushed: results.filter(r => r.outcome === 'flushed').length, capped: results.filter(r => r.outcome === 'daily_cap').length,
            redeliveredNative: results.filter(r => r.outcome === 'native').reduce((n, r) => n + (r.items as number), 0), // Native outcomes always count items.
+diff --git a/src/types.ts b/src/types.ts
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -160,6 +160,8 @@
+   rollbackRetention?: Record<string, Millis>;
+   ackedAt?: Millis;
+   reclaimedAt?: Millis;
++  /** Retention removed an item only after the carrier expired. */
++  prunedAfterExpiry?: true;
+   rehomedTo?: string;
+   rehomedAt?: Millis;
+   outcome?: SyncBatchOutcome;
+@@ -380,7 +382,7 @@
+ /** A synchronous state transition under the store's row lock. */
+ export type Transition<T> = (state: BridgeState) => T;
+ export interface Store {
+-  transaction<T>(operation: Transition<T>): Promise<T>;
++  transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T>;
+ }
+
+ // --- Delivery adapter evidence -------------------------------------------------

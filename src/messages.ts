@@ -160,6 +160,7 @@ export function retainMessages(state: BridgeState, now: Millis): void {
     const item = state.messages[id];
     if (item) retainAtLeast(item, batch.retainUntil as Millis);
   }
+  const pruned = new Set<string>();
   for (const [id, m] of Object.entries(state.messages)) {
     // Daily messages always record retainUntil.
     if (dailyMessage(m.envelope) && (m.retainUntil as Millis) <= now && !heldForSync(state, m, now)) {
@@ -171,8 +172,16 @@ export function retainMessages(state: BridgeState, now: Millis): void {
         delete state.senderOutbox![id];
       }
       for (const jobId of m.jobIds) delete state.jobs[jobId];
+      pruned.add(id);
       delete state.receipts[id]; delete state.messages[id];
     }
+  }
+  // Keep the expiry bound for recovery pricing across restarts. A missing
+  // item alone cannot tell a later writer when the batch became damaged.
+  if (pruned.size) for (const m of Object.values(state.messages)) {
+    const b = m.syncBatch;
+    if (b && !b.ackedAt && !b.reclaimedAt && Date.parse(m.envelope.expiresAt as string) <= now &&
+        b.itemIds.some(id => pruned.has(id))) b.prunedAfterExpiry = true;
   }
   for (const [id, entry] of Object.entries(state.messageIds || {})) {
     if (entry.until <= now) delete state.messageIds![id];

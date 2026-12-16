@@ -299,11 +299,15 @@ export async function reofferOverdueJobs(store: Store, enqueueJob: EnqueueJob, n
       (job.state === 'leased' && (job.leaseUntil as Millis) <= now));
     due.sort((a, b) => (a.reofferedAt ?? 0) - (b.reofferedAt ?? 0) || jobPriority(state, a) - jobPriority(state, b) ||
       a.dueAt - b.dueAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    // Commit rotation before publication. A crash cannot discard a job,
-    // and failed publications still rotate. If only reserved work fits,
-    // offer ACKs and report the other jobs as deferred for the next tick.
-    const selected = (protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due).slice(0, limit);
-    for (const job of selected) job.reofferedAt = now;
+    // Persist normal rotation before publication. Under pressure, even
+    // an ACK rotation timestamp can crowd out another claim. Walk the
+    // sorted ACK backlog one page per five-minute scheduler interval
+    // without growing the row. Duplicate hints are safe across retries.
+    const jobs = protectedOnly ? due.filter(job => jobPriority(state, job) === 0) : due;
+    const page = protectedOnly && limit > 0 && jobs.length > limit
+      ? Math.floor(now / 300000) % Math.ceil(jobs.length / limit) : 0;
+    const selected = jobs.slice(page * limit, (page + 1) * limit);
+    if (!protectedOnly) for (const job of selected) job.reofferedAt = now;
     return { picked: selected.map(job => ({ id: job.id, dueAt: job.dueAt })), eligible: due.length };
   });
   let scheduled = 0, failed = 0;

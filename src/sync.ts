@@ -353,9 +353,8 @@ function requeue(state: BridgeState, recipient: Role, item: StoredMessage, now: 
 // never be presented or acknowledged, so it is retired at once: taken off every
 // carrier and claim, so no read of either version fails on it, and its other
 // live items are requeued for a fresh batch and wake instead of expiring in it.
-function reclaimExpired(state: BridgeState, recipient: Role, now: Millis, claimedOnly = false): void {
+function reclaimExpired(state: BridgeState, recipient: Role, now: Millis): void {
   for (const batch of batches(state, recipient)) {
-    if (claimedOnly && state.receipts[batch.envelope.id]?.state !== 'claimed') continue;
     const b = batch.syncBatch, damaged = !batchIntact(state, batch.envelope.id);
     if (b.ackedAt || (!damaged && (b.reclaimedAt || Date.parse(batch.envelope.expiresAt as string) > now))) continue;
     if (state.receipts[batch.envelope.id]?.state === 'claimed') holdClaim(state, batch);
@@ -369,6 +368,10 @@ function reclaimExpired(state: BridgeState, recipient: Role, now: Millis, claime
     }
     if (b.reclaimedAt) continue;
     b.reclaimedAt = now;
+    // A claim can present every item at the same instant. Retiring that
+    // carrier need not cost space for a third copy of the same evidence.
+    if (b.livePresentedAt && Object.entries(b.livePresentedAt).every(([id, at]) =>
+      at === b.presentedAt && at === state.messages[id]?.sync?.livePresentedAt)) delete b.livePresentedAt;
     for (const id of b.itemIds) {
       const item = state.messages[id];
       if (item?.sync?.state !== 'delivered' || item.sync.batchId !== batch.envelope.id || state.receipts[id]?.state === 'complete') continue;
@@ -405,11 +408,9 @@ function recoverNative(state: BridgeState, recipient: Role, policyIds: PolicyIds
     requeue(state, recipient, item, now, { nativeFailed: true });
   }
 }
-// No queue cuts, new offers, wake counters or dispatches when the
-// maintenance transaction cannot fit. Expired claims can still retire
-// against their own allowance. Each original remains held.
-export function deferFlush(state: BridgeState, now: Millis): FlushResult {
-  for (const recipient of PEER_IDS) reclaimExpired(state, recipient, now, true);
+// A deferred tick leaves the entire queue untouched. The original claims
+// still fence their items. Retire carriers on a later funded pass.
+export function deferFlush(now: Millis): FlushResult {
   return { boundary: latestFlushBoundary(now), deferredForCapacity: true, results: [], dispatch: [] };
 }
 

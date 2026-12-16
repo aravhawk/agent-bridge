@@ -192,11 +192,15 @@ Lease expiry alone cannot authorize a second attempt at an uncertain effect.
 
 Both builds try queue maintenance under the writer lock. If the storage
 check rolls it back on an already overcommitted row, the retry takes a
-fresh lock and does only protected work. It can retire claimed carriers
-and deliver ACKs. It cannot cut a batch or offer new work. A deferred inbox
+fresh lock and leaves the queue unchanged. While claims are underfunded,
+maintenance may retire a carrier only if the compact row does not grow
+or the result fully funds protected work. Pruning after carrier expiry
+preserves that expiry as the earliest possible requeue time. Earlier
+damage still reserves immediate recovery for every eligible survivor. A deferred inbox
 read or scheduled flush returns `deferredForCapacity`. An empty result with
-that flag means work may still be waiting. The scheduler commits its job
-rotation before publishing and reports skipped jobs in `outboxDeferred`.
+that flag means work may still be waiting. The scheduler normally commits
+rotation before publishing. The read-only retry offers only ACKs, one
+page per five-minute interval, and reports skipped jobs in `outboxDeferred`.
 The next tick considers those same jobs again. If even protected work
 cannot fit, the write still fails explicitly and needs reconciliation.
 

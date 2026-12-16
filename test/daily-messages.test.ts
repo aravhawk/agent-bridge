@@ -1198,7 +1198,9 @@ test('protected work and deferred queue recovery for ' + source + ' originals', 
     const done = await complete(b, friday, c.messageId, c.claimId);
     assert.ok(done.ackMessageId);
     if (index === 0 && source !== 'damaged') {
+      const before = store.inspect(store.status().revision!).document;
       assert.equal((await rotate()).scheduled, 1);
+      assert.equal(store.inspect(store.status().revision!).document, before, 'ACK hints leave claim space untouched');
       assert.deepEqual(offered, await store.transaction(s => s.messages[done.ackMessageId!]!.jobIds));
     }
   }

@@ -32,14 +32,14 @@ export class FencedPostgresStore implements Store {
     const r=await db.query<{bytes:number}>('SELECT octet_length($1::jsonb::text) AS bytes',[document]);
     if(!r.rows[0]||r.rows[0].bytes>4194304)throw new BridgeError('bridge_store_capacity_reached',503);
   }); }
-  transaction<T>(operation:Transition<T>):Promise<T> {
+  transaction<T>(operation:Transition<T>, mode?: 'maintenance'):Promise<T> {
     return this.locked(async(db,row,a)=>{
       if(a.mode!=='active')throw new BridgeError('storage_writer_frozen',503);
       const previous=serialize(row.document);
       expandOutbox(row.document);
       const result=operation(row.document);if((result as {then?:unknown}|null)?.then)throw new BridgeError('async_storage_operation_forbidden',503);
       if(Number(row.revision)>=Number.MAX_SAFE_INTEGER)throw new BridgeError('storage_revision_exhausted',503);
-      await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[commitDocument(row.document,previous)]);return result;
+      await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[commitDocument(row.document,previous,mode)]);return result;
     });
   }
   freeze(expectedRevision:number,target:string):Promise<Transfer> {

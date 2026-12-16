@@ -73,7 +73,7 @@ export class SQLiteStore implements Store {
     return slotSnapshot(JSON.parse(row.document) as BridgeState, row.revision, Date.now());
   }
   async validateCapacity(document:string) { let state:BridgeState;try{state=JSON.parse(document);}catch{fail('migration_invalid');}serialize(state!); }
-  async transaction<T>(operation: Transition<T>): Promise<T> {
+  async transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T> {
     return this.storage.transactionSync(() => {
       const row = this.row(); if (!row || row.mode !== 'active') return fail('storage_writer_frozen');
       const state = JSON.parse(row.document) as BridgeState;
@@ -82,7 +82,7 @@ export class SQLiteStore implements Store {
       if ((output as { then?: unknown } | null)?.then) return fail('async_storage_operation_forbidden');
       if (row.revision >= Number.MAX_SAFE_INTEGER) return fail('storage_revision_exhausted');
       validate(state);
-      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document));
+      this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document, mode));
       return structuredClone(output);
     });
   }

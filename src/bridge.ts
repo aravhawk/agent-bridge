@@ -470,11 +470,8 @@ export class Bridge {
     authorizeRecipient(principal); ownKeys(params, [], []);
     if (!this.syncEnabled(principal.role)) fail('wake_sync_not_enabled', 503);
     return queueMaintenance(this.store, (state, protectedOnly) => {
+      if (protectedOnly) return { syncBatches: [], deferredForCapacity: true };
       const now = this.clock(); retainMessages(state, now);
-      if (protectedOnly) {
-        deferFlush(state, now);
-        return { syncBatches: [], deferredForCapacity: true };
-      }
       cutBatch(state, principal.role, now, { reason: 'inbox', policyIds: this.messagePolicyIds });
       return { syncBatches: outstandingBatches(state, principal.role, now).map(id => presentBatch(state, id, now)) };
     });
@@ -492,8 +489,9 @@ export class Bridge {
       // Judge rollout and rollback at the same locked boundary as the mutation.
       const config = this.syncConfiguration();
       if (!config.valid) fail('wake_sync_configuration_invalid', 503);
-      const now = this.clock(); retainMessages(state, now);
-      const result = protectedOnly ? deferFlush(state, now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
+      const now = this.clock();
+      if (!protectedOnly) retainMessages(state, now);
+      const result = protectedOnly ? deferFlush(now) : flushDue(state, now, { policyIds: this.messagePolicyIds, recipients: config.recipients });
       return withWakeCounts ? { ...result, wakeCounts: wakeCounts(state, this.clock()) } : result;
     });
   }

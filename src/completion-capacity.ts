@@ -175,7 +175,7 @@ function obligations(state: BridgeState, claimsOnly: boolean, converting?: Reado
       if (claim) {
         // Damage can retire a carrier before its deadline. Every surviving
         // original may then requeue, even one due to expire before the carrier.
-        const end = b.itemIds.every(key => state.messages[key]) ? Date.parse(e.expiresAt as string) : -Infinity;
+        const end = b.prunedAfterExpiry || b.itemIds.every(key => state.messages[key]) ? Date.parse(e.expiresAt as string) : -Infinity;
         const groups = new Set<number>();
         for (const key of b.itemIds) {
           const original = state.messages[key];
@@ -258,13 +258,13 @@ export function claimRecoveryOnly(state: BridgeState, id: string): boolean {
 // work under a fresh lock. No network calls, publications or leases may
 // escape the first transaction. Never mask a funded writer's invariant error.
 export async function queueMaintenance<T>(store: Store, run: (state: BridgeState, protectedOnly: boolean) => T): Promise<T> {
-  try { return await store.transaction(state => run(state, false)); }
+  try { return await store.transaction(state => run(state, false), 'maintenance'); }
   catch (error) {
     if (!(error instanceof BridgeError && error.code === 'bridge_store_capacity_reached')) throw error;
     return store.transaction(state => {
       if (bytes(state) + completionReserve(state) <= MAX_STATE_BYTES) throw error;
       return run(state, true);
-    });
+    }, 'maintenance');
   }
 }
 
@@ -350,7 +350,7 @@ function recoveryBudget(state: BridgeState, reserve = completionReserve(state)) 
   return { document, used, base, claims: work, protectedBytes: base + work, total: used + reserve };
 }
 
-export function commitDocument(state: BridgeState, previous: string): string {
+export function commitDocument(state: BridgeState, previous: string, mode?: 'maintenance'): string {
   const document = JSON.stringify(state);
   const reserve = completionReserve(state);
   if (Buffer.byteLength(document) + reserve <= MAX_STATE_BYTES) return document;
@@ -379,6 +379,13 @@ export function commitDocument(state: BridgeState, previous: string): string {
     if (after.used > MAX_STATE_BYTES || after.total > Math.max(MAX_STATE_BYTES, before.total))
       throw new BridgeError('bridge_store_capacity_reached', 503);
     if (after.protectedBytes <= MAX_STATE_BYTES) return after.document;
+    // Underfunded legacy claims have no spare physical bytes. Retiring an
+    // obsolete carrier can release a large estimate without freeing a single
+    // byte. Maintenance may shrink the row or fully fund recovery, but never
+    // consume space that a live completion could use. Retry with a read-only
+    // view under the next writer lock.
+    if (mode === 'maintenance' && after.used > before.used)
+      throw new BridgeError('bridge_store_capacity_reached', 503);
     const newLease = Object.entries(state.receipts).some(([id, r]) =>
       r.state === 'claimed' && old.receipts[id]?.claimId !== r.claimId);
     if (!newLease && after.base <= before.base && after.claims <= before.claims) return after.document;
