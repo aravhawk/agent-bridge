@@ -85,9 +85,11 @@ authority leaves the work unresolved and visible to the sender.
 Each retention transaction checks for retained direct messages admitted by
 older code before pruning. It records unresolved original IDs, expiry and
 recovery state in `legacyUnresolved`. This includes arrivals after an initial
-inventory. Matching confirmations clear entries. The register grants no
-access and schedules no work. It cannot reconstruct data already pruned by
-an old writer. No public enumeration or live reconciliation is enabled.
+inventory. While older claims are underfunded, a retained original can
+stand in for a new index entry as described below. Matching confirmations
+clear entries. The register grants no access and schedules no work. It
+cannot reconstruct data already pruned by an old writer. No public enumeration
+or live reconciliation is enabled.
 
 Use the historical dependencies prepared by the Worker qualification step in
 `.github/workflows/ci.yml`. Run `sh scripts/rollback/build.sh "$recovery" "$output"`
@@ -146,13 +148,30 @@ and a new claim must leave enough space to complete all claims. If even
 lossless sharing cannot fit a write, it fails explicitly and requires operator
 reconciliation. Never discard items to make space.
 
-The budget includes the first inventory of older messages and the larger
-expired status for unresolved IDs. When an item can return to the queue,
-reserve its actual encoded key size after normalization and JSON escaping.
-If earlier claims already exceed the budget, an existing claim can still
-finish when its ACK fits, it reduces both outstanding claim costs and the
-total claim shortfall, and it takes no new lease. The full document must
-always fit in 4 MiB.
+The storage invariant is `stored bytes + prerequisites + outstanding work
+≤ 4,194,304`. Count UTF-8 bytes of the serialized row, including normalized
+and JSON-escaped queue keys. Prerequisites include recording
+old IDs and ACKs, updating expired holds, presenting claimed batches,
+restoring retention deadlines and sending return ACKs. Writing those fields
+spends the allowance already reserved for them. An expired batch that
+still has a claim must retain the hold on each original item.
+
+An older row may start above that budget. Compare the same compact form
+before and after each write. The stored row itself must always fit, and
+the excess over the budget cannot increase. Protect prerequisites and
+already claimed work first. If those alone exceed available space, take
+no new receiver leases. A write that increases stored bytes plus prerequisites
+must complete an existing claim and strictly reduce both outstanding claim
+cost and the protected shortfall.
+
+During that shortage, a retained original with the same ID and expiry can
+stand in for a new inventory entry. A previously completed receipt
+and its matching ACK can stand in for a new copy of their proof. Keep both
+costs reserved. Existing holds, new completions and previously saved proofs
+stay recorded. The next retention pass scans the originals again and
+must save the entry in the same transaction that removes an unresolved
+source. If the write cannot fit, the whole transaction fails. Checking a
+status or replaying a completion never authorizes a second effect.
 
 Build the fallback from the same reviewed revision as the candidate.
 The rollback recipe applies both patches to a35763b and includes the shared

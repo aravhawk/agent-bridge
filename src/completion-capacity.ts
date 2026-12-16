@@ -51,6 +51,14 @@ const lapsesOf = (s: SyncInfo) => Math.max(0, (s.redeliveries ?? 0) - Number(!!s
 // Recompute under the existing writer lock, including work admitted by older
 // versions. No counters to migrate, double-release on retry, or lose on restart.
 export function completionReserve(state: BridgeState, claimsOnly = false, converting?: ReadonlySet<string>): number {
+  const { work, prerequisites } = obligations(state, claimsOnly, converting);
+  return work + prerequisites;
+}
+
+// Both budgets include mandatory bookkeeping and delivery steps. Keep its cost
+// separate so backfilling an index can never masquerade as draining a claim.
+function obligations(state: BridgeState, claimsOnly: boolean, converting?: ReadonlySet<string>) {
+  let prerequisites = 0;
   const subscriptions = Math.max(1, Object.keys(state.subscriptions).length);
   const paths = (role: string) => role === EVENTS_PEER ? subscriptions : 1;
   // A lost notification may require all four offers. Each committed
@@ -65,9 +73,12 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
   let reserve = 0;
   const canary = (state[NAMES.canaryState] as { messageId?: string } | undefined)?.messageId;
   let needsRegister = false;
-  if (!claimsOnly) for (const job of Object.values(state.jobs)) {
-    // Lease and transport result growth spends the same job budget.
-    if (job.state === 'pending' || job.state === 'leased') reserve += Math.max(0, JOB - bytes(job));
+  for (const job of Object.values(state.jobs)) {
+    if (job.state !== 'pending' && job.state !== 'leased') continue;
+    // An existing claim pays for its ACK's return jobs. Keep that budget
+    // protected through the lease and result writes after completion too.
+    if (state.messages[job.messageId]?.envelope.kind === 'ack') prerequisites += Math.max(0, JOB - bytes(job));
+    else if (!claimsOnly) reserve += Math.max(0, JOB - bytes(job));
   }
   for (const [id, m] of Object.entries(state.messages)) {
     const e = m.envelope, r = state.receipts[id];
@@ -75,16 +86,16 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
     // A pre-outbox row may already be in debt. The first retention pass
     // must be able to record the unresolved IDs and backfill old ACK proof
     // without increasing the debt. Price the longer, expired state too.
-    if (!claimsOnly && e.kind !== 'ack' && !state.senderOutbox?.[id] && !state.messageIds?.[id]?.confirmation) {
+    if (e.kind !== 'ack' && !state.senderOutbox?.[id] && !state.messageIds?.[id]?.confirmation) {
       if (!m.sync && !m.syncBatch && id !== canary) {
         const saved = state.legacyUnresolved?.[id];
         const limit = field(id, { expiresAt: e.expiresAt, recoveryState: 'expired_unacknowledged' });
-        reserve += Math.max(0, limit - (saved ? field(id, saved) : 0));
+        prerequisites += Math.max(0, limit - (saved ? field(id, saved) : 0));
         needsRegister = true;
       }
       const ackId = r?.batchAckMessageId ?? r?.ackMessageId;
       if (r?.state === 'complete' && ackId && state.messageIds?.[id])
-        reserve += field('confirmation', { sender: e.from, ackId, batch: false, at: r.completedAt });
+        prerequisites += field('confirmation', { sender: e.from, ackId, batch: false, at: r.completedAt });
     }
     if (r?.state === 'complete' || (claimsOnly && !r)) continue;
     const claim = r?.state === 'claimed' ? 0 : CLAIM;
@@ -100,8 +111,17 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
     const native = completion + CLAIM + dispatch + 512;
     if (m.syncBatch) {
       const b = m.syncBatch;
+      // Retention fences originals even for a previously reclaimed carrier
+      // whose old writer left its claim behind. Never skip that liability.
+      if (r?.state === 'claimed') for (const key of b.itemIds) {
+        const item = state.messages[key];
+        if (item && !item.reconciliation && state.receipts[key]?.state !== 'complete')
+          prerequisites += field('reconciliation', 'batch');
+      }
       if (b.ackedAt || b.reclaimedAt) continue;
-      if (b.offeredAt === undefined) reserve += 384 + 128 * b.itemIds.length;
+      // Reading a claimed batch is a prerequisite to completing it. Spend
+      // its existing allowance on presentation without requiring a new lease.
+      if (b.offeredAt === undefined) prerequisites += 384 + 128 * b.itemIds.length;
       // A fallback can offer and claim without protecting retention. A
       // later read on the candidate writes one deadline per item plus the
       // carrier, even for an existing lease in the claims-only budget.
@@ -110,14 +130,9 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
       // the field at expiry cannot increase the combined charge.
       if (b.itemIds.some(key => state.senderOutbox?.[key])) {
         const paid = b.rollbackRetention ? bytes({ rollbackRetention: b.rollbackRetention }) - 1 : 0;
-        reserve += Math.max(0, 128 + 64 * b.itemIds.length - paid);
+        prerequisites += Math.max(0, 128 + 64 * b.itemIds.length - paid);
       }
       const unclaimed = claim && !b.itemIds.some(key => state.messages[key]?.reconciliation);
-      if (r?.state === 'claimed') for (const key of b.itemIds) {
-        const item = state.messages[key];
-        if (item && !item.reconciliation && state.receipts[key]?.state !== 'complete')
-          reserve += field('reconciliation', 'batch');
-      }
       if (unclaimed) {
         reserve += retries(e.to, b.recovery?.generation);
         if (!m.jobIds.length) reserve += dispatch;
@@ -190,8 +205,8 @@ export function completionReserve(state: BridgeState, claimsOnly = false, conver
         (timer.generation ? 0 : RECOVERY_METADATA) + 128 * attempts;
     }
   }
-  if (needsRegister && !state.legacyUnresolved) reserve += field('legacyUnresolved', {});
-  return reserve;
+  if (needsRegister && !state.legacyUnresolved) prerequisites += field('legacyUnresolved', {});
+  return { work: reserve, prerequisites };
 }
 
 // The pending native allowance already includes each new job, queue
@@ -228,6 +243,48 @@ function compactDocument(state: BridgeState): string {
   return JSON.stringify({ ...state, senderOutbox });
 }
 
+// In an underfunded upgrade the original itself is the durable inventory
+// until we can afford a second copy of its ID. Never omit an existing hold,
+// or an entry whose source is leaving the row. Retention rebuilds this
+// derived index before every prune. Its full cost stays in both budgets.
+function deferInventory(old: BridgeState, state: BridgeState): BridgeState {
+  const entries = Object.entries(state.legacyUnresolved ?? {}).filter(([id, entry]) => {
+    const m = state.messages[id];
+    return old.legacyUnresolved?.[id] || !m || m.sync || m.syncBatch || state.senderOutbox?.[id] ||
+      m.envelope.kind === 'ack' || m.envelope.id !== id || m.envelope.expiresAt !== entry.expiresAt;
+  });
+  const projection = { ...state };
+  if (entries.length || (old.legacyUnresolved && state.legacyUnresolved))
+    projection.legacyUnresolved = Object.fromEntries(entries);
+  else delete projection.legacyUnresolved;
+  // A matching older receipt and its own ACK prove completion on both builds.
+  // Only defer a redundant backfill while both sources remain. Never
+  // defer a new completion, an existing proof or a batch disposition.
+  for (const [id, prior] of Object.entries(old.receipts)) {
+    if (prior.state !== 'complete' || !prior.ackMessageId || old.messageIds?.[id]?.confirmation ||
+        old.senderOutbox?.[id] || old.legacyUnresolved?.[id]) continue;
+    const entry = state.messageIds?.[id], m = state.messages[id], receipt = state.receipts[id];
+    const ack = state.messages[prior.ackMessageId]?.envelope;
+    if (!entry?.confirmation || entry.confirmation.batch || entry.confirmation.ackId !== prior.ackMessageId ||
+        !m || m.sync || receipt?.state !== 'complete' || receipt.ackMessageId !== prior.ackMessageId ||
+        ack?.kind !== 'ack' || ack.id !== prior.ackMessageId || ack.correlationId !== id ||
+        ack.from !== m.envelope.to || ack.to !== m.envelope.from || ack.threadId !== m.envelope.threadId) continue;
+    if (projection.messageIds === state.messageIds) projection.messageIds = { ...state.messageIds };
+    const copy = { ...entry };
+    delete copy.confirmation;
+    projection.messageIds![id] = copy;
+  }
+  return projection;
+}
+
+function recoveryBudget(state: BridgeState, reserve = completionReserve(state)) {
+  const document = compactDocument(state);
+  const used = Buffer.byteLength(document);
+  const { work, prerequisites } = obligations(state, true);
+  const base = used + prerequisites;
+  return { document, used, base, claims: work, protectedBytes: base + work, total: used + reserve };
+}
+
 export function commitDocument(state: BridgeState, previous: string): string {
   const document = JSON.stringify(state);
   const reserve = completionReserve(state);
@@ -247,24 +304,22 @@ export function commitDocument(state: BridgeState, previous: string): string {
       !added(old.collaboration?.tasks, state.collaboration?.tasks) &&
       !Object.keys(state.messages).some(id =>
         !old.messages[id] && !state.messages[id]!.syncBatch && state.messages[id]!.envelope.kind !== 'ack')) {
-    const compact = compactDocument(state);
-    const used = Buffer.byteLength(compact);
-    // Compare identical representations, including on the very first
-    // upgrade write. Every transition protects outstanding leases. If a
-    // previous writer already overspent, allow only a drain or a no-op.
-    const before = Buffer.byteLength(compactDocument(old));
-    const priorClaims = completionReserve(old, true);
-    const claims = completionReserve(state, true);
-    if (used > MAX_STATE_BYTES || used + reserve > Math.max(MAX_STATE_BYTES, before + oldReserve))
+    // Compare the same representation on both sides of the transaction.
+    // No new work may deepen debt. If even the protected obligations are
+    // underfunded, defer redundant inventory before spending actual bytes.
+    const before = recoveryBudget(old, oldReserve);
+    let after = recoveryBudget(state, reserve);
+    if (after.protectedBytes > MAX_STATE_BYTES)
+      after = recoveryBudget(deferInventory(old, state));
+    if (after.used > MAX_STATE_BYTES || after.total > Math.max(MAX_STATE_BYTES, before.total))
       throw new BridgeError('bridge_store_capacity_reached', 503);
-    if (used + claims <= MAX_STATE_BYTES || (used <= before && claims <= priorClaims)) return compact;
-    // The old writer could leave several claims underfunded. Allow a real
-    // completion to spend bytes only if it strictly reduces both the claim
-    // reserve and the total shortfall, without acquiring any new lease.
-    if (claims < priorClaims && used + claims < before + priorClaims &&
-        Object.entries(old.receipts).some(([id, r]) => r.state === 'claimed' && state.receipts[id]?.state === 'complete') &&
-        !Object.entries(state.receipts).some(([id, r]) => r.state === 'claimed' && old.receipts[id]?.claimId !== r.claimId))
-      return compact;
+    if (after.protectedBytes <= MAX_STATE_BYTES) return after.document;
+    const newLease = Object.entries(state.receipts).some(([id, r]) =>
+      r.state === 'claimed' && old.receipts[id]?.claimId !== r.claimId);
+    if (!newLease && after.base <= before.base && after.claims <= before.claims) return after.document;
+    if (!newLease && after.claims < before.claims && after.protectedBytes < before.protectedBytes &&
+        Object.entries(old.receipts).some(([id, r]) => r.state === 'claimed' && state.receipts[id]?.state === 'complete'))
+      return after.document;
   }
   throw new BridgeError('bridge_store_capacity_reached', 503);
 }
