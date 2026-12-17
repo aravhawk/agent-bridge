@@ -9,11 +9,11 @@ overrides:
   # forces a patched release (the previous ^8.23.0 floor resolved to vulnerable 8.23.1).
   ws: ^8.23.2
   # undici Dec 4 2026 advisories (GHSA-fgj4-8x8v-fqhm, GHSA-5p8q-mfqp-v63m,
-  # GHSA-h5rf-4xrf-76mc, GHSA-v75p-g438-v7rr, ...). Keep both majors:
-  # 6.x is the prod path via @vercel/blob; 7.x is the dev path via miniflare,
-  # which pins an exact vulnerable 7.30.x even in its latest beta.
+  # GHSA-h5rf-4xrf-76mc, GHSA-v75p-g438-v7rr, ...).
+  # @vercel/blob uses 6.x and miniflare pins 8.13.1 in the dev tree.
   undici@6: ^6.29.2
   undici@7: ^7.30.4
+  undici@8: ^8.14.1
 
 # Dependency install scripts stay off, matching the previous `npm ci --ignore-scripts`
 # posture. esbuild and workerd ship prebuilt platform binaries via optional deps.
