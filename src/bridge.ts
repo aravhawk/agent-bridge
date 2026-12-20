@@ -208,7 +208,7 @@ function insert(state: BridgeState, envelope: Envelope, hash: string, now: Milli
 // nothing new.
 function claimAttachedBatches(state: BridgeState, message: StoredMessage, principal: Principal, claimId: string, leaseUntil: Millis,
   now: Millis, policyIds: PolicyIds | null | undefined) {
-  // An ACK is terminal: it never carries or collects SYNC data.
+  // ACKs never carry batches.
   if (!message.syncBatchIds?.length || message.envelope.kind === 'ack') return {};
   // A claim holds no more than one completion can acknowledge (its own ID
   // counts when the message is a batch). Further attached batches, possible
@@ -452,8 +452,7 @@ export class Bridge {
   // Read only this message and its existing attachments. These may be
   // legacy carriers or batches grouped by a recovery flush.
   syncBatches(state: BridgeState, message: StoredMessage, role: Role, now: Millis): BatchPresentation[] {
-    // An ACK is terminal: reading it never collects or presents SYNC data, so
-    // handling an ACK can never lead to another (batch) ACK.
+    // Ordinary reads never drain pending SYNC. ACKs present no batches.
     if (!dailyMessage(message.envelope) || message.envelope.kind === 'ack' ||
         !messageAccessAllowed(state, message, this.messagePolicyIds, now)) return [];
     // A claim cannot acquire more work by re-reading its ID. In debt,
@@ -467,7 +466,7 @@ export class Bridge {
     return [...(message.syncBatch ? [message.envelope.id] : []), ...attached]
       .map(id => presentBatch(state, id, now)).filter(Boolean) as BatchPresentation[];
   }
-  // Start-of-turn reads omit work already held for reconciliation.
+  // Explicit recovery reads omit work already held for reconciliation.
   // A lost read without a claim stays eligible for another offer.
   // Reads serialize on the store lock: concurrent readers get the same batches.
   async inboxRead(principal: Principal, params: unknown = {}) {

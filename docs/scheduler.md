@@ -6,14 +6,9 @@ maximum wait, expiry), re-offers committed but unpublished batches, re-offers
 overdue outbox jobs, and reports attachment status. Every run is idempotent:
 extra, late or overlapping runs are no-ops or repeat harmless work.
 
-The owner selected **Upstash QStash**. The route stays scheduler-neutral: any
-other scheduler can call it with `Authorization: Bearer $CRON_SECRET`. There
-is no Vercel cron and no GitHub Actions communication workflow (repository CI
-and CodeQL are unrelated and unchanged).
-
-The repository does not create or activate a schedule. Provisioning the
-schedule, configuring its destination and signing keys, and accepting its
-provider cost are separate operator actions.
+Configure QStash to POST every five minutes. An alternate scheduler can use
+GET or POST with the configured CRON_SECRET bearer. Signed requests must
+pass signature verification even when a bearer is present.
 
 ## How a signed delivery is verified
 
@@ -54,23 +49,11 @@ Responses:
 | `408 scheduler_body_timeout` | The 1 KiB body did not arrive within 5 s (cancelled before storage) | retried (bounded) |
 | `405` | Wrong method | retried as a failure; a schedule is always POST |
 
-## Proposed schedule (dry run only)
+## Schedule and retries
 
 ```sh
 node scripts/qstash-schedule-plan.ts --dry-run --destination https://<host>/api/cron
 ```
-
-(`scripts/qstash-schedule-plan.mjs` remains as a compatibility entry point for
-the same script.)
-
-prints the exact request and a `curl` template, and never sends anything (the
-script has no network code, reads no token or key, and refuses to run without
-`--dry-run`). The destination must be exactly
-`https://<lowercase DNS name>/api/cron` (letters, digits, `-` and `.` only);
-anything else, including hosts a URL parser accepts but a shell would
-interpret, is refused, and the `curl` template keeps the destination in its
-own single-quoted word so only `$QSTASH_URL` and `$QSTASH_TOKEN` expand. The
-plan:
 
 | Setting | Value | Why |
 |---|---|---|
@@ -82,30 +65,15 @@ plan:
 | `Upstash-Retry-Delay` | `min(60000, pow(2, retried) * 15000)` ms | 15 s, then 30 s: inside the 5-minute interval |
 | `Upstash-Timeout` | `60s` | Matches the function's 60 s maximum |
 | `Upstash-Label` | `bridge-tick` | Filtering in QStash logs and the DLQ |
-| `Upstash-Forward-*` | none | No secret or content is forwarded |
 
-Delivery volume (QStash bills every delivery attempt, including retries; use
-the provider's current pricing when estimating cost):
+## Outages and recovery
 
-| | Per day | Per 30 days |
-|---|---|---|
-| Ticks | 288 | 8,640 |
-| Worst case, every tick retried twice | 864 | 25,920 |
+Overlapping ticks serialize. The next successful tick catches up missed
+boundaries, republishes outstanding batches and recovers stranded work within
+the daily cap. SYNC and digest share the two-hour schedule. Scheduler or queue
+outages can delay delivery past two hours. Check failed deliveries and the
+backlog after service resumes. WAKE and immediate ACK dispatch run independently.
 
-A failure callback or dead-letter monitoring are not configured by the plan;
-QStash's console shows each delivery's status and response.
-
-## Delivery semantics
-
-- **At least once, any order, possibly overlapping.** Concurrent ticks
-  serialize on the database lock; each recipient is flushed at most once per
-  boundary, so overlap wakes once.
-- **Catch-up after missed ticks.** Nothing is collapsed to the latest tick or
-  dropped: the first run after an outage flushes every pending item (one batch
-  per recipient; only same-subject updates are merged, as designed),
-  re-offers every unpublished batch and re-homes stranded batches (32 per
-  completion; the rest wait, counted, for the next run). The daily batch-wake
-  cap and the receiver policy are not changed by catch-up.
 - **Outbox backstop: bounded fairness.** Each run re-offers overdue outbox
   jobs to the native queue: pending jobs more than 10 minutes past due, and
   jobs whose lease has expired (at once). At most 100 per run, least recently
@@ -116,53 +84,8 @@ QStash's console shows each delivery's status and response.
   earlier round waits behind jobs not yet offered. One job's publication
   failure does not stop the others; it is counted (`outboxFailed`) and makes
   the run a `503`; jobs left for later runs are counted (`outboxDeferred`).
-- **No ordering barrier.** Urgent WAKE messages and ACKs go straight to the
-  native Vercel queue when sent or completed (normal dispatch); they never
-  wait for a tick or queue behind a batch. The tick is only a backstop for
-  them.
 - **Observability.** Responses carry counts only (`flushed`, `capped`,
   `dispatched`, `dispatchPending`, `outboxRescheduled`, `outboxFailed`,
   `outboxDeferred`, attachment counts),
   plus the Chicago boundary time. No token, key, URL or message content is
   returned or logged.
-- **Digest times.** Digest-lane items are due at the `BRIDGE_DIGEST_FLUSH_TIMES`
-  Chicago times (default 07:30 and 19:30), not at even hours; a batch they
-  trigger records `trigger: "digest"` (or `"pressure"` when the store holds
-  80+ live messages). Each digest time fires once, also for late runs.
-- **Wake counts.** `wakeCounts` reports the delivery jobs (recipient wakes)
-  created per America/Chicago day, recipient and cause, for the last 8 days:
-  `message` (a direct send, task notices included), `handoff`
-  (`handoff_request`), `ack`, `batch` (a scheduled SYNC flush), `recovery`
-  (a receipt-recovery re-wake) and `native` (rollback re-sends). A message
-  fanned out to several subscriptions counts once. The counts are
-  observation only and never gate delivery; a failed read omits the field.
-
-## Configuration and rollout
-
-1. `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` come from the
-   Upstash integration. Store them as deployment secrets.
-2. Set `BRIDGE_QSTASH_DESTINATION_URL` to the exact `https://<host>/api/cron`
-   and redeploy.
-3. Review the dry-run plan, then create the schedule with it.
-4. Check the first deliveries in the QStash console: `200` with
-   `"flushed":0` while nothing is queued.
-
-Key rotation: QStash signs with the current key and you keep both keys
-configured; after rotating in Upstash, update both values. A delivery signed
-with a key that is no longer configured gets `489` (not retried); the next
-tick, signed with a configured key, proceeds.
-
-To stop: pause or delete the schedule in Upstash. Clearing
-`BRIDGE_QSTASH_DESTINATION_URL` makes every signed delivery `503` (retried,
-then failed), so pause the schedule first.
-
-Sources:
-[schedules](https://upstash.com/docs/qstash/features/schedules),
-[security](https://upstash.com/docs/qstash/features/security),
-[verifying signatures](https://upstash.com/docs/qstash/howto/signature),
-[receiving](https://upstash.com/docs/qstash/howto/receiving),
-[retry](https://upstash.com/docs/qstash/features/retry),
-[deduplication](https://upstash.com/docs/qstash/features/deduplication),
-[create a schedule API](https://upstash.com/docs/qstash/api-reference/schedules/create-a-schedule),
-[pricing](https://upstash.com/pricing/qstash),
-official receiver source `upstash/qstash-js` `src/receiver.ts`.

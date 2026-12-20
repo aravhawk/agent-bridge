@@ -23,11 +23,13 @@ Each peer sends only to the other. See [configuration](configuration.md).
 | Queue adapter + worker | Native dispatch, bounded retries, current admission and durable result fencing | Infinite recovery or native wake from HTTP acceptance |
 | Webhook peer adapter | Exact configured destination, signing mode and wire shape | Verified receiver context from a saved credential |
 
-The single Postgres row serializes message/outbox/receipt mutations for this
-bounded single-owner workload. Callback secrets are encrypted with subscription-ID
-AAD. There is no in-memory production fallback. A normalized multi-table schema
-or new orchestration service is not needed to fix the reproduced lifecycle
-defects; either would require a separate migration and validation effort.
+Vercel selects one writer via `BRIDGE_STATE_BACKEND`. Unset or `postgres`
+serializes mutations on a locked Postgres row. With `cloudflare`, Vercel
+forwards requests to the Worker and one SQLite-backed Durable Object owns
+message, outbox and receipt transitions. Vercel retains the public routes,
+queue and external effects. QStash drives ticks for either backend.
+`paused` returns 503. There is no automatic failover or in-memory fallback.
+Callback secrets use subscription-ID AAD.
 
 ## Three separate clocks
 
