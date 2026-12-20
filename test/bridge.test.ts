@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPair, SignJWT } from 'jose';
 import { createAccessVerifier, validateEnvelope, BridgeError } from '../src/policy.ts';
-import { createFixedEventSender } from '../src/delivery.ts';
+import { createFixedEventSender } from './fixed-event-sender.ts';
 import { PostgresStore } from '../src/store.ts';
 import type { StorePool } from '../src/store.ts';
 import type { Principal, ProbeEnvelope } from '../src/types.ts';

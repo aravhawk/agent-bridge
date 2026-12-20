@@ -3250,3 +3250,61 @@ for (const batch of [false, true]) test('duplicate ' + (batch ? 'direct batch' :
   assert.equal(ackOf(f.snapshot(), messageId).length, 1);
   assert.equal(effects, 1);
 });
+
+for (const lane of ['wake', 'sync'] as const) {
+  test(`pinned Jarvis ${lane}: five callbacks without installation metadata share one result and ACK`, async () => {
+    const expectedInstanceId = randomUUID();
+    const f = await runtimeFixture({ BRIDGE_INSTANCE_ID: expectedInstanceId, BRIDGE_WAKE_SYNC_RECIPIENTS: 'jarvis' });
+    const source = f.message({ from: 'friday', to: 'jarvis', class: lane,
+      expiresAt: iso(start + (lane === 'sync' ? 6 : 1) * HOUR) });
+    const sent = (await f.call('friday', 'bridge_message_send', source)).structuredContent;
+    assert.equal(sent.delivery, lane === 'sync' ? 'batched' : 'immediate');
+    if (lane === 'sync') {
+      f.set(noon);
+      assert.equal((await (await f.cron(auth)).json() as CronReport).flushed, 1);
+    }
+    const messageId = f.sends.map(args => args[1].dispatchMessageId).filter(Boolean).at(-1)!;
+    assert.ok(typeof messageId === 'string');
+    const args = { messageId, expectedInstanceId };
+    for (const tool of ['bridge_read', 'bridge_receipt_claim']) {
+      assert.equal((await f.call('friday', tool, args)).structuredContent.error, 'message_not_found');
+    }
+    const callbacks = await Promise.all(Array.from({ length: 5 }, async () => {
+      const read = (await f.call('jarvis', 'bridge_read', args)).structuredContent;
+      assert.equal(read.envelope.to, 'jarvis');
+      assert.equal(lane === 'sync' ? read.syncBatches[0]!.items[0]!.messageId : read.envelope.id, source.id);
+      return (await f.call('jarvis', 'bridge_receipt_claim', args)).structuredContent;
+    }));
+    const winners = callbacks.filter(c => c.claimId);
+    assert.equal(winners.length, 1);
+    assert.equal(callbacks.filter(c => c.error === 'receipt_busy').length, 4);
+    const completion = { ...args, claimId: winners[0]!.claimId, hostedEventId: null, hostedTurnId: null };
+    await f.call('jarvis', 'bridge_receipt_complete', completion); // response lost
+    const [ack] = ackOf(f.document(), messageId);
+    assert.ok(ack);
+    const retry = (await f.call('jarvis', 'bridge_receipt_complete', completion)).structuredContent;
+    assert.equal(retry.ackMessageId, ack.envelope.id);
+    assert.equal(ackOf(f.document(), messageId).length, 1);
+    assert.equal((await f.call('jarvis', 'bridge_receipt_claim', args)).structuredContent.completed, true);
+  });
+}
+
+test('a crash after execution leaves a pinned claim unresolved across lease expiry', async () => {
+  const expectedInstanceId = randomUUID();
+  const f = await runtimeFixture({ BRIDGE_INSTANCE_ID: expectedInstanceId });
+  const source = f.message({ class: 'wake', expiresAt: iso(start + HOUR) });
+  await f.call('jarvis', 'bridge_message_send', source);
+  const args = { messageId: source.id, expectedInstanceId };
+  const results: string[] = [];
+  const handle = async () => {
+    await f.call('friday', 'bridge_read', args);
+    const claim = (await f.call('friday', 'bridge_receipt_claim', args)).structuredContent;
+    if (claim.claimId) results.push(source.id); // execution persisted, process lost before completion
+    return claim;
+  };
+  assert.ok((await handle()).claimId);
+  f.set(start + MINUTE + 1);
+  assert.equal((await handle()).error, 'receipt_reconciliation_required');
+  assert.deepEqual(results, [source.id]);
+  assert.equal(ackOf(f.document(), source.id).length, 0);
+});

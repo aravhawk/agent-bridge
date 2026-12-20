@@ -1,8 +1,7 @@
-import { BridgeError } from './policy.ts';
-import type { Envelope } from './types.ts';
+import { BridgeError } from '../src/policy.ts';
+import type { Envelope } from '../src/types.ts';
 
-// The exact platform header/prefix is REQUIRED from the real native webhook
-// setup. No guessed xAI, Cursor or private platform endpoint is built in.
+// Test-only transport fixture.
 export interface FixedEventSenderOptions {
   enabled?: boolean; endpoint?: string | undefined; approvedOrigin?: string | undefined; authHeader?: string | undefined;
   authPrefix?: string; secret?: string | undefined; fetchImpl?: typeof fetch;

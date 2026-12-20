@@ -103,26 +103,15 @@ uses a Bearer key and reports acceptance with HTTP 200. For that endpoint set
 use Standard Webhooks signatures and HTTP 202. Compatibility mode preserves
 the existing `FRIDAY_WEBHOOK_KEY` Bearer behavior.
 
-**Bootstrap.** Once the issuer and subject pin are set, each peer can call an
-authenticated `bridge_health` even while `BRIDGE_OAUTH_CONTRACT_VERIFIED=false`.
-Health still verifies signature, issuer, audience, subject and scopes; it reads
-no messages and lists no events. Its `caller` field reports the role, whether
-the token carries the send and ACK scopes, and the exact tool names offered.
-Compare that with what your host displays before attesting the contract.
+### Verify the production connection
 
-For a receiver pinned to a specific Bridge instance, record the expected ID
-from the operator's deployment configuration through a trusted channel. Check
-`bridge_health` on the same connector binding the receiver will use to read,
-claim and complete messages, and pass that independently configured ID as
-`expectedInstanceId` to each of those three calls. The bridge rejects a supplied
-pin as `bridge_instance_mismatch` before storage when it differs or when no
-valid server ID is configured. Older servers reject the extra argument, and
-unpinned callers are unchanged. Stop on an absent or mismatched health ID,
-unsupported pin argument or pin error. The ID identifies the server reached
-by that connector; it does not identify the host's installed app, grant
-access or replace authentication and receipt checks. Separately verify the
-host's app and subscription binding at cutover. Never copy the production ID
-to an independent preview or rollback instance.
+1. Obtain the instance ID from the operator. On the receiver’s production
+   connection, call authenticated `bridge_health` and verify the instance ID,
+   caller role, scopes and tools. Health works before contract attestation.
+2. Verify the subscription at setup. Configure pinned receivers to pass
+   `expectedInstanceId` on read, claim and completion. A missing or mismatched
+   server ID rejects pinned calls before storage. Give previews separate IDs.
+3. Follow the [inbox rules](inbox-policy.md) for deliveries.
 
 ## Storage
 
@@ -131,9 +120,9 @@ to an independent preview or rollback instance.
 | `DATABASE_URL` | `postgres://` or `postgresql://` URL with `sslmode=require` or `verify-full`. The bridge always connects with `verify-full` against public CAs, so `sslrootcert`, `sslcert` and `sslkey` are rejected. Apply [`schema.sql`](../schema.sql) once to an empty database. |
 | `BRIDGE_SUBSCRIPTION_STORAGE_KEY` | 32 random bytes, base64 (e.g. `openssl rand -base64 32`). Encrypts subscription callback URLs and secrets with AES-256-GCM, bound to the subscription ID. |
 
-There is no auto-migration and no in-memory production fallback. State is a
-single row locked per transaction, sized for a single owner's workload
-(100 direct sources per dispatch window and a 4 MiB document).
+`BRIDGE_STATE_BACKEND` selects [Postgres or Cloudflare](#cloudflare-state-backend).
+The Postgres path locks a single row per transaction. Neither path migrates
+automatically or falls back to memory.
 
 ## Readiness gates
 
@@ -304,21 +293,11 @@ claim and verified evidence, keep the message unresolved.
 
 ### Batch acknowledgements
 
-For an enabled recipient:
+Follow the [inbox rules](inbox-policy.md). Completion creates one ACK per
+handled source or batch. Items share their batch’s `batchAckMessageId`.
+An attached batch needs an explicit ID and a claim covering it. One completion
+covers up to 32 batch IDs including the direct batch. Excess work stays pending.
 
-- **ACKs as in v1, per handled source.** Completing a handled direct
-  message creates its correlated ACK immediately (never at send or enqueue
-  time, never batched). Completing a handled non-empty batch creates exactly
-  one ACK correlated to the batch, covering all its items (an item's status
-  shows `batchAckMessageId`, not an ACK of its own). Completing a WAKE that
-  carried batches creates the WAKE's ACK plus a separate ACK for each named
-  batch the claim holds (`syncBatchAcks`); an omitted, unheld or withdrawn
-  batch gets none and stays outstanding. ACKs are terminal: completing one
-  creates nothing, and reading or claiming one never collects SYNC data. An
-  ACK means the receiver handled the received data, not that a requested
-  task is done or that a host independently verified anything. Every ACK is
-  pre-armed on the native queue before the completion commits, and a retry
-  after a lost response returns the recorded ACK IDs without creating more.
 - **Return path.** A real message keeps the v1 rule (an events-peer sender
   needs a return subscription covering the message's authority). A batch's
   12-hour authority is synthetic, so its ACK instead needs an active return
@@ -336,8 +315,7 @@ For an enabled recipient:
   `expiresAt` is at or before now + 2 h 30 min: the 2-hour maximum wait plus
   30 minutes of scheduler slack. That margin covers a trigger run that is
   somewhat late; it does not make on-time delivery certain if the scheduled
-  trigger is delayed further or skipped (see
-  [pre-rollout requirements](#pre-rollout-requirements)). This time check is a
+  trigger is delayed further or skipped (see [scheduler](scheduler.md)). This time check is a
   safety floor, not proof arbitrary text is safe to delay. `class: sync` may
   set `expiresAt` up to 12 h after `sentAt` and `class: digest` up to 24 h;
   everything else keeps 1 h. A digest follows the same promotion rule and
@@ -354,259 +332,20 @@ For an enabled recipient:
   even hour. A new WAKE or ordinary read leaves the window alone.
   An explicit `bridge_inbox_read` can collect queued data early. Existing
   attached batches from older Workers remain readable.
-- **Acknowledgement and replay.** A batch stays outstanding until it is
-  acknowledged, and `bridge_inbox_read` returns every outstanding batch on
-  every call, so a lost response or a crash loses nothing and concurrent reads
-  return the same batches (reads serialize on the store lock and never cut
-  twice). Each batch has one claim record shared by both ways of handling it,
-  so only one claim at a time may hold it: claiming a message also holds its
-  presented, unacknowledged attached batches unless another live claim holds
-  them (the claim result lists `syncBatchIds` and `syncBatchesHeldElsewhere`),
-  and a direct claim of a batch held that way fails with `receipt_busy`, and
-  vice versa. A batch is acknowledged either directly, by claiming and
-  completing its own `messageId` (its own ID may be named in `syncBatchIds`
-  and is implied if omitted), or with the message it was attached to, by
-  naming it in that message's `syncBatchIds` while that message's claim holds
-  it. Acknowledgement is bound to the IDs the completing receiver names from
-  its own read and to its own claim, so a batch shown to a different reader,
-  or held by another claim, is never acknowledged on its behalf, and no
-  completion overwrites a receipt another claim holds. Completion is refused
-  with `sync_batch_not_presented` for a named batch that was not presented
-  with that message (or a batch whose full items were never returned by a
-  read), and with `sync_batch_not_held` for a named batch the claim does not
-  hold. Unnamed held batches are released at completion and stay outstanding.
-  Only an acknowledged batch marks its items handled.
-  A batch still unacknowledged after 12 hours is retired; its unhandled
-  still-live items are queued again and expired ones end (see below).
-- **Legacy carrier fallback.** A batch piggybacked on a WAKE has no delivery of its
-  own. If that carrier can no longer get it read before the batch is
-  presented (the carrier's authority lapsed or was withdrawn, all its delivery
-  jobs died, it was completed without the batch, or it stayed unread for the
-  2-hour wait), the batch counts as due data for the flush: at the next due
-  run it rides the flush batch as an attached batch, or, with nothing else
-  due, is delivered on its own. It keeps its ID and its single claim record
-  (the old carrier and the new one share that fence), costs the same one wake
-  and one daily-cap slot as any flush, and is re-homed only once, so repeated
-  or concurrent runs re-offer the same publication. A batch already read
-  through its carrier, or held by that carrier's claim, is never re-homed.
-  Capped or destination-less runs leave it waiting; with the flag off it is
-  delivered on the next run. `bridge_status` on the batch shows `rehomedTo`.
-  A carrier takes at most what one completion can acknowledge: 32
-  `syncBatchIds`, its own ID included, so at most 31 attached batches; the
-  rest stay stranded with unchanged IDs and go out, oldest first, at the next
-  due run (another wake and cap slot). For the same reason a read stops
-  collecting new pending data into a message once its open attached batches
-  reach that limit, and a claim holds at most that many, reporting any older
-  excess as `syncBatchesDeferred`.
-- **Expired data is delivered once, never re-sent.** Items whose own
-  `expiresAt` passes while queued are still delivered once, flagged `expired`
-  and `late` (text and attachments withheld). When an unacknowledged batch
-  lapses (12 hours), only its still-live items are re-queued; an expired item
-  ends there with `bridge_status` showing `sync.state: "expired"`, `expiredAt`
-  and `presentedLive` (whether a batch ever showed it live; a read of the item by
-  its own ID is not recorded) while the lapsed batch
-  is still stored. No ACK, receipt or disposition is recorded for it.
-  Pending items, items in unacknowledged batches and items re-sent natively
-  after a rollback but not yet completed are held past the 24-hour content
-  retention (up to 6 days, within the shared storage limit). Only a policy
-  change or a durable access denial withdraws queued data (`bridge_status`
-  then shows `sync.state: "withdrawn"`). When items are re-queued (live items
-  of an expired, unacknowledged batch, or a failed native re-send), the newest update per
-  `subject` wins, by admission order: acceptance time, then a durable admission
-  sequence stored on each message in the same transaction (so two updates
-  accepted in the same millisecond, including a WAKE with that subject, still
-  have a strict order). Only these stored numbers are compared, never object
-  key order, which the database does not preserve. An older update is marked
-  superseded and never replaces a newer one. Same-millisecond updates stored
-  before the sequence existed have no recorded order, and their true order
-  cannot be reconstructed: the bridge then supersedes neither and delivers
-  each again with `orderUnknown: true`, rather than guessing and discarding
-  what may be the newest.
-- **Exact repeats collapse.** A queued SYNC item without a `subject` is keyed
-  by a hash of its admitting owner, thread, kind, whitespace-normalized text
-  and ordered attachment IDs, so only a repeat in the same thread collapses. A newer exact repeat supersedes the queued one,
-  which records `collapsedInto` (shown by `bridge_status`); the newest
-  records `repeatCount`, the number of copies it stands for (also on its
-  batch item), and keeps the earliest queue time. A repeat that would
-  expire before a queued copy is kept apart. Items with `effectiveAt` or
-  `dueAt`, handoff requests and every WAKE are never collapsed by text, and
-  text is only compared, never interpreted (no message is guessed to be a
-  "receipt"). Collapse happens only at admission: a re-queued item keeps
-  its own slot.
-- **One fence per item.** A queued or batch-carried SYNC item is handled only
-  through its batch: claiming the item itself is refused with
-  `sync_item_in_batch` (plus `batchMessageId`), `sync_item_not_delivered`,
-  `sync_item_superseded` or `sync_item_expired`, so an item can never be held by a claim the batch does
-  not see. A batch whose item still has a live claim from before this rule is
-  refused (`sync_batch_item_busy`, with `itemIds`) for both claim and
-  completion, stays outstanding, and is acknowledged only once every item is
-  covered. Natively re-sent rollback items keep the v1 claim path.
-
-A batch is stored as an ordinary v1 `status` message from the counterpart, so
-its wake is the unchanged `{"event":"bridge.message.received","data":{"messageId":…}}`
-(or the events-peer callback). Its text is a bounded digest that names every
-item's messageId; `bridge_read` adds a `syncBatches` array with each item's
-full data. The exact receiver contract is in
-[inbox policy](inbox-policy.md#flagged-receiver-contract).
 
 ### Flush schedule and the 2-hour maximum
 
-The flush is driven by an external scheduled tick to `/api/cron`. The
-selected scheduler is Upstash QStash: a 5-minute schedule whose signed POST
-carries only static control metadata (see [scheduler](scheduler.md) for
-verification, the reviewed dry-run plan, retries and cost). Any other
-scheduler may call the route with the `CRON_SECRET` bearer (GET or POST).
-There is no Vercel cron and no GitHub Actions communication workflow.
-Every check on a request (signature, destination, body, method, size, keys)
-happens before any storage access.
-
-Every run checks each enabled recipient with pending SYNC data and flushes
-one batch when:
-
-1. **scheduled** - an America/Chicago even hour (00:00, 02:00, … 22:00) has
-   passed since its last flush and items were queued before it. A run that
-   starts late, or the run after a skipped one, still delivers;
-2. **max_wait** - waiting until the next top of the hour would push the oldest pending
-   item past 2 hours of elapsed time since it was queued; or
-3. **expiring** - an item expires before the next run (plus slack), or already
-   has (held, or re-queued after a failed native re-send).
-
-Otherwise the run is a `200` no-op (`flushed: 0`) and empty queues send
-nothing. These rules meet the 2-hour requirement only while scheduled runs
-happen; a scheduler outage delays delivery past it (see
-[pre-rollout requirements](#pre-rollout-requirements)). Each recipient is flushed at most once per boundary, so duplicate
-runs send nothing new. The maximum is elapsed time, not wall-clock hours: on
-the fall-back day (e.g. 1 November 2026) 00:00 CDT to 02:00 CST is three real
-hours, so data queued after midnight is flushed by the 01:00 CST run instead;
-on the spring-forward day (e.g. 8 March 2026) the nonexistent 02:00 is flushed
-at 03:00 CDT. The daily cap is `ceil(hours in the Chicago day / 2)`: 12 batch
-wakes normally and on the 23-hour spring-forward day, 13 on the 25-hour
-fall-back day, which can need one more to keep every item within 2 hours
-when runs are on time. A
-capped recipient's items stay pending (held, delivered with the next WAKE,
-inbox read or the next day's first run). Batches are published to the queue
-after the flush commits, and a run reports `200` only when everything due is
-published and recorded as published. Otherwise it answers `503`, so the
-scheduler retries (bounded) and the next tick tries again:
-
-- `{"error":"flush_unavailable"}`: the flush commit failed or could not be
-  confirmed (a commit can succeed on the server and its response still be
-  lost). No publication was attempted by this call; a retry discovers any
-  batches that were committed and publishes them, without re-cutting them or
-  counting them again against the daily cap.
-- `"status":"dispatch_pending"`: some committed batches (or native rollback
-  re-sends) could not be published; `dispatched` counts those that were,
-  `dispatchPending` those still waiting.
-- `"status":"dispatch_unconfirmed"`: publication happened but recording it
-  failed or could not be confirmed; any IDs not recorded are offered again
-  (publishing again is harmless, see below).
-
-- `"status":"outbox_pending"`: overdue outbox work could not be re-offered
-  to the queue this run.
-
-**Catch-up after missed ticks.** Nothing is collapsed to the latest tick or
-silently dropped: the first run after an outage flushes every pending item
-(one batch per recipient, deduplicated only by subject as designed),
-re-offers every committed but unpublished batch, re-homes stranded batches
-(32 per completion; the overflow waits for the next run, unchanged and
-counted), and re-offers overdue outbox jobs (WAKE, ACK or batch delivery):
-pending more than 10 minutes past due (one minute for urgent messages), or with an expired lease, at most 100
-per run in durable rotation (least recently offered first; within a round
-ACKs, then direct messages, then batches), so every overdue job is offered
-within ceil(n / 100) runs (`outboxRescheduled`, `outboxDeferred`; a failed
-publication is isolated, counted in `outboxFailed` and makes the run a
-`503 outbox_pending`). This is bounded fairness, not strict priority. The
-daily cap and the receiver policy are not changed by catch-up: a capped
-recipient's data waits for the next day or the next WAKE or inbox read.
-Immediate WAKE and ACK delivery never waits for a tick (normal dispatch uses
-the native queue directly and is not ordered behind batches).
-
-Committed batches are never lost or re-cut: a retry, or the next run,
-publishes exactly the IDs still waiting, without using another daily-cap
-slot. Publishing an already-published batch again is harmless, because
-dispatch runs each job's idempotent worker and an accepted job is not sent
-again. A persistent queue outage still delays delivery until the queue
-recovers, which is part of the scheduling limitation (see
-[pre-rollout requirements](#pre-rollout-requirements)).
-Queued SYNC items stay deliverable after the sender's access token expires
-(a FYI must survive until it is flushed), but a policy change or durable
-denial still withdraws them.
-
-### Pre-rollout requirements
-
-The implementation does not settle the following. Resolve them before setting
-`BRIDGE_WAKE_SYNC_RECIPIENTS` for a recipient:
-
-- **Sender classification must not affect workflow.** Enable batching only
-  after every sender uses SYNC solely for dependency-free, nonblocking FYI and
-  treats uncertainty as WAKE. Arbitrary text cannot reliably reveal every
-  dependency; the server only forces the known workflow kind
-  `handoff_request` to WAKE and applies the time-field safety floor. Inbox reads
-  or late-item recovery do not make workflow-dependent content safe to delay.
-
-- **The 2-hour maximum is a requirement, not yet a proven guarantee.** The
-  requested rule is delivery of SYNC data no more than 2 elapsed hours after it
-  was queued. The bridge flushes on that basis at every scheduled run; with
-  the selected QStash 5-minute schedule (at-least-once, bounded retries) that
-  holds while QStash and the queue are available, but an outage of either
-  still delays delivery, so it is not a proven guarantee. The schedule is
-  a separately configured operator action (see [scheduler](scheduler.md)). The
-  30-minute slack in SYNC promotion only covers modest lateness.
-- **Batch-aware receiver adoption is required.** Verify the
-  [flagged receiver contract](inbox-policy.md#flagged-receiver-contract): exact
-  native-event reads, claim-held batches only, truthful completion/dispositions
-  and immediate terminal ACKs. No model polling or all-turn inbox reads are
-  required; `bridge_inbox_read` is manual recovery and, for receivers that
-  accept `digest` items, the read at the start of their scheduled report runs. The signed
-  scheduler's bounded receipt-aware notifications cover live unacknowledged
-  batches (including accepted HTTP delivery without a receipt), subject to
-  existing authorization, claims, retry and daily-wake budgets. Recovery spends
-  the same day slots as routine batch wakes; a full budget defers it. Expired
-  original messages are never executed or completed through a batch. A saved
-  receiver must support the updated contract/schema before rollout; this
-  documentation does not mutate it.
+[QStash](scheduler.md) checks every five minutes. SYNC and digest share Chicago
+even-hour boundaries. The flush also accounts for elapsed time across DST and
+expiring items. The daily batch wake cap is half the Chicago day’s hours,
+rounded up. Capped work waits for capacity. Outages can exceed two hours.
 
 ### Rollout and rollback
 
-Rollout (in this order; nothing here is set by the repository; do not start
-until the pre-rollout requirements above are resolved):
-
-1. In Vercel (Production), set `BRIDGE_QSTASH_DESTINATION_URL` to the exact
-   `https://<your-bridge-host>/api/cron` next to the existing QStash signing
-   keys, and redeploy.
-2. Review and create the 5-minute schedule from
-   `node scripts/qstash-schedule-plan.ts --dry-run --destination <url>`.
-   The first ticks should answer `"status":"ok"` with `"flushed":0`;
-   `503 scheduler_not_configured` means a key or the destination is missing,
-   `489` means a signature, destination or body mismatch (not retried).
-3. Update the recipient's receiver to follow the
-   [flagged receiver contract](inbox-policy.md#flagged-receiver-contract).
-4. Set `BRIDGE_WAKE_SYNC_RECIPIENTS=bob` in Vercel and redeploy.
-
-Rollback (drain first, then switch; in this order):
-
-1. Ask senders to stop sending `class: sync` to the recipient. Unclassified
-   and `wake` messages are delivered immediately as before.
-2. **Drain while the flag and the flagged receiver are still in place.** Have
-   the recipient call `bridge_inbox_read` and, for every returned batch,
-   claim it, handle its items and complete it, repeating until a call returns
-   `"syncBatches": []`. Each call cuts any pending SYNC data into a batch and
-   replays every unacknowledged one, so an empty result means nothing is
-   queued or outstanding.
-3. Clear `BRIDGE_WAKE_SYNC_RECIPIENTS` and redeploy. New SYNC messages are then
-   delivered as WAKE (ACKs are unchanged either way).
-4. Only now switch the recipient back to an old-format or legacy-only
-   receiver.
-
-Safety net for anything queued after the drain: on the next scheduled run it is
-re-sent under its own message ID where its original v1 authority is still
-valid (an unchanged receiver handles it like any message, ACK included); the
-rest goes out once as a standard `status` batch whose text lists each item's
-message ID. A natively re-sent item that is not completed before its v1
-authority lapses, or whose native delivery jobs all die, is recovered on a
-later run into such a batch (never re-sent natively again) instead of being
-stranded. Keep the schedule and its configuration in place until that run
-has happened.
+Enable a recipient only after verifying classification, scheduling, both ACK
+paths and batch handling. Test a WAKE and a scheduled SYNC end to end. To
+disable batching, remove the recipient from the valid list and keep ticks
+running to drain outstanding work. Verify status by original ID.
 
 ## Private attachments (default off)
 
@@ -684,9 +423,9 @@ python3 scripts/package_plugin.py --origin https://bridge.example.com --peer ali
   --counterpart bob --issuer https://clerk.bridge.example.com --client-id <public-client-id>
 ```
 
-### Experimental Cloudflare state backend
+### Cloudflare state backend
 
-The [local Cloudflare migration prototype](cloudflare-migration.md) moves state and
-atomic transitions into one SQLite-backed Durable Object while retaining the public
-Vercel origin, Blob and QStash. It is not selected by the production entrypoints.
-Its runbook lists the single-writer cutover, rollback and approval gates.
+Unset or `postgres` uses Postgres. With `cloudflare`, Vercel uses
+`BRIDGE_CLOUDFLARE_ORIGIN` and the gateway key for the Worker and verifies
+effect requests with the effect key. `paused` stops requests during cutover.
+See the [single-writer runbook](cloudflare-migration.md).

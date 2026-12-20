@@ -133,3 +133,15 @@ test('outer secret-entry whitespace normalizes consistently without accepting ma
     Buffer.alloc(33).toString('base64'), canonical.slice(0, 10) + '\n' + canonical.slice(10),
     canonical.slice(0, -2) + 'B=']) assert.equal(decodeStorageKey(value), undefined);
 });
+
+test('pinning cannot bypass expired receiver authorization or a wrong audience', async () => {
+  const expectedInstanceId = '67c078e5-5be1-4949-964d-42b64fba8392';
+  const { handler, sign } = await fixture({ BRIDGE_INSTANCE_ID: expectedInstanceId });
+  for (const overrides of [{ expiration: '-1m' }, { audience: resourceFor('friday') }]) {
+    const token = await sign({}, overrides);
+    for (const tool of ['bridge_read', 'bridge_receipt_claim', 'bridge_receipt_complete']) {
+      const response = await handler(rpc(token, tool, { expectedInstanceId, messageId: '84e850bb-3688-4ba5-b3b0-2df14260088e' }));
+      assert.equal(response.status, 401);
+    }
+  }
+});
