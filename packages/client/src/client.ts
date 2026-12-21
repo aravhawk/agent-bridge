@@ -1,5 +1,20 @@
 import { tools, rpcResponse, type Input, type Output, type Tool } from '@aravhawk/agent-bridge-contracts';
-import { BridgeClientError, type ClientOptions } from './transport.ts';
+import { BridgeClientError, type ClientOptions } from './transport.js';
+
+// An RPC ID alone cannot establish that a reply belongs to the requested record.
+const matches: { [K in Tool]?: (input: Input<K>, output: Output<K>) => boolean } = {
+  bridge_read: (i, o) => o.envelope.id === i.messageId,
+  bridge_task_get: (i, o) => o.id === i.taskId && (!i.commandId || o.caller.command?.commandId === i.commandId),
+  bridge_task_from_notice: (i, o) => o.messageId === i.messageId && o.task.revision >= o.noticeRevision &&
+    (!i.commandId || o.task.caller.command?.commandId === i.commandId),
+  bridge_task_command: (i, o) => o.taskId === i.command.taskId && o.noticeMessageId === i.notice.messageId &&
+    o.revision === ('expectedRevision' in i.command ? i.command.expectedRevision : 0) + 1,
+  bridge_message_send: (i, o) => i.id === o.messageId,
+  bridge_status: (i, o) => i.messageId === o.messageId,
+  bridge_attachment_begin: (i, o) => !i.id || i.id === o.attachmentId,
+  bridge_attachment_finalize: (i, o) => i.id === o.attachmentId,
+  bridge_attachment_download: (i, o) => i.attachmentId === o.attachmentId && i.messageId === o.messageId,
+};
 
 export function createBridgeClient({ endpoint, instanceId, credential, transport }: ClientOptions) {
   const url = new URL(endpoint);
@@ -36,6 +51,9 @@ export function createBridgeClient({ endpoint, instanceId, credential, transport
     if (name === 'bridge_health' && result.structuredContent.instanceId !== instanceId)
       throw new BridgeClientError('bridge_instance_mismatch', id);
     // The same generic key selected both schemas.
-    return output.data as Output<K>;
+    const value = output.data as Output<K>;
+    if (matches[name]?.(args.data as Input<K>, value) === false)
+      throw new BridgeClientError('response_mismatch', id);
+    return value;
   };
 }

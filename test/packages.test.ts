@@ -76,3 +76,12 @@ test('malformed replies and transport failures cannot cause mutation retries', a
   await assert.rejects(call('bridge_read', { messageId: '' }), { code: 'invalid_arguments' });
   assert.equal(calls, 2);
 });
+
+test('a valid RPC ID cannot substitute an unrelated task notice', async () => {
+  const call = createBridgeClient({ endpoint, instanceId, credential, transport: async request => {
+    const { id } = JSON.parse(await request.text());
+    return Response.json({ jsonrpc: '2.0', id, result: { structuredContent: {
+      taskId, noticeMessageId: randomUUID(), revision: 2, phase: 'running', epoch: 1 } } });
+  } });
+  await assert.rejects(call('bridge_task_command', args), { code: 'response_mismatch' });
+});

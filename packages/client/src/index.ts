@@ -1,2 +1,2 @@
-export * from './client.ts';
-export * from './transport.ts';
+export * from './client.js';
+export * from './transport.js';

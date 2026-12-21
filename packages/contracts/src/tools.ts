@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { batch, dailyEnvelope, envelope } from './messages.ts';
-import { taskCommand, taskOutput, taskView } from './tasks.ts';
+import { batch, dailyEnvelope, envelope } from './messages.js';
+import { taskCommand, taskOutput, taskView } from './tasks.js';
 
 const id = z.uuid(), empty = z.strictObject({}), message = z.strictObject({ messageId: id });
 const attachment = z.looseObject({ attachmentId: id, state: z.string(), size: z.int(), sha256: z.string() });
