@@ -116,7 +116,9 @@ test('Cloudflare transfer: frozen source cannot resume; checksum/key/target/revi
 
 const gatewayKey = '1'.repeat(64), migrationKey = '2'.repeat(64), effectKey = '3'.repeat(64);
 const storageKey = randomBytes(32);
-const environment = { BRIDGE_SUBSCRIPTION_STORAGE_KEY: storageKey.toString('base64'), BRIDGE_OAUTH_ISSUER: 'https://identity.jarvis-friday-bridge.aravhawk.com',
+// Public metadata shared by the synthetic signer, verifier and Worker configuration.
+const issuer = 'https://identity.jarvis-friday-bridge.aravhawk.com';
+const environment = { BRIDGE_SUBSCRIPTION_STORAGE_KEY: storageKey.toString('base64'), BRIDGE_OAUTH_ISSUER: issuer,
   BRIDGE_ALLOWED_SUBJECT:'fixture',BRIDGE_OAUTH_CONTRACT_VERIFIED:'true',BRIDGE_DELIVERY_ENABLED:'true',BRIDGE_SUBSCRIPTIONS_ENABLED:'true',
   FRIDAY_WEBHOOK_URL:'https://receiver.example.test/events',FRIDAY_WEBHOOK_KEY:'fixture-webhook-key',FRIDAY_WEBHOOK_CONTRACT_VERIFIED:'true',
   FRIDAY_RECEIVER_ID:'jarvis-friday-bridge-inbox',BRIDGE_RECEIVER_POLICY:'inbox-v1',BRIDGE_ATTACHMENTS_ENABLED:'true',BLOB_STORE_ID:'store_FakeStore00000001',BRIDGE_WAKE_SYNC_RECIPIENTS:'jarvis,friday',QSTASH_CURRENT_SIGNING_KEY:'sig_SYNTHETIC_CURRENT_123456',QSTASH_NEXT_SIGNING_KEY:'sig_SYNTHETIC_NEXT_123456',BRIDGE_QSTASH_DESTINATION_URL:'https://jarvis-friday-bridge.aravhawk.com/api/cron' };
@@ -249,7 +251,7 @@ test('Cloudflare real workerd: delivery-off fallback keeps migration available a
  const {publicKey,privateKey}=await generateKeyPair('RS256');const jwk=await exportJWK(publicKey);jwk.kid='fallback';jwk.alg='RS256';
  let requests=0;
  const mf=await worker(undefined,async request=>{
-  requests++;assert.equal(request.url,environment.BRIDGE_OAUTH_ISSUER+'/.well-known/jwks.json');return Response.json({keys:[jwk]});
+  requests++;assert.equal(request.url,issuer+'/.well-known/jwks.json');return Response.json({keys:[jwk]});
  },{...environment,BRIDGE_DELIVERY_ENABLED:'false'});
  const source=sqlite();
  try {
@@ -259,7 +261,7 @@ test('Cloudflare real workerd: delivery-off fallback keeps migration available a
   assert.equal((await admin(mf,{operation:'activate',handoff:transfer.handoff,revision:1})).status,200);
   assert.equal(requests,0,'migration never acquires OAuth/provider data');
   const token=await new SignJWT({scope:Object.values(SCOPES.jarvis!).join(' ')})
-   .setProtectedHeader({alg:'RS256',kid:'fallback'}).setIssuer(environment.BRIDGE_OAUTH_ISSUER).setSubject('fixture')
+   .setProtectedHeader({alg:'RS256',kid:'fallback'}).setIssuer(issuer).setSubject('fixture')
    .setAudience(resourceFor('jarvis')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
   const frontend=createCloudflareFrontend({endpoint:'https://gateway.example.test',key:gatewayKey,fetcher:async request=>{
    const r=await mf.dispatchFetch(request.url,{method:request.method,headers:Object.fromEntries(request.headers),body:await request.text()});
@@ -276,7 +278,7 @@ test('Cloudflare real workerd: delivery-off fallback keeps migration available a
 
 test('Cloudflare real workerd story: OAuth/MCP, scheduled SYNC, WAKE, queue retry, receipt fencing, lost completion and terminal ACK', async()=>{
  const {publicKey,privateKey}=await generateKeyPair('RS256');const jwk=await exportJWK(publicKey);jwk.kid='synthetic';jwk.alg='RS256';
- const issuer=environment.BRIDGE_OAUTH_ISSUER;const now=Date.now();const start=now-3*3600000;
+ const now=Date.now();const start=now-3*3600000;
  const tokens:Record<string,string>={};
  for(const role of ['jarvis','friday']) tokens[role]=await new SignJWT({scope:Object.values(SCOPES[role]!).join(' ')})
   .setProtectedHeader({alg:'RS256',kid:'synthetic'}).setIssuer(issuer).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime(Math.floor(now/1000)+86400).sign(privateKey);

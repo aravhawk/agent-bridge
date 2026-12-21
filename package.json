@@ -23,7 +23,7 @@
     "build:cloudflare": "node scripts/build-cloudflare.ts",
     "profile:cloudflare": "node scripts/profile-cloudflare.ts",
     "build:packages": "pnpm -r --filter \"./packages/*\" run build",
-    "build": "pnpm run build:packages && pnpm run compile:check && pnpm run build:cloudflare"
+    "build:all": "pnpm run build:packages && pnpm run compile:check && pnpm run build:cloudflare"
   },
   "dependencies": {
     "@vercel/blob": "2.9.0",

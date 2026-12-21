@@ -2,6 +2,8 @@
 
 Build both packages with `pnpm run build:packages`. The v1 ESM packages target Node 24.
 Use exact versions of @aravhawk/agent-bridge-contracts and @aravhawk/agent-bridge-client.
+Run `pnpm run build:all` for the packages, emitted server checks and local Worker bundle.
+Keep the root `build` script unset so Vercel detects the API-only project without requiring static output.
 The contracts package exposes the tools map of input/output schema pairs, Input and Output
 types, message and event schemas, task commands, task views and command receipts.
 The application remains responsible for peer identity, accepted protocol versions and policy.
