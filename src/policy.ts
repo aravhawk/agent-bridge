@@ -99,15 +99,18 @@ export function createAccessVerifier({ issuer, audience, subject, subjectHash, r
       try { observeTiming(Object.freeze({ role, issuedAt: payload.iat as number, expiresAt: payload.exp as number })); }
       catch {} // Diagnostic failures cannot change authorization behavior.
     }
-    // Return minimal verified policy context, never the token or full claims.
-    const principalKey = createHash('sha256').update(JSON.stringify([issuer, audience, payload.sub, role])).digest('hex');
-    const principal: Principal = { role, scopes: Object.freeze([...new Set(scopes)]), principalKey };
-    // Internal expiry only. Hard subscription deadlines never inherit tolerance.
-    Object.defineProperty(principal, VERIFIED_AUTHORIZATION, { value: Object.freeze({ expiresAt,
-      policyId: authorizationPolicyId({ issuer, audience, subject, subjectHash, role, scopeClaim, algorithms }) }) });
-    // The verified authorization was attached on the line above (the only place it is).
-    return Object.freeze(principal as VerifiedPrincipal);
+    return verifiedPrincipal({ issuer, audience, subject, subjectHash, role, scopeClaim, algorithms },
+      payload.sub, scopes, expiresAt);
   };
+}
+
+function verifiedPrincipal(policy: PolicyIdentity, subject: string, scopes: string[], expiresAt: number): VerifiedPrincipal {
+  const { issuer, audience, role } = policy;
+  const principalKey = createHash('sha256').update(JSON.stringify([issuer, audience, subject, role])).digest('hex');
+  const principal: Principal = { role, scopes: Object.freeze([...new Set(scopes)]), principalKey };
+  Object.defineProperty(principal, VERIFIED_AUTHORIZATION, { value: Object.freeze({ expiresAt,
+    policyId: authorizationPolicyId(policy) }) });
+  return Object.freeze(principal as VerifiedPrincipal);
 }
 
 // Temporary bootstrap observation only. Every request remains503: no principal,
@@ -181,3 +184,67 @@ export function validateEnvelope(input: unknown, principal: Principal | null | u
   return Object.freeze({ envelope, hash: createHash('sha256').update(JSON.stringify(envelope)).digest('hex') });
 }
 
+
+/** Explicit alternative for createMcpHandler.verify on a trusted gateway route.
+ * The role, underlying resource policy and permission ceiling are server pins.
+ * The service assertion authenticates one dispatch, never a durable identity. */
+export interface DelegationOptions {
+  gatewayIssuer: string;
+  destination: string;
+  keyResolver: KeyResolver;
+  policy: PolicyIdentity;
+  principal: string;
+  operations: readonly string[];
+  scopes: readonly string[];
+  /** Atomically reserve this assertion until expiry across all gateway replicas. */
+  consume: (id: string, expiresAt: number) => Promise<boolean>;
+}
+
+export function createDelegatedVerifier(options: DelegationOptions): AccessVerifier {
+  const { gatewayIssuer, destination, keyResolver, principal, consume } = options;
+  const policy = structuredClone(options.policy);
+  const operations = new Set(options.operations), ceiling = new Set(options.scopes);
+  // Apply the same identity configuration checks as the standalone verifier.
+  createAccessVerifier({ ...policy, keyResolver });
+  if (!gatewayIssuer || gatewayIssuer === policy.issuer || !destination || !principal ||
+      !operations.size || !ceiling.size || typeof consume !== 'function') reject('delegation_configuration_required', 503);
+
+  return async request => {
+    try {
+      const header = request.headers.get('authorization') ?? '';
+      if (request.method !== 'POST' || header.length > 16384 || !header.startsWith('Bearer ')) reject('unauthorized', 401);
+      const { payload: p } = await jwtVerify(header.slice(7), keyResolver as JWTVerifyGetKey, {
+        algorithms: ['RS256'], typ: 'bridge-delegation+jwt', issuer: gatewayIssuer, audience: destination,
+        requiredClaims: ['iat', 'exp', 'sub', 'jti'], maxTokenAge: 60,
+      });
+      const expiresAt = Number(p.grantExp) * 1000;
+      if (p.aud !== destination || p.principal !== principal || typeof p.sub !== 'string' || !p.sub ||
+          (policy.subject ? p.sub !== policy.subject : createHash('sha256').update(p.sub).digest('hex') !== policy.subjectHash) ||
+          typeof p.jti !== 'string' || !UUID.test(p.jti) || typeof p.operation !== 'string' || !operations.has(p.operation) ||
+          !Array.isArray(p.scopes) || !p.scopes.length || !p.scopes.every(s => typeof s === 'string' && ceiling.has(s)) ||
+          !Number.isSafeInteger(p.iat) || !Number.isSafeInteger(p.exp) || p.exp! - p.iat! > 60 ||
+          !Number.isSafeInteger(p.grantExp) || !Number.isSafeInteger(expiresAt)) reject('unauthorized', 401);
+
+      const reader = request.clone().body?.getReader();
+      if (!reader) reject('unauthorized', 401);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > 32768) { void reader.cancel(); reject('unauthorized', 401); }
+        chunks.push(Buffer.from(value));
+      }
+      const raw = Buffer.concat(chunks);
+      if (createHash('sha256').update(raw).digest('hex') !== p.bodySha256) reject('unauthorized', 401);
+      const rpc = JSON.parse(raw.toString('utf8'));
+      const operation = rpc.method === 'tools/call' ? rpc.params?.name : rpc.method;
+      const now = Date.now();
+      if (rpc.jsonrpc !== '2.0' || rpc.id !== p.jti || operation !== p.operation ||
+          expiresAt <= now || p.exp! * 1000 <= now || !await consume(p.jti, p.exp! * 1000) ||
+          Math.min(expiresAt, p.exp! * 1000) <= Date.now()) reject('unauthorized', 401);
+      return verifiedPrincipal(policy, p.sub, p.scopes, expiresAt);
+    } catch { return reject('unauthorized', 401); }
+  };
+}
