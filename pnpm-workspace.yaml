@@ -1,3 +1,6 @@
+packages:
+  - 'packages/*'
+
 # pnpm 11 reads settings from this file (not package.json "overrides").
 overrides:
   zod: 4.6.7
