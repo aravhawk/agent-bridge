@@ -39,7 +39,7 @@ export interface Principal {
   readonly principalKey: string;
   readonly [VERIFIED_AUTHORIZATION]?: VerifiedAuthorization;
 }
-/** Produced only by createAccessVerifier: the verified authorization is always present. */
+/** Produced only by a configured access verifier: the verified authorization is always present. */
 export interface VerifiedPrincipal extends Principal {
   readonly [VERIFIED_AUTHORIZATION]: VerifiedAuthorization;
 }

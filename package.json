@@ -14,14 +14,16 @@
     "pnpm": ">=11.29.0 <12"
   },
   "scripts": {
-    "test": "node --test test/*.test.ts",
-    "typecheck": "tsc -p tsconfig.json",
+    "test": "pnpm run build:packages && node --test test/*.test.ts",
+    "typecheck": "pnpm run build:packages && tsc -p tsconfig.json",
     "compile:check": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node scripts/check-emitted.ts dist",
     "check:remote": "python3 scripts/check_v1.py",
     "package:plugin": "python3 scripts/package_plugin.py",
     "typecheck:cloudflare": "tsc -p cloudflare/tsconfig.json",
     "build:cloudflare": "node scripts/build-cloudflare.ts",
-    "profile:cloudflare": "node scripts/profile-cloudflare.ts"
+    "profile:cloudflare": "node scripts/profile-cloudflare.ts",
+    "build:packages": "pnpm -r --filter \"./packages/*\" run build",
+    "build:all": "pnpm run build:packages && pnpm run compile:check && pnpm run build:cloudflare"
   },
   "dependencies": {
     "@vercel/blob": "2.9.0",
@@ -37,6 +39,8 @@
     "@types/pg": "8.23.1",
     "esbuild": "0.28.2",
     "miniflare": "5.20261210.0",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "@aravhawk/agent-bridge-contracts": "workspace:1.0.0",
+    "@aravhawk/agent-bridge-client": "workspace:1.0.0"
   }
 }

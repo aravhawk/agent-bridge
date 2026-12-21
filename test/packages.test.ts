@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { tools, EVENT_NAME, messageEvent, taskCommand } from '@aravhawk/agent-bridge-contracts';
+import { createBridgeClient } from '@aravhawk/agent-bridge-client';
+import { createMcpHandler } from '../src/mcp.ts';
+import { EVENT_NAME as serverEvent } from '../src/events.ts';
+import { SCOPES, VERIFIED_AUTHORIZATION } from '../src/policy.ts';
+import { EVENTS_PEER as role } from '../src/config.ts';
+import type { VerifiedPrincipal } from '../src/types.ts';
+
+const endpoint = 'https://bridge.example/mcp', instanceId = randomUUID(), messageId = randomUUID();
+const credential = async () => 'fixture';
+const actor = { role, scopes: Object.values(SCOPES[role]!), principalKey: '0'.repeat(64),
+  [VERIFIED_AUTHORIZATION]: { expiresAt: Date.now() + 60000, policyId: '1'.repeat(64) } } satisfies VerifiedPrincipal;
+const noop = async () => ({});
+const taskId = randomUUID(), commandId = randomUUID(), time = new Date().toISOString();
+const args = { command: { operation: 'claim' as const, taskId, commandId, sequence: 1, expectedRevision: 1 },
+  notice: { messageId, sentAt: time, expiresAt: time } };
+
+test('public catalog matches all enabled ordinary MCP tools and event wire format', async () => {
+  const handler = createMcpHandler({ enabled: true, verify: async () => actor, scheduleJobs: noop,
+    bridge: { read: noop, sendMessage: noop, inboxRead: noop, claim: noop, complete: noop, status: noop },
+    events: { list: noop, subscribe: noop, unsubscribe: noop, status: noop }, health: noop,
+    tasks: { enabled: true, get: noop, apply: noop, getByMessageId: noop }, wakeSync: () => [role],
+    attachments: { enabled: () => true, begin: noop, finalize: noop, download: noop } });
+  const res = await handler(new Request(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 1 }) }));
+  const names = (await res.json() as { result: { tools: { name: string }[] } }).result.tools.map(t => t.name);
+  assert.deepEqual(names.sort(), Object.keys(tools).sort());
+  assert.equal(names.length, 14);
+  assert.ok(names.length + 4 + 5 + 2 <= 25);
+  for (const name of names) assert.match(name, /^[a-z][a-z0-9_]{0,47}$/);
+  assert.equal(EVENT_NAME, serverEvent);
+  messageEvent.parse({ name: serverEvent, eventId: 'evt_fixture', timestamp: time, data: { messageId }, cursor: null });
+  assert.throws(() => taskCommand.parse({ ...args.command, expectedRevision: undefined }));
+});
+
+test('package client exercises Workspace through MCP and fences a wrong-instance mutation', async () => {
+  let calls = 0;
+  const task = { id: taskId, revision: 1, epoch: 0, phase: 'queued', description: 'fixture', deadline: 3,
+    createdAt: 1, updatedAt: 1, coordinator: role, assignee: role, lease: null, result: null, caller: { role, nextSequence: 1 } };
+  const transport = createMcpHandler({ enabled: true, verify: async () => actor, instanceId, scheduleJobs: noop,
+    health: () => ({ instanceId, authenticated: true, status: 'ok' }),
+    bridge: { read: async () => ({ envelope: { id: messageId, threadId: taskId, route: 'inbox', protocol: 'v1',
+      sentAt: time, expiresAt: time, kind: 'status', from: 'sender', to: role } }),
+      sendMessage: noop, inboxRead: noop, claim: noop, complete: noop, status: noop },
+    events: { list: noop, subscribe: noop, unsubscribe: noop, status: noop },
+    tasks: { enabled: true, get: async () => task, getByMessageId: async () => ({ messageId, noticeRevision: 1, task }),
+      apply: async (_, input) => {
+        calls++;
+        assert.deepEqual(input, args);
+        return { taskId, revision: 2, epoch: 1, phase: 'running', noticeMessageId: messageId };
+      } } });
+  const call = createBridgeClient({ endpoint, instanceId, credential, transport });
+  assert.equal((await call('bridge_health', {})).caller.role, role);
+  assert.equal((await call('bridge_read', { messageId })).envelope.id, messageId);
+  assert.equal((await call('bridge_task_get', { taskId })).revision, 1);
+  assert.equal((await call('bridge_task_from_notice', { messageId })).task.id, taskId);
+  assert.equal((await call('bridge_task_command', args)).epoch, 1);
+  const wrong = createBridgeClient({ endpoint, instanceId: randomUUID(), credential, transport });
+  await assert.rejects(wrong('bridge_task_command', args), { code: 'bridge_instance_mismatch' });
+  await assert.rejects(wrong('bridge_health', {}), { code: 'bridge_instance_mismatch' });
+  assert.equal(calls, 1);
+});
+
+test('malformed replies and transport failures cannot cause mutation retries', async () => {
+  let calls = 0;
+  const call = createBridgeClient({ endpoint, instanceId, credential, transport: async request => {
+    assert.equal(request.redirect, 'error');
+    if (++calls === 1) throw new Error('private');
+    return Response.json({ jsonrpc: '2.0', id: randomUUID(), result: { structuredContent: {} } });
+  } });
+  await assert.rejects(call('bridge_task_command', args), { code: 'transport_uncertain' });
+  await assert.rejects(call('bridge_task_get', { taskId }), { code: 'invalid_response' });
+  await assert.rejects(call('bridge_read', { messageId: '' }), { code: 'invalid_arguments' });
+  assert.equal(calls, 2);
+});
+
+test('a valid RPC ID cannot substitute an unrelated task notice', async () => {
+  const call = createBridgeClient({ endpoint, instanceId, credential, transport: async request => {
+    const { id } = JSON.parse(await request.text());
+    return Response.json({ jsonrpc: '2.0', id, result: { structuredContent: {
+      taskId, noticeMessageId: randomUUID(), revision: 2, phase: 'running', epoch: 1 } } });
+  } });
+  await assert.rejects(call('bridge_task_command', args), { code: 'response_mismatch' });
+});

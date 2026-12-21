@@ -238,6 +238,9 @@ export function createMcpHandler({ enabled = false, verify, bridge, events, sche
           const available = allowedTools(principal, health, dailyEnabled, healthOnly, webhookDiagnostic, tasks, wakeSync, attachments);
           if (!available.some(t => t.name === params.name)) throw new BridgeError('tool_not_available', 403);
           stage = 'tool_arguments';
+          // Check the caller's optional pin before dispatch, including task mutations.
+          if (params.name !== 'bridge_health' && params.name !== NAMES.diagnosticTool)
+            params.arguments = pinnedArgs(params.arguments, instanceId);
           let output: object | undefined;
           switch (params.name) {
             case 'bridge_health':
@@ -254,13 +257,13 @@ export function createMcpHandler({ enabled = false, verify, bridge, events, sche
             case NAMES.diagnosticTool: ownKeys(params.arguments, [], []); output = await webhookDiagnostic!.run!(principal); break;
             case 'bridge_subscription_status': output = await events.status(principal, params.arguments); break;
             case 'bridge_message_send': output = await bridge.sendMessage(principal, params.arguments); break;
-            case 'bridge_read': output = await bridge.read(principal, pinnedArgs(params.arguments, instanceId)); break;
+            case 'bridge_read': output = await bridge.read(principal, params.arguments); break;
             case 'bridge_inbox_read': authorizeRecipient(principal); output = await bridge.inboxRead(principal, params.arguments); break;
             case 'bridge_attachment_begin': output = await attachments!.begin(principal, params.arguments); break;
             case 'bridge_attachment_finalize': output = await attachments!.finalize(principal, params.arguments); break;
             case 'bridge_attachment_download': authorizeRecipient(principal); output = await attachments!.download(principal, params.arguments); break;
-            case 'bridge_receipt_claim': authorizeRecipient(principal); output = await bridge.claim(principal, pinnedArgs(params.arguments, instanceId)); break;
-            case 'bridge_receipt_complete': authorizeRecipient(principal); output = await bridge.complete(principal, pinnedArgs(params.arguments, instanceId)); break;
+            case 'bridge_receipt_claim': authorizeRecipient(principal); output = await bridge.claim(principal, params.arguments); break;
+            case 'bridge_receipt_complete': authorizeRecipient(principal); output = await bridge.complete(principal, params.arguments); break;
             case 'bridge_status': output = await bridge.status(principal, params.arguments); break;
             case 'bridge_task_command': output = await tasks!.apply(principal, params.arguments); break;
             case 'bridge_task_get': output = await tasks!.get(principal, params.arguments); break;
