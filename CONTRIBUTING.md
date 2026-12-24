@@ -14,10 +14,10 @@ pnpm audit
 python3 scripts/audit_repo.py  # secret/identifier audit of the index and Git history
 ```
 
-Node.js 24.22.3 or newer within major 24 and pnpm 11.29.0 are required (see
+Node.js 26.15.1 or newer within major 26 and pnpm 11.29.0 are required (see
 `engines` and `packageManager` in `package.json`). Dependency overrides and
 install-script policy live in `pnpm-workspace.yaml`; commit `pnpm-lock.yaml`
-changes with any dependency change. The source is TypeScript that Node 24 runs directly (type
+changes with any dependency change. The source is TypeScript that Node 26 runs directly (type
 stripping, so only erasable syntax: no enums, namespaces or parameter
 properties) and Vercel compiles at deploy time; there is no build step to
 run before deploying. Vercel does not type-check, so `pnpm run typecheck` (also
