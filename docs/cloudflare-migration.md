@@ -47,7 +47,7 @@ databases. A fake Blob SDK tests adapter placement; it is not real Blob qualific
 The pinned Miniflare **5 beta** is a development-only dependency because the latest
 stable package's dependency graph had advisories. The build uses its supported v4
 options converter. Before release, confirm a supported stable toolchain (or explicitly
-accept the beta) and run the candidate CI on Linux. Node 24.22.3 is the minimum.
+accept the beta) and run the candidate CI on Linux. Node 26.15.1 is the minimum.
 The Worker build substitutes a fail-closed pg stub; no Postgres TCP fallback exists.
 A narrow native DurableObject/Fetch type declaration covers the workerd host boundary.
 

@@ -1,6 +1,6 @@
 # Bridge packages and trusted gateways
 
-Build both packages with `pnpm run build:packages`. The v1 ESM packages target Node 24.
+Build both packages with `pnpm run build:packages`. The v1 ESM packages target Node 26.
 Use exact versions of @aravhawk/agent-bridge-contracts and @aravhawk/agent-bridge-client.
 Run `pnpm run build:all` for the packages, emitted server checks and local Worker bundle.
 Keep the root `build` script unset so Vercel detects the API-only project without requiring static output.
