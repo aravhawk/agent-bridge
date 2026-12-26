@@ -44,7 +44,9 @@ function shape(value: unknown, keys: string[]): asserts value is JsonObject {
       Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) fail('invalid_task_command', 400);
 }
 function text(value: unknown, limit: number): asserts value is string {
-  if (typeof value !== 'string' || !value.trim() || bytes(value) > limit) fail('invalid_task_command', 400);
+  // PostgreSQL jsonb cannot store NUL or unpaired UTF-16 surrogates.
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || !value.isWellFormed() ||
+      bytes(value) > limit) fail('invalid_task_command', 400);
 }
 function command(input: CommandInput): TaskCommand {
   const definitions: Record<string, string[]> = {
