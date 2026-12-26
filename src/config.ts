@@ -82,6 +82,8 @@ export function parsePeers(value: unknown): readonly [PeerSpec, PeerSpec] {
   const entries = typeof value === 'string' ? value.split(',').map(x => x.trim()) : [];
   const peers = entries.map((entry): PeerSpec => {
     const [id, delivery, extra] = entry.split(':') as [string, DeliveryMode, string | undefined];
+    // Peer IDs index plain JSON objects, where an absent slot must read as undefined.
+    if (id === 'constructor') invalid('BRIDGE_PEERS cannot use the reserved peer ID "constructor"');
     if (extra !== undefined || !PEER_ID.test(id || '') || !DELIVERY_MODES.includes(delivery)) {
       invalid('BRIDGE_PEERS entries must be <id>:<events|webhook> with lowercase IDs');
     }

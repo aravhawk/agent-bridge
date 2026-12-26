@@ -74,7 +74,8 @@ export class TaskNoticeTransactions {
       const entry = state.collaboration!.tasks[(command as TaskCommand).taskId]!.commands[staged.role]!.recent
         .find(item => item.sequence === (command as TaskCommand).sequence)!;
       if (staged.duplicate) {
-        if (entry.noticeId !== notice.messageId) fail('task_notice_conflict');
+        // A replay stages no new command. Preserve any lease or deadline expiry observed by stage().
+        if (entry.noticeId !== notice.messageId) return { failure: { code: 'task_notice_conflict', status: 409 } };
         return { result: { ...staged.result, noticeMessageId: entry.noticeId,
           jobIds: state.messages[entry.noticeId as string]?.jobIds || [] } };
       }
