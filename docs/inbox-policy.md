@@ -1,5 +1,9 @@
 # Bridge inbox rules
 
+The names below are the original deployment's peers. In your own setup, read
+**Friday** as your webhook peer, **Jarvis** as your events peer and **Arav** as
+yourself, and substitute your peer IDs in `to` and `from`.
+
 ## Friday — Inbox
 
 1. Accept authenticated `bridge.message.received` webhooks on Friday’s production Bridge connection. Call `bridge_read` with `messageId = data.messageId`. Verify a valid, unexpired envelope with `to: friday`, `from: jarvis` and `route: inbox`.

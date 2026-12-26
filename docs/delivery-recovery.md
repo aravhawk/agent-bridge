@@ -25,14 +25,3 @@ can reject new work and outages can delay delivery.
    Leave missing evidence, expired authority or a lost claim unresolved.
 4. Before rollback, verify compatibility with retained receipts, claims and
    capacity reservations. Keep one writer and preserve unresolved IDs.
-
-## Acceptance criteria
-
-Run the same synthetic schedules on main and the candidate in real workerd.
-Check ten individual receipts per schedule, five each way, and count duplicate
-effects, duplicate ACKs and false ACKs. Include the unchanged live reference,
-candidate alone, rollback, damaged and late items, a lost inbox or wake read,
-a crash before ACK, duplicate claims, a lost completion response, the window
-boundary and instant urgent delivery. Also test a failed save, lost transport,
-prolonged missing ACKs, cleanup, restart and redelivery. Report automatic confirmations separately from explicit reconciliation.
-An unknown outcome must remain visible without a second effect or false ACK.
