@@ -323,6 +323,19 @@ test('opt-in runtime rejects catalog-incompatible arguments in both directions w
   assert.deepEqual(f.state(), emptyState()); assert.equal(f.sends.length, 0); assert.equal(f.posts.length, 0);
 });
 
+test('task text incompatible with PostgreSQL jsonb is rejected before notice publication', async () => {
+  const f = await fixture({ taskData: on }); await f.subscribe();
+  const command = f.create('friday'), notice = f.notice();
+  const send = (description: string) => f.tool('jarvis', 'bridge_task_command', { command: { ...command, description }, notice });
+  for (const text of ['a\0b', 'a\ud800b', 'a\udc00b']) {
+    assert.equal(errorCode(await send(text)), 'invalid_task_command');
+  }
+  assert.equal(f.sends.length, 0);
+  const valid = '😀 literal \\u0000';
+  assert.equal(data(await send(valid))!.phase, 'queued');
+  assert.equal(f.state().collaboration!.tasks[command.taskId]!.description, valid);
+});
+
 test('an existing opt-in handler closes task discovery/calls if verified runtime policy is withdrawn', async () => {
   const f = await fixture({ taskData: on }), handler = f.rt.handler('jarvis');
   const list = () => f.rpc('jarvis', 'tools/list', {}, undefined, handler);
