@@ -23,6 +23,7 @@ import type { AttachmentRecord } from '../src/types.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
 import type { Principal, VerifiedPrincipal } from '../src/types.ts';
 import { tempDir } from './fixtures/temp.ts';
+import { consumeAttachment } from '../src/attachment-client.ts';
 
 /** bridge_attachment_begin's result. */
 type Begun = BeginResult;
@@ -454,6 +455,38 @@ async function smallUpload() {
   const digest = await describeFile(source), begun = await f.att().begin(jarvis, { name: 'small', ...digest });
   return { f, source, digest, begun };
 }
+
+test('retrying a verified download spends no second grant', async () => {
+  const { f, source, digest, begun } = await smallUpload();
+  const options = { now: f.clock, fetchImpl: f.blob.fetch }, attachmentId = begun.attachmentId;
+  const { etag } = await uploadFile(source, begun, digest, options);
+  await f.att().finalize(jarvis, { id: attachmentId, etag });
+  const message = f.message({ attachmentIds: [attachmentId] });
+  await f.bridge.sendMessage(jarvis, message);
+  const consume = () => consumeAttachment({ attachmentId, messageId: message.id, ...digest }, path.join(f.dir, 'copy'),
+    args => f.att().download(friday, args), options);
+  assert.equal((await consume()).disposition, 'verified');
+  await rejects(consume(), 'destination_exists');
+  assert.equal(f.record(attachmentId).issued.get, 1);
+});
+
+test('a malformed session ID cannot consume part attempts', async () => {
+  const f = await fixture(), u = await f.prepare({ bytes: SHARED.subarray(0, PART + 1) });
+  f.blob.faults.create = () => Response.json({ key: 'key', uploadId: ['id'] });
+  await rejects(f.run(u, u.begun, { concurrency: 1 }), 'session_creation_unknown');
+  assert.equal(f.ops('upload'), 0);
+  assert.equal((await multipartProgress(u.cp)).phase, 'creation_unknown');
+});
+
+test('a non-string completion ETag leaves the same multipart session retryable', async () => {
+  const f = await fixture(), u = await f.prepare({ bytes: SHARED.subarray(0, PART + 1) });
+  f.blob.faults.complete = pathname => Response.json({ pathname, etag: 123 });
+  await rejects(f.run(u), 'completion_unknown');
+  assert.equal((await multipartProgress(u.cp)).phase, 'complete_unknown');
+  delete f.blob.faults.complete;
+  assert.equal((await f.run(u)).complete, true);
+  assert.equal(f.ops('create'), 1);
+});
 
 test('aborting a pending upload response cancels the provider reader', async () => {
   const { f, source, digest, begun } = await smallUpload();
