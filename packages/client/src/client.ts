@@ -39,7 +39,11 @@ export function createBridgeClient({ endpoint, instanceId, credential, transport
     let response: Response;
     try { response = await transport(request); }
     catch { throw new BridgeClientError('transport_uncertain', id); }
-    if (!response.ok) throw new BridgeClientError('http_error', id, response.status);
+    if (!response.ok) {
+      // Release the unread body even if transport cleanup never settles.
+      void response.body?.cancel().catch(() => {});
+      throw new BridgeClientError('http_error', id, response.status);
+    }
     const rpc = rpcResponse.safeParse(await response.json().catch(() => null));
     if (!rpc.success || rpc.data.id !== id) throw new BridgeClientError('invalid_response', id);
     const { result, error } = rpc.data;

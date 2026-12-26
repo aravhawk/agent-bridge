@@ -77,6 +77,15 @@ test('malformed replies and transport failures cannot cause mutation retries', a
   assert.equal(calls, 2);
 });
 
+test('client cancels an unread HTTP error body without waiting for transport cleanup', async () => {
+  let cancelled = false;
+  const body = new ReadableStream({ cancel() { cancelled = true; return new Promise<void>(() => {}); } });
+  const call = createBridgeClient({ endpoint, instanceId, credential,
+    transport: async () => new Response(body, { status: 503 }) });
+  await assert.rejects(call('bridge_health', {}), { code: 'http_error', status: 503 });
+  assert.equal(cancelled, true);
+});
+
 test('a valid RPC ID cannot substitute an unrelated task notice', async () => {
   const call = createBridgeClient({ endpoint, instanceId, credential, transport: async request => {
     const { id } = JSON.parse(await request.text());
