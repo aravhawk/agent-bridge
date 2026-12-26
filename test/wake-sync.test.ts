@@ -2792,6 +2792,18 @@ test('digest-only batches recover after a lost read and stop on completion', asy
   assert.equal((await worker.run(f.snapshot().messages[batch]!.jobIds.at(-1)!)).attempted, false);
   assert.equal(f.snapshot().receipts[d.id]?.state, 'complete');
 });
+test('a SYNC repeat of a queued digest keeps the original flush window across a late tick', async () => {
+  const f = await fixture();
+  const digest = f.sync('jarvis', { class: 'digest' });
+  await f.send(digest);
+  f.set(noon + MINUTE);
+  const repeat = f.sync('jarvis', { threadId: digest.threadId });
+  await f.send(repeat);
+  f.set(noon + 5 * MINUTE);
+  const [batch] = (await f.bridge.flushSync()).dispatch;
+  assert.ok(batch);
+  assert.deepEqual(f.snapshot().messages[batch]!.syncBatch!.itemIds, [repeat.id]);
+});
 test('digest class: replacing routine SYNC data keeps it routine, with the earlier queue time', async () => {
   const f = await fixture();
   const s = f.sync('jarvis', { text: 'Same words.' }); await f.send(s);

@@ -212,13 +212,11 @@ export function enqueueSync(state: BridgeState, message: StoredMessage, now: Mil
   const collapsed = supersedePending(state, queue, key, envelope.id, now);
   queue.pending[key] = envelope.id;
   const absorbed = key.startsWith('id:') ? [] : repeats;
-  // DIGEST never delays the routine SYNC data it replaces: the newer copy then
-  // stays routine. A collapsed repeat, or a digest replacing routine data, keeps
-  // the earliest queue time, so it never postpones a flush.
+  // Both classes share a flush window. A collapsed repeat keeps its earliest
+  // queue time even when a routine copy replaces a digest.
   const digest = envelope.class === 'digest' && absorbed.every(m => m!.sync!.lane === 'digest');
   const queuedAt = key.startsWith('t:') || (envelope.class === 'digest' && !digest)
-    // A routine result counts only routine copies' time, never time spent waiting in the digest lane.
-    ? Math.min(now, ...absorbed.filter(m => digest || m!.sync!.lane !== 'digest').map(m => m!.sync!.queuedAt ?? now)) : now;
+    ? Math.min(now, ...absorbed.map(m => m!.sync!.queuedAt ?? now)) : now;
   message.sync = { state: 'pending', key, queuedAt, ...(collapsed > 1 ? { repeatCount: collapsed } : {}),
     ...(digest ? { lane: 'digest' as const } : {}) };
 }
