@@ -9,6 +9,11 @@
     "types": [
       "node"
     ],
+    // Vercel compiles api/*.ts from a temporary tsconfig outside the repo that
+    // extends this one. Anchor the lookup here, or "node" is not found (TS2688).
+    "typeRoots": [
+      "./node_modules/@types"
+    ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
