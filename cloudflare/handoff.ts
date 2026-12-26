@@ -16,10 +16,19 @@ export async function handoff(source:MigrationControl,target:MigrationControl,re
  const before=await source.status();
  if(before.mode==='active') {
   const preview=await source.inspect(revision);await target.validateCapacity(preview.document);
+  // Export is irreversible. A fresh transfer needs a dormant destination
+  // or an older export on the reverse path. Retries may already be staged.
+  const {mode,revision:previous}=await target.status();
+  const rollback=mode==='exported'&&previous!==undefined&&Number.isSafeInteger(previous)&&previous<revision;
+  if(mode!=='dormant'&&!rollback)
+   throw new BridgeError('migration_destination_not_ready',503);
  }
  const transfer=await source.freeze(revision,target.identity);
+ const activated=(s:AuthorityStatus):s is AuthorityStatus & {revision:number} =>
+  s.mode==='active'&&s.handoff===transfer.handoff&&s.keyId===transfer.keyId&&
+  s.revision!==undefined&&Number.isSafeInteger(s.revision)&&s.revision>revision;
  const prior=await target.status();
- if(prior.mode==='active'&&prior.handoff===transfer.handoff&&prior.keyId===transfer.keyId&&prior.revision!==undefined&&prior.revision>=revision+1)
+ if(activated(prior))
   return {revision:prior.revision,checksum:transfer.checksum,handoff:transfer.handoff};
  await target.validateCapacity(transfer.document);
  // An ambiguous import is safe to replay, but an unavailable target never
@@ -30,8 +39,9 @@ export async function handoff(source:MigrationControl,target:MigrationControl,re
   throw new BridgeError('migration_destination_not_frozen',503);
  try{await target.activate(transfer.handoff,revision);}catch{
   const actual=await target.status();
-  if(actual.mode!=='active'||actual.revision!==revision+1||actual.epoch!==staged.epoch||actual.handoff!==transfer.handoff)
+  if(!activated(actual)||actual.epoch!==staged.epoch)
    throw new BridgeError('migration_activation_uncertain',503);
+  return {revision:actual.revision,checksum:transfer.checksum,handoff:transfer.handoff};
  }
  return {revision:revision+1,checksum:transfer.checksum,handoff:transfer.handoff};
 }
