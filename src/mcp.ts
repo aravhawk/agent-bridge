@@ -175,14 +175,14 @@ async function boundedJson(request: Request): Promise<unknown> {
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       size += value.length;
-      if (size > 32768) { await reader.cancel(); throw new BridgeError('request_too_large', 413); }
+      if (size > 32768) { void reader.cancel().catch(() => {}); throw new BridgeError('request_too_large', 413); }
       chunks.push(Buffer.from(value));
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch (error) {
     if (error instanceof BridgeError) throw error;
     throw new BridgeError('invalid_json', 400);
-  }
+  } finally { reader.releaseLock(); }
 }
 
 // Mount only at the configured authenticated peer paths. This resource server

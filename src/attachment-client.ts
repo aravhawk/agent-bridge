@@ -102,7 +102,7 @@ const abortCode = (signal: AbortSignal): string => signal.reason?.name === 'Time
 // listener is installed before `start` runs, so an abort during startup
 // (even a synchronous one) is never missed; the work's own settlement is
 // always observed, so a late rejection is never unhandled.
-function bounded<T>(start: () => T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
+function bounded<T>(start: () => T | PromiseLike<T>, signal: AbortSignal, onLate?: (value: T) => void): Promise<T> {
   if (signal.aborted) return Promise.reject(new AttachmentClientError(abortCode(signal)));
   return new Promise<T>((resolve, reject) => {
     let settled = false;
@@ -114,7 +114,7 @@ function bounded<T>(start: () => T | PromiseLike<T>, signal: AbortSignal): Promi
     signal.addEventListener('abort', onAbort, { once: true });
     let work: Promise<T>;
     try { work = Promise.resolve(start()); } catch (error) { finish(reject, error); return; }
-    work.then(value => finish(resolve, value), error => finish(reject, error));
+    work.then(value => settled ? onLate?.(value) : finish(resolve, value), error => finish(reject, error));
     if (signal.aborted) onAbort();
   });
 }
@@ -187,11 +187,17 @@ function checkExpiry(expiresAt: unknown, now: () => number): void {
   if (at <= now()) fail('grant_expired');
 }
 
+// A transport may ignore abort or never settle its cancellation promise.
+// Stop consuming immediately without tying local cleanup to the transport.
+function cancelResponse(response: Response): void {
+  void response.body?.cancel().catch(() => {});
+}
+
 async function send(fetchImpl: FetchImpl, url: string, init: FetchInit, signal: AbortSignal): Promise<Response> {
   let response: Response;
-  try { response = await bounded(() => fetchImpl(url, { ...init, redirect: 'manual', signal }), signal); }
+  try { response = await bounded(() => fetchImpl(url, { ...init, redirect: 'manual', signal }), signal, cancelResponse); }
   catch (error) { if (error instanceof AttachmentClientError) throw error; fail('transfer_failed'); }
-  if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => {}); fail('redirect_refused'); }
+  if (response.status >= 300 && response.status < 400) { cancelResponse(response); fail('redirect_refused'); }
   return response;
 }
 
@@ -215,18 +221,21 @@ function checkUploadGrant(begun: UploadBegun | null | undefined, expected: FileD
   return { url, key, store, headers: { ...grant.headers } };
 }
 // A provider JSON response, bounded; { ok, status, body, code }.
-async function providerJson(response: Response): Promise<ProviderResult> {
+async function providerJson(response: Response, signal: AbortSignal): Promise<ProviderResult> {
   const reader = response.body?.getReader(), chunks: Buffer[] = [];
   let size = 0;
-  if (reader) {
+  if (reader) try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await bounded(() => reader.read(), signal);
       if (done) break;
       size += value.length;
       if (size > 64 * 1024) { reader.cancel().catch(() => {}); return { ok: false, status: response.status, body: null, code: 'oversized' }; }
       chunks.push(Buffer.from(value));
     }
-  }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
   let body = null;
   try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
   const code = typeof body?.error?.code === 'string' ? body.error.code : null;
@@ -265,7 +274,7 @@ export async function uploadFile(filePath: string, begun: UploadBegun | null | u
     } });
     const response = await send(fetchImpl, url, { method: 'PUT', headers: { ...headers, 'content-length': String(expected.size) },
       body, duplex: 'half' }, signal);
-    const out = await bounded(() => providerJson(response), signal);
+    const out = await providerJson(response, signal);
     if (!out.ok) fail(out.status >= 400 && out.status < 500 ? 'upload_rejected' : 'upload_outcome_unknown');
     // ok implies a parsed body.
     if (out.body!.pathname !== key || !OPAQUE_ETAG.test(out.body!.etag || '')) fail('upload_outcome_unknown');
@@ -469,24 +478,24 @@ export async function downloadFile(download: DownloadGrant | null | undefined, d
     }
     // exactHeaders accepted exactly these string headers.
     const response = await send(fetchImpl, url, { method: 'GET', headers: { ...grant.headers } as Record<string, string> }, signal);
-    if (response.status === 412) { await response.body?.cancel().catch(() => {}); fail('object_changed'); }
+    reader = response.body?.getReader();
+    if (response.status === 412) fail('object_changed');
     // A ranged request answered with the whole object (Range ignored) is
     // refused before any byte is written: never appended, never trusted.
-    if (ranged && response.status === 200) { await response.body?.cancel().catch(() => {}); fail('range_not_honored'); }
-    if (response.status !== (ranged ? 206 : 200)) { await response.body?.cancel().catch(() => {}); fail('download_rejected'); }
+    if (ranged && response.status === 200) fail('range_not_honored');
+    if (response.status !== (ranged ? 206 : 200)) fail('download_rejected');
     // The object version must be the recorded one (If-Match may not be
     // enforced by the server): a ranged response must carry exactly that
     // ETag; a whole response, if it carries one, must match it.
     const tag = response.headers.get('etag');
-    if (ranged ? tag !== expect.etag : tag !== null && tag !== expect.etag) { await response.body?.cancel().catch(() => {}); fail('object_changed'); }
+    if (ranged ? tag !== expect.etag : tag !== null && tag !== expect.etag) fail('object_changed');
     const encoding = response.headers.get('content-encoding');
-    if (encoding !== null && encoding.toLowerCase() !== 'identity') { await response.body?.cancel().catch(() => {}); fail('unexpected_content_encoding'); }
+    if (encoding !== null && encoding.toLowerCase() !== 'identity') fail('unexpected_content_encoding');
     const length = end - start + 1, declared = response.headers.get('content-length'), contentRange = response.headers.get('content-range');
     if (ranged ? contentRange !== `bytes ${start}-${end}/${expect.size}` : contentRange !== null) {
-      await response.body?.cancel().catch(() => {}); fail('content_range_mismatch');
+      fail('content_range_mismatch');
     }
-    if ((declared !== null && declared !== String(length)) || !response.body) { await response.body?.cancel().catch(() => {}); fail('size_mismatch'); }
-    reader = response.body.getReader();
+    if ((declared !== null && declared !== String(length)) || !reader) fail('size_mismatch');
     for (;;) {
       const { done, value } = await bounded(() => reader!.read(), signal);
       if (done) break;
@@ -505,7 +514,7 @@ export async function downloadFile(download: DownloadGrant | null | undefined, d
     await discardOwn(paths, identity);
     return { complete: true, path: destinationPath, size: expect.size, sha256: expect.sha256 };
   } catch (error) {
-    await reader?.cancel().catch(() => {});
+    void reader?.cancel().catch(() => {});
     const code = error instanceof AttachmentClientError ? error.code : 'transfer_failed';
     if (DISCARD_ATTEMPT.includes(code) && !closed) await file.truncate(start).catch(() => {});
     if (!closed) await file.close().catch(() => {});
@@ -515,7 +524,7 @@ export async function downloadFile(download: DownloadGrant | null | undefined, d
     }
     if (error instanceof AttachmentClientError) throw error;
     fail('transfer_failed');
-  }
+  } finally { reader?.releaseLock(); }
 }
 
 // One bounded recipient-side step. The host supplies its EXISTING authenticated
@@ -779,8 +788,11 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
   });
   const expired = () => Date.parse(begun!.upload!.expiresAt) <= now();
   const post = (action: string, extra: Record<string, string>, init: FetchInit = {}) => send(fetchImpl, mpu, { method: 'POST', headers: { ...headers, 'x-mpu-action': action, ...extra }, ...init }, signal);
-  const call = async (action: string, extra: Record<string, string>, init?: FetchInit) => bounded(async () => providerJson(await post(action, extra, init)), signal);
+  const call = async (action: string, extra: Record<string, string>, init?: FetchInit) => providerJson(await post(action, extra, init), signal);
   if (cp.phase === 'completed') return { complete: true, etag: cp.result!.etag };
+  // Do not spend durable retry budgets or abandon a session for a run
+  // that was already cancelled. Once dispatched, preserve unknown outcomes.
+  if (signal.aborted) fail(abortCode(signal));
   // A process that stopped mid-request never learned the outcome.
   if (cp.phase === 'creating') cp = await update(c => { c.phase = 'creation_unknown'; }, 'creating');
   if (cp.phase === 'completing') cp = await update(c => { c.phase = 'complete_unknown'; }, 'completing');
@@ -794,7 +806,10 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
   if (cp.phase === 'new') {
     if (cp.creates >= MAX_SESSIONS) fail('session_budget_exhausted');
     // Durable intent first: if this write fails, nothing is sent.
-    cp = await update(c => { c.phase = 'creating'; c.creates++; }, 'new');
+    cp = await update(c => {
+      if (signal.aborted) fail(abortCode(signal));
+      c.phase = 'creating'; c.creates++;
+    }, 'new');
     let out: ProviderResult;
     try { out = await call('create', {}); } catch { await update(c => { c.phase = 'creation_unknown'; }, 'creating'); fail('session_creation_unknown'); }
     // ok implies a parsed body; both IDs were checked.
@@ -854,6 +869,7 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
           // across restarts, and a failed write sends nothing.
           try {
             await update(c => {
+              if (signal.aborted) fail(abortCode(signal));
               if (c.parts[n - 1]!.attempts >= MAX_PART_ATTEMPTS) fail('part_budget_exhausted');
               c.parts[n - 1]!.attempts++;
             }, 'open');
@@ -880,7 +896,10 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
   if (cp.phase === 'complete_unknown' || (cp.phase === 'open' && cp.parts.every(p => p.etag))) {
     if (cp.completes >= MAX_COMPLETES) fail('completion_unknown');
     if (expired()) fail('grant_expired');
-    cp = await update(c => { c.phase = 'completing'; c.completes++; }, ['open', 'complete_unknown']);
+    cp = await update(c => {
+      if (signal.aborted) fail(abortCode(signal));
+      c.phase = 'completing'; c.completes++;
+    }, ['open', 'complete_unknown']);
     const parts = cp.parts.map((p, i) => ({ etag: p.etag, partNumber: i + 1 }));
     let out: ProviderResult;
     try {
