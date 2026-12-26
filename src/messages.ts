@@ -52,13 +52,15 @@ export function validateMessage(input: unknown, principal: Principal | null | un
   if (!Number.isSafeInteger(sentAt) || !Number.isSafeInteger(expiresAt) || Math.abs(now - sentAt) > 300000 ||
       expiresAt <= sentAt || expiresAt - sentAt > ((input as In).class === 'sync' ? SYNC_MESSAGE_TTL_MS : (input as In).class === 'digest' ? DIGEST_MESSAGE_TTL_MS
         : MESSAGE_TTL_MS)) fail('invalid_message_lifetime');
-  if ((input as In).kind === 'ack' ? (input as In).text !== undefined || !isEnvelopeId((input as In).correlationId)
-    : (input as In).correlationId !== undefined || typeof (input as In).text !== 'string' || !(input as In).text.trim() ||
-      Buffer.byteLength((input as In).text, 'utf8') > 4096) fail('invalid_message_content');
+  // Reject strings PostgreSQL jsonb cannot store before reserving queue work.
+  const text = (input as In).text;
+  if ((input as In).kind === 'ack' ? text !== undefined || !isEnvelopeId((input as In).correlationId)
+    : (input as In).correlationId !== undefined || typeof text !== 'string' || !text.trim() ||
+      text.includes('\0') || !text.isWellFormed() || Buffer.byteLength(text, 'utf8') > 4096) fail('invalid_message_content');
   const envelope: DailyEnvelope = { protocol: MESSAGE_PROTOCOL, id: (input as In).id.toLowerCase(), from: (input as In).from, to: (input as In).to,
     kind: (input as In).kind, sentAt: new Date(sentAt).toISOString(), expiresAt: new Date(expiresAt).toISOString(),
     threadId: (input as In).threadId.toLowerCase(), route: 'inbox',
-    ...((input as In).kind === 'ack' ? { correlationId: (input as In).correlationId.toLowerCase() } : { text: (input as In).text }), ...classified,
+    ...((input as In).kind === 'ack' ? { correlationId: (input as In).correlationId.toLowerCase() } : { text }), ...classified,
     ...attached };
   const serialized = JSON.stringify(envelope);
   if (Buffer.byteLength(serialized) > 8192) fail('message_too_large', 413);
@@ -87,7 +89,7 @@ function classification(input: In): Classification {
   if (input.kind === 'ack' || (input.class !== undefined && !['wake', 'sync', 'digest'].includes(input.class))) fail('invalid_message');
   const subject = input.subject;
   if (subject !== undefined && (typeof subject !== 'string' || !subject.trim() || subject.trim().length > 200 ||
-      /[\u0000-\u001f\u007f]/.test(subject))) fail('invalid_message_content');
+      !subject.isWellFormed() || /[\u0000-\u001f\u007f]/.test(subject))) fail('invalid_message_content');
   const times: Pick<DailyEnvelope, 'effectiveAt' | 'dueAt'> = {};
   for (const field of ['effectiveAt', 'dueAt'] as const) {
     if (input[field] === undefined) continue;

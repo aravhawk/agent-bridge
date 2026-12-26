@@ -320,6 +320,7 @@ test('end to end: reserve, upload directly, finalize, send IDs, recipient downlo
 test('validation: size bounds, digests, names, kind and message ID lists', async () => {
   const f = await fixture();
   const ok = { name: 'a.txt', size: 1, sha256: 'a'.repeat(64) };
+  await rejects(f.att().begin(jarvis, { ...ok, name: 'a\ud800.txt' }), 'invalid_attachment');
   for (const bad of [{ size: 0 }, { size: 1.5 }, { sha256: 'z'.repeat(64) }, { md5: 'A'.repeat(22) + '==' }, { mode: 'resumable' },
     { name: '' }, { name: 'a\nb' }, { name: 'x'.repeat(201) }, { id: 'not-a-uuid' }, { extra: 1 }, { kind: 'archive' }, { kind: 'TEXT' }]) {
     await assert.rejects(f.att().begin(jarvis, { ...ok, ...bad }), /invalid_attachment|invalid_params/, JSON.stringify(bad));

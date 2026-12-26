@@ -216,7 +216,7 @@ function sameNamespace(r: AttachmentRecord, namespace: string): void { if (r.nam
 function validBegin(params: unknown): BeginInput {
   ownKeys(params, ['id', 'name', 'size', 'sha256', 'kind', 'mode'], ['name', 'size', 'sha256']);
   const id = params.id === undefined ? undefined : typeof params.id === 'string' ? params.id.toLowerCase() : null;
-  if (id === null || (id !== undefined && !UUID_V4.test(id)) || !validName(params.name) ||
+  if (id === null || (id !== undefined && !UUID_V4.test(id)) || !validName(params.name) || !params.name.isWellFormed() ||
       !Number.isSafeInteger(params.size) || (params.size as number) < 1 ||
       typeof params.sha256 !== 'string' || !HEX64.test(params.sha256.toLowerCase()) ||
       (params.kind !== undefined && !ATTACHMENT_KINDS.includes(params.kind as string)) ||

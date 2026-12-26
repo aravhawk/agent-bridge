@@ -73,6 +73,19 @@ test('daily messages accept only a scoped opposite-role inbox with bounded text 
   assert.throws(() => validateMessage(good, { ...jarvis, scopes: ['bridge:ack:jarvis'] }, start), /insufficient_scope/);
 });
 
+test('daily sends reject text and subjects incompatible with jsonb before queue publication', async () => {
+  const f = await readyFixture(), message = f.message();
+  let published = 0;
+  f.bridge.prepareMessage = async () => { published++; };
+  for (const fields of [{ text: 'a\0b' }, { text: 'a\ud800b' }, { subject: 'a\udc00b' }]) {
+    await assert.rejects(f.bridge.sendMessage(jarvis, { ...message, ...fields }), /invalid_message_content/);
+  }
+  assert.equal(published, 0);
+  const text = '😀 literal \\u0000';
+  await f.bridge.sendMessage(jarvis, { ...message, text, subject: '😀' });
+  assert.equal(f.store.snapshot().messages[message.id]!.envelope.text, text);
+});
+
 test('package client recognizes the canonical ID of a committed mixed-case send', async () => {
   const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
   const id = 'aBcDef01-2345-4678-9ABC-def012345678';
