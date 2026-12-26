@@ -1,15 +1,11 @@
 import { held, holdClaim } from './reconciliation.ts';
 import { settleOutbox } from './outbox.ts';
 import { createHash } from 'node:crypto';
-import { BridgeError, SCOPES } from './policy.ts';
+import { BridgeError, isEnvelopeId, SCOPES } from './policy.ts';
 import { CONFIG, NAMES, PEER_IDS } from './config.ts';
 import type { BridgeState, DailyEnvelope, DailyKind, Envelope, JsonObject, Millis, Principal, Role, StoredMessage } from './types.ts';
 
-/**
- * The untrusted message body viewed with the types its validators establish.
- * Each use is an erasure-only assertion: the JavaScript expressions (and their
- * coercions or TypeErrors on unexpected input) are exactly the original ones.
- */
+/** Field types established by the message checks below. */
 interface MessageInput {
   protocol: string; id: string; from: Role; to: Role; kind: DailyKind; sentAt: string; expiresAt: string; threadId: string;
   route: 'inbox'; text: string; correlationId: string; class: 'wake' | 'sync' | 'digest'; subject: string; effectiveAt: string; dueAt: string;
@@ -30,7 +26,7 @@ export const DIGEST_MESSAGE_TTL_MS = 24 * 3600000;
 export const CONTENT_RETENTION_MS = 86400000;
 export const IDEMPOTENCY_RETENTION_MS = 7 * 86400000;
 const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+const messageTime = (value: unknown): number => typeof value === 'string' && isoTime.test(value) ? Date.parse(value) : NaN;
 // Explicitly typed so a bare fail(...) statement narrows control flow.
 const fail: (code: string, status?: number) => never = (code, status = 400) => { throw new BridgeError(code, status); };
 /** A daily (v1 protocol) envelope, as opposed to a synthetic probe envelope. */
@@ -46,19 +42,17 @@ export function validateMessage(input: unknown, principal: Principal | null | un
     ...CLASS_FIELDS, 'attachmentIds'];
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input as In).some(k => !keys.includes(k)) || !PEER_IDS.includes(principal?.role as Role) ||
-      !ACCEPTED_PROTOCOLS.includes((input as In).protocol) || !uuid.test((input as In).id || '') || !uuid.test((input as In).threadId || '') ||
+      !ACCEPTED_PROTOCOLS.includes((input as In).protocol) || !isEnvelopeId((input as In).id) || !isEnvelopeId((input as In).threadId) ||
       (input as In).from !== principal!.role || !PEER_IDS.includes((input as In).to) || (input as In).to === (input as In).from ||
       (input as In).route !== 'inbox' || !['message', 'status', 'handoff_request', 'ack'].includes((input as In).kind)) fail('invalid_message');
   // The validity check above refused a missing principal.
   if (!principal!.scopes?.includes(messageScope(principal!.role, (input as In).kind) as string)) fail('insufficient_scope', 403);
   const classified = classification(input as In), attached = attachmentRefs(input as In);
-  const sentAt = Date.parse((input as In).sentAt), expiresAt = Date.parse((input as In).expiresAt);
-  if (typeof (input as In).sentAt !== 'string' || typeof (input as In).expiresAt !== 'string' ||
-      !isoTime.test((input as In).sentAt) || !isoTime.test((input as In).expiresAt) ||
-      !Number.isSafeInteger(sentAt) || !Number.isSafeInteger(expiresAt) || Math.abs(now - sentAt) > 300000 ||
+  const sentAt = messageTime((input as In).sentAt), expiresAt = messageTime((input as In).expiresAt);
+  if (!Number.isSafeInteger(sentAt) || !Number.isSafeInteger(expiresAt) || Math.abs(now - sentAt) > 300000 ||
       expiresAt <= sentAt || expiresAt - sentAt > ((input as In).class === 'sync' ? SYNC_MESSAGE_TTL_MS : (input as In).class === 'digest' ? DIGEST_MESSAGE_TTL_MS
         : MESSAGE_TTL_MS)) fail('invalid_message_lifetime');
-  if ((input as In).kind === 'ack' ? (input as In).text !== undefined || !uuid.test((input as In).correlationId || '')
+  if ((input as In).kind === 'ack' ? (input as In).text !== undefined || !isEnvelopeId((input as In).correlationId)
     : (input as In).correlationId !== undefined || typeof (input as In).text !== 'string' || !(input as In).text.trim() ||
       Buffer.byteLength((input as In).text, 'utf8') > 4096) fail('invalid_message_content');
   const envelope: DailyEnvelope = { protocol: MESSAGE_PROTOCOL, id: (input as In).id.toLowerCase(), from: (input as In).from, to: (input as In).to,
@@ -97,8 +91,8 @@ function classification(input: In): Classification {
   const times: Pick<DailyEnvelope, 'effectiveAt' | 'dueAt'> = {};
   for (const field of ['effectiveAt', 'dueAt'] as const) {
     if (input[field] === undefined) continue;
-    const at = Date.parse(input[field]);
-    if (typeof input[field] !== 'string' || !isoTime.test(input[field]) || !Number.isSafeInteger(at)) fail('invalid_message_schedule');
+    const at = messageTime(input[field]);
+    if (!Number.isSafeInteger(at)) fail('invalid_message_schedule');
     times[field] = new Date(at).toISOString();
   }
   return { ...(input.class !== undefined ? { class: input.class } : {}),

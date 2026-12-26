@@ -103,3 +103,11 @@ test('transport/storage errors do not propagate raw secret-bearing error text', 
   await assert.rejects(new PostgresStore({ connect: async () => { throw Error('SYNTHETIC_TEST_ONLY'); } } as StorePool).transaction(() => {}),
     errorCode('storage_unavailable', 503));
 });
+
+test('probe validation requires scalar IDs and timestamps before normalization', () => {
+  const p = { role: 'friday', scopes: ['bridge:send:jarvis', 'bridge:ack:friday'], principalKey: 'a'.repeat(64) };
+  assert.throws(() => validateEnvelope({ ...envelope, id: [envelope.id] }, p), errorCode('invalid_envelope', 400));
+  assert.throws(() => validateEnvelope({ ...envelope, sentAt: [envelope.sentAt] }, p), errorCode('stale_or_future_message', 400));
+  assert.throws(() => validateEnvelope({ ...envelope, kind: 'ack', correlationId: [envelope.id] }, p),
+    errorCode('invalid_correlation', 400));
+});

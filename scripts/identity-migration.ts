@@ -53,6 +53,9 @@ export function inventory(state: BridgeState, mapping: Mapping) {
     Object.entries(table ?? {}).map(([id, e]) => ({ id, hash: e.hash }));
   return {
     revision: marker(state)?.revision ?? 0, checkpoint: fingerprint(state), mapping: { oldOwner, newOwner }, tasks,
+    noticeLinks: Object.entries(c?.noticeLinks ?? {}).map(([messageId, link]) => ({
+      messageId, taskId: link.taskId, owner: link.ownerKey,
+    })),
     retired: Object.entries(c?.retiredTasks ?? {}).map(([id, t]) => ({ id, revision: t.revision, epoch: t.epoch })),
     messages: Object.entries(state.messages).map(([id, m]) => ({ id, hash: m.hash, kind: m.envelope.kind,
       correlationId: m.envelope.correlationId, expiresAt: m.authorization.expiresAt,

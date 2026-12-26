@@ -21,6 +21,8 @@ export class BridgeError extends Error {
 // Explicitly typed so a bare reject(...) statement narrows control flow.
 const reject: (code: string, status?: number) => never = (code, status = 400) => { throw new BridgeError(code, status); };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const isEnvelopeId = (value: unknown): value is string => typeof value === 'string' && UUID.test(value);
+export const parseEnvelopeTime = (value: unknown): number => typeof value === 'string' ? Date.parse(value) : NaN;
 const ROLES = PEER_IDS;
 // Per peer: probe = bridge:send:<counterpart>, ack = bridge:ack:<self>.
 export const SCOPES = CONFIG.scopes;
@@ -154,26 +156,22 @@ export function createContractObserver({ issuer, audience, role, keyResolver, em
 }
 
 export interface ValidatedProbe { readonly envelope: ProbeEnvelope; readonly hash: string }
-/**
- * The untrusted probe body after the object check. Field types are what the
- * checks below establish; the JavaScript expressions (and their coercions and
- * TypeErrors on unexpected input) are unchanged from the original.
- */
+/** Field types established by the probe checks below. */
 interface ProbeInput { id: string; testId: string; from: Role; to: Role; kind: ProbeKind; sentAt: string; correlationId: string; marker: string }
 type In = ProbeInput & JsonObject;
 export function validateEnvelope(input: unknown, principal: Principal | null | undefined, now = Date.now()): ValidatedProbe {
   if (!input || Array.isArray(input) || typeof input !== 'object' || !principal ||
       !ROLES.includes(principal.role) || !Array.isArray(principal.scopes)) reject('invalid_envelope');
   const keys = ['id', 'testId', 'from', 'to', 'kind', 'sentAt', 'correlationId', 'marker'];
-  if (Object.keys(input as In).some(k => !keys.includes(k)) || !UUID.test((input as In).id || '') ||
+  if (Object.keys(input as In).some(k => !keys.includes(k)) || !isEnvelopeId((input as In).id) ||
       (input as In).testId !== SYNTHETIC_TEST_ID || (input as In).from !== principal.role ||
       !ROLES.includes((input as In).to) || (input as In).to === (input as In).from ||
       !['probe', 'ack'].includes((input as In).kind) || (input as In).marker !== SYNTHETIC_MARKER) {
     reject('invalid_envelope');
   }
-  const time = Date.parse((input as In).sentAt);
+  const time = parseEnvelopeTime((input as In).sentAt);
   if (!Number.isFinite(time) || Math.abs(now - time) > 5 * 60 * 1000) reject('stale_or_future_message');
-  if ((input as In).kind === 'ack' ? !UUID.test((input as In).correlationId || '') : (input as In).correlationId !== undefined) {
+  if ((input as In).kind === 'ack' ? !isEnvelopeId((input as In).correlationId) : (input as In).correlationId !== undefined) {
     reject('invalid_correlation');
   }
   if (!principal.scopes.includes((SCOPES[principal.role] as PeerScopes)[(input as In).kind])) reject('insufficient_scope', 403);

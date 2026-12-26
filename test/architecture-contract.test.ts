@@ -258,3 +258,26 @@ test('a failed immediate schedule reports uncertainty without promising an unwir
   assert.equal(JSON.stringify(result).includes('reconciliation'), false);
   assert.equal(JSON.stringify(result).includes('FIXTURE_PRIVATE'), false);
 });
+
+test('MCP reports malformed message fields as input errors, including on replay', async () => {
+  const f = fixture();
+  const message = { protocol: 'jarvis-friday/1', id: randomUUID(), threadId: randomUUID(),
+    from: 'jarvis', to: 'friday', kind: 'message', route: 'inbox', text: 'Fixture',
+    sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 60000).toISOString() };
+  await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
+  await f.bridge.sendMessage(f.jarvis, message);
+  const handler = createMcpHandler({ enabled: true, verify: async () => f.jarvis,
+    bridge: f.bridge, events: f.events, scheduleJobs: async () => {} });
+  for (const [fields, error] of [
+    [{ id: [message.id] }, 'invalid_message'],
+    [{ id: { toLowerCase: true } }, 'invalid_message'],
+    [{ threadId: [message.threadId] }, 'invalid_message'],
+    [{ sentAt: { toString: null } }, 'invalid_message_lifetime'],
+    [{ dueAt: { toString: null } }, 'invalid_message_schedule'],
+  ] as const) {
+    const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'bridge_message_send', arguments: { ...message, ...fields } } }) }));
+    assert.deepEqual((await response.json() as ToolResponse).result.structuredContent, { error });
+  }
+});
