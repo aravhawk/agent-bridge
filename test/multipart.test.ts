@@ -436,3 +436,67 @@ test('streaming at the 1 GB cap: 15 native parts of 64 MiB uploaded and complete
   assert.ok(peak - baseline < 400 * 1024 * 1024, `RSS grew ${(peak - baseline) / 1e6} MB`);
   rmSync(f.dir, { recursive: true, force: true });
 });
+
+test('a pre-aborted multipart run spends no session and can resume without abandoning one', async () => {
+  const f = await fixture(), u = await f.prepare({ bytes: SHARED.subarray(0, PART + 1) });
+  const before = readFileSync(u.cp);
+  await rejects(f.run(u, u.begun, { signal: AbortSignal.abort() }), 'transfer_aborted');
+  assert.equal(f.ops('create'), 0);
+  assert.deepEqual(readFileSync(u.cp), before);
+  assert.equal(existsSync(u.cp + '.lock'), false);
+  assert.equal((await f.run(u)).complete, true);
+  assert.equal(f.ops('create'), 1);
+});
+
+async function smallUpload() {
+  const f = await fixture(), source = path.join(f.dir, 'small.bin');
+  writeFileSync(source, 'small');
+  const digest = await describeFile(source), begun = await f.att().begin(jarvis, { name: 'small', ...digest });
+  return { f, source, digest, begun };
+}
+
+test('aborting a pending upload response cancels the provider reader', async () => {
+  const { f, source, digest, begun } = await smallUpload();
+  const controller = new AbortController();
+  let cancelled = false;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull() { controller.abort(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }));
+  await rejects(uploadFile(source, begun, digest, { now: f.clock, signal: controller.signal,
+    fetchImpl: async (url, init) => { await f.blob.fetch(url, init); return response; } }), 'transfer_aborted');
+  assert.equal(cancelled, true);
+  assert.equal(response.body!.locked, false);
+});
+
+test('an aborted download closes local files even if provider cancellation never settles', { timeout: 5000 }, async () => {
+  const f = await fixture(), attachmentId = randomUUID(), validUntil = f.clock() + MINUTE;
+  const provider = createBlobProvider({ config: attachmentConfig(FAKE), clock: f.clock, sdk: f.blob.sdk as unknown as BlobSdk });
+  const get = await provider.presignGet({ key: 'att/' + attachmentId, validUntil });
+  const grant = { attachmentId, messageId: randomUUID(), size: 1, sha256: '0'.repeat(64),
+    download: { ...get, headers: { 'if-match': '"v1"' }, expiresAt: iso(validUntil) } };
+  const controller = new AbortController(), cleanup = Promise.withResolvers<void>();
+  let cancelled = false;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull() { controller.abort(); },
+    cancel() { cancelled = true; return cleanup.promise; },
+  }, { highWaterMark: 0 }));
+  try {
+    await rejects(downloadFile(grant, path.join(f.dir, 'download'), { now: f.clock, signal: controller.signal,
+      fetchImpl: async () => response }), 'transfer_aborted');
+    assert.equal(cancelled, true);
+    assert.equal(response.body!.locked, false);
+    assert.deepEqual(readdirSync(f.dir), []);
+  } finally { cleanup.resolve(); }
+});
+
+test('a late upload response is cancelled when fetch ignores the abort signal', async () => {
+  const { f, source, digest, begun } = await smallUpload();
+  const controller = new AbortController(), late = Promise.withResolvers<Response>();
+  let cancelled = false;
+  await rejects(uploadFile(source, begun, digest, { now: f.clock, signal: controller.signal,
+    fetchImpl: async (url, init) => { await f.blob.fetch(url, init); controller.abort(); return late.promise; } }), 'transfer_aborted');
+  late.resolve(new Response(new ReadableStream({ cancel() { cancelled = true; } })));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(cancelled, true);
+});
