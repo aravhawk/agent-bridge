@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { packageClient } from './fixtures/package-client.ts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { writeFileSync, readFileSync, existsSync, readdirSync, rmSync, truncateSync, openSync, writeSync, closeSync, chmodSync, promises as fs } from 'node:fs';
@@ -107,12 +108,41 @@ async function fixture({ env = { ...FAKE }, retention }: { env?: Record<string, 
     const done = await att().finalize(as, { id: begun.attachmentId });
     return { ...done, bytes, d };
   };
-  return { store, clock, r2, env, hooks, att, bridge, message, uploaded, snapshot: () => store.snapshot(),
+  return { store, clock, r2, env, hooks, att, bridge, events, message, uploaded, snapshot: () => store.snapshot(),
     set: (ms: number) => { now = ms; }, advance: (ms: number) => { now += ms; } };
 }
 // Visible files only; partial state is dot-prefixed (quarantined).
 const visible = (dir: string) => readdirSync(dir).filter(n => !n.startsWith('.')).sort();
 const rejects = (promise: Promise<unknown>, code: string) => assert.rejects(promise, (e: BridgeError) => e.code === code || assert.fail(`expected ${code}, got ${e.code}`));
+
+test('package client matches the canonical attachment reservation ID', async () => {
+  const f = await fixture(), call = packageClient(jarvis, f.bridge, f.events, f.att());
+  const id = 'aBcDef01-2345-4678-9ABC-def012345678';
+  const input = { name: 'report.txt', size: 1, sha256: 'a'.repeat(64), id };
+  assert.equal((await call('bridge_attachment_begin', input)).attachmentId, id.toLowerCase());
+});
+
+test('package client recognizes the canonical ID after finalization commits', async () => {
+  const f = await fixture(), call = packageClient(jarvis, f.bridge, f.events, f.att());
+  const id = 'aBcDef01-2345-4678-9ABC-def012345678';
+  const path = file('fixture'), digest = await describeFile(path);
+  const begun = await f.att().begin(jarvis, { id, name: 'report.txt', ...digest });
+  await uploadFile(path, begun, digest, { fetchImpl: f.r2.fetch, now: f.clock });
+  const result = await call('bridge_attachment_finalize', { id });
+  assert.equal(result.attachmentId, id.toLowerCase());
+  assert.equal(result.state, 'available');
+});
+
+test('package client matches both canonical IDs on attachment downloads', async () => {
+  const f = await fixture(), call = packageClient(friday, f.bridge, f.events, f.att());
+  const { attachmentId } = await f.uploaded();
+  const messageId = 'abcdef01-2345-4678-9abc-def012345678';
+  await f.bridge.sendMessage(jarvis, f.message({ id: messageId, attachmentIds: [attachmentId] }));
+  const result = await call('bridge_attachment_download', {
+    messageId: messageId.toUpperCase(), attachmentId: attachmentId.toUpperCase() });
+  assert.equal(result.messageId, messageId);
+  assert.equal(result.attachmentId, attachmentId);
+});
 
 // --- Configuration and signing -----------------------------------------------
 test('config: off unless the flag is exactly true; the parser requires a store ID and does not inspect SDK auth', () => {

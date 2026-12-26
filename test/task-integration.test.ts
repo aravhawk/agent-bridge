@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tools } from '@aravhawk/agent-bridge-contracts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { generateKeyPair, SignJWT } from 'jose';
@@ -137,6 +138,14 @@ async function fixture({ subscribe = true, capability = true, healthOnly = false
     command: (role: string, command: object, n: object = notice(), bearer?: string) => tool(role, 'bridge_task_command', { command, notice: n }, bearer),
   };
 }
+
+test('task notice timestamps accepted by the bridge also pass the package contract', async () => {
+  const f = await fixture(), command = f.create();
+  const notice = f.notice({ sentAt: '2026-10-24T01:00:00+01:00', expiresAt: '2026-10-24T02:00:00+01:00' });
+  const reply = await f.command('jarvis', command, notice);
+  assert.equal(content(reply)?.noticeMessageId, notice.messageId);
+  assert.deepEqual(tools.bridge_task_command[0].parse({ command, notice }), { command, notice });
+});
 
 test('task capability is default-off, absent from ordinary/health-only catalogs and rejects direct calls', async () => {
   assert.equal(new TaskIntegration().enabled, false);

@@ -85,3 +85,30 @@ test('a valid RPC ID cannot substitute an unrelated task notice', async () => {
   } });
   await assert.rejects(call('bridge_task_command', args), { code: 'response_mismatch' });
 });
+
+test('only a complete expired duplicate can report an unqueued send', () => {
+  const reply = tools.bridge_message_send[1], expired = { messageId, queued: false, duplicate: true, expired: true };
+  assert.equal(reply.safeParse({ ...expired, expired: undefined }).success, false);
+  assert.equal(reply.safeParse({ ...expired, duplicate: false }).success, false);
+  assert.equal(reply.safeParse({ ...expired, expired: false }).success, false);
+});
+
+test('message and task inputs require an explicit zone and at most millisecond precision', () => {
+  for (const sentAt of ['2026-10-19T00:00:00', '2026-10-19T00:00:00.1234Z', '2026-10-19T00:00:00.1234+02:00']) {
+    assert.equal(tools.bridge_message_send[0].shape.sentAt.safeParse(sentAt).success, false);
+    assert.equal(tools.bridge_task_command[0].safeParse({ ...args, notice: { ...args.notice, sentAt } }).success, false);
+  }
+});
+
+test('canonicalization still rejects different attachment and message IDs', async () => {
+  const attachmentId = 'abcdef01-2345-4678-9abc-def012345678';
+  const input = { messageId: messageId.toUpperCase(), attachmentId: attachmentId.toUpperCase() };
+  for (const wrong of [{ messageId: taskId }, { attachmentId: taskId }]) {
+    const call = createBridgeClient({ endpoint, instanceId, credential, transport: async request => {
+      const { id } = JSON.parse(await request.text());
+      return Response.json({ jsonrpc: '2.0', id, result: { structuredContent: { attachmentId, messageId, ...wrong,
+        state: 'available', size: 1, sha256: 'a'.repeat(64), download: { url: 'https://blob.example/file' } } } });
+    } });
+    await assert.rejects(call('bridge_attachment_download', input), { code: 'response_mismatch' });
+  }
+});

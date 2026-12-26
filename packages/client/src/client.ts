@@ -9,11 +9,12 @@ const matches: { [K in Tool]?: (input: Input<K>, output: Output<K>) => boolean }
     (!i.commandId || o.task.caller.command?.commandId === i.commandId),
   bridge_task_command: (i, o) => o.taskId === i.command.taskId && o.noticeMessageId === i.notice.messageId &&
     o.revision === ('expectedRevision' in i.command ? i.command.expectedRevision : 0) + 1,
-  bridge_message_send: (i, o) => i.id === o.messageId,
+  // Message sends and attachment operations return canonical lowercase UUIDs.
+  bridge_message_send: (i, o) => i.id.toLowerCase() === o.messageId,
   bridge_status: (i, o) => i.messageId === o.messageId,
-  bridge_attachment_begin: (i, o) => !i.id || i.id === o.attachmentId,
-  bridge_attachment_finalize: (i, o) => i.id === o.attachmentId,
-  bridge_attachment_download: (i, o) => i.attachmentId === o.attachmentId && i.messageId === o.messageId,
+  bridge_attachment_begin: (i, o) => !i.id || i.id.toLowerCase() === o.attachmentId,
+  bridge_attachment_finalize: (i, o) => i.id.toLowerCase() === o.attachmentId,
+  bridge_attachment_download: (i, o) => i.attachmentId.toLowerCase() === o.attachmentId && i.messageId.toLowerCase() === o.messageId,
 };
 
 export function createBridgeClient({ endpoint, instanceId, credential, transport }: ClientOptions) {

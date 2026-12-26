@@ -1,5 +1,6 @@
 import { slotSnapshot } from '../cloudflare/slots.ts';
 import test from 'node:test';
+import { packageClient } from './fixtures/package-client.ts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { generateKeyPair, SignJWT } from 'jose';
@@ -70,6 +71,37 @@ test('daily messages accept only a scoped opposite-role inbox with bounded text 
     { ...good, sentAt: new Date(start - 300001).toISOString() }, { ...good, sentAt: good.sentAt.slice(0, -1) }, { ...good, kind: 'execute' },
     { ...good, correlationId: randomUUID() }]) assert.throws(() => validateMessage(bad, jarvis, start));
   assert.throws(() => validateMessage(good, { ...jarvis, scopes: ['bridge:ack:jarvis'] }, start), /insufficient_scope/);
+});
+
+test('package client recognizes the canonical ID of a committed mixed-case send', async () => {
+  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const id = 'aBcDef01-2345-4678-9ABC-def012345678';
+  const input = { ...f.message(), id, route: 'inbox', kind: 'message' } as const;
+  const sent = await call('bridge_message_send', input);
+  assert.equal(sent.messageId, id.toLowerCase());
+  assert.equal(sent.duplicate, false);
+  assert.equal((await call('bridge_message_send', { ...input, id: sent.messageId })).duplicate, true);
+  assert.equal(Object.keys(f.store.snapshot().jobs).length, 1);
+});
+
+test('package client accepts the same offset timestamps as message admission', async () => {
+  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const input = { ...f.message(), route: 'inbox', kind: 'message', sentAt: '2026-10-18T19:00:00-05:00',
+    expiresAt: '2026-10-18T20:00:00-05:00', effectiveAt: '2026-10-19T02:00:00+02:00',
+    dueAt: '2026-10-19T02:30:00.123+02:00' } as const;
+  const expected = validateMessage(input, jarvis, f.clock()).envelope;
+  await call('bridge_message_send', input);
+  assert.deepEqual(f.store.snapshot().messages[input.id]!.envelope, expected);
+});
+
+test('package client reports an expired duplicate without scheduling a new delivery', async () => {
+  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const input = { ...f.message(), route: 'inbox', kind: 'message' } as const;
+  assert.equal((await call('bridge_message_send', input)).queued, true);
+  f.advance(CONTENT_RETENTION_MS);
+  assert.deepEqual(await call('bridge_message_send', input),
+    { messageId: input.id, queued: false, duplicate: true, expired: true });
+  assert.deepEqual(f.store.snapshot().jobs, {});
 });
 
 test('concurrent duplicate daily sends commit once and conflicting text never changes the saved body', async () => {

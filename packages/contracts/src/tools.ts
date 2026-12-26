@@ -6,6 +6,9 @@ const id = z.uuid(), empty = z.strictObject({}), message = z.strictObject({ mess
 const attachment = z.looseObject({ attachmentId: id, state: z.string(), size: z.int(), sha256: z.string() });
 const capability = z.looseObject({ url: z.string() });
 const batches = z.array(batch);
+// Admission accepts numeric offsets and up to millisecond precision. Stored envelopes use UTC.
+const messageTime = z.iso.datetime({ offset: true }).regex(/:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/);
+const lifetime = { sentAt: messageTime, expiresAt: messageTime };
 export const tools = {
   bridge_health: [empty, z.looseObject({ status: z.literal('ok'), authenticated: z.literal(true), instanceId: id,
     readiness: z.looseObject({ deliveryEnabled: z.boolean() }).optional(),
@@ -14,11 +17,15 @@ export const tools = {
   bridge_task_get: [z.strictObject({ taskId: id, commandId: id.optional() }), taskView],
   bridge_task_from_notice: [message.extend({ commandId: id.optional() }),
     z.object({ messageId: id, noticeRevision: z.int().positive(), task: taskView })],
-  bridge_task_command: [z.strictObject({ command: taskCommand, notice: message.extend({
-    sentAt: z.iso.datetime(), expiresAt: z.iso.datetime() }) }), taskOutput.extend({ noticeMessageId: id })],
+  bridge_task_command: [z.strictObject({ command: taskCommand, notice: message.extend(lifetime) }),
+    taskOutput.extend({ noticeMessageId: id })],
   bridge_message_send: [dailyEnvelope.omit({ correlationId: true }).extend({
+    ...lifetime, effectiveAt: messageTime.optional(), dueAt: messageTime.optional(),
     kind: z.enum(['message','status','handoff_request']), text: z.string().min(1).max(4096) }),
-    z.looseObject({ messageId: id, queued: z.literal(true), duplicate: z.boolean() })],
+    z.discriminatedUnion('queued', [
+      z.looseObject({ messageId: id, queued: z.literal(true), duplicate: z.boolean() }),
+      z.looseObject({ messageId: id, queued: z.literal(false), duplicate: z.literal(true), expired: z.literal(true) }),
+    ])],
   bridge_inbox_read: [empty, z.looseObject({ syncBatches: batches })],
   bridge_receipt_claim: [message, z.union([z.looseObject({ completed: z.literal(false), claimId: id,
     leaseUntil: z.iso.datetime(), syncBatchIds: z.array(id).optional() }), z.looseObject({ completed: z.literal(true) })])],
