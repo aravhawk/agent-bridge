@@ -170,28 +170,39 @@ export const BODY_READ_TIMEOUT_MS = 5000;
 // is cancelled at the deadline (408, retryable), before any storage access.
 export async function boundedBody(request: Request, limit = MAX_TICK_BODY_BYTES, timeoutMs = BODY_READ_TIMEOUT_MS): Promise<Buffer> {
   const declared = request.headers.get('content-length');
-  if (declared !== null && (!/^\d{1,10}$/.test(declared) || Number(declared) > limit)) reject('scheduler_body_too_large');
+  if (declared !== null && (!/^\d{1,10}$/.test(declared) || Number(declared) > limit)) {
+    request.body?.cancel().catch(() => {});
+    reject('scheduler_body_too_large');
+  }
   const reader = request.body?.getReader();
   if (!reader) return Buffer.alloc(0);
   const deadline = Date.now() + timeoutMs, chunks: Buffer[] = []; let size = 0;
+  // Cancellation settles a pending read as EOF even if the producer's
+  // cleanup never settles. Check why it ended before accepting the bytes.
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; cancel(); }, timeoutMs);
+  const { signal } = request;
+  signal.addEventListener('abort', cancel, { once: true });
   try {
+    signal.throwIfAborted();
     for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new BridgeError('scheduler_body_timeout', 408);
-      let timer: NodeJS.Timeout | undefined;
-      const read = reader.read();
-      read.catch(() => {});
-      const { done, value } = await Promise.race([read, new Promise<never>((_, fail) => {
-        timer = setTimeout(() => fail(new BridgeError('scheduler_body_timeout', 408)), remaining);
-      })]).finally(() => clearTimeout(timer));
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (timedOut || Date.now() >= deadline) throw new BridgeError('scheduler_body_timeout', 408);
       if (done) break;
       size += value.length;
       if (size > limit) reject('scheduler_body_too_large');
-      chunks.push(Buffer.from(value));
+      if (value.length) chunks.push(Buffer.from(value));
     }
   } catch (error) {
-    reader.cancel().catch(() => {});
+    cancel();
+    if (signal.aborted) throw new BridgeError('scheduler_body_aborted', 408);
     throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
   return Buffer.concat(chunks);
 }

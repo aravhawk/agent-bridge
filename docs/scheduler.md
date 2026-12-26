@@ -47,6 +47,7 @@ Responses:
 | `503 scheduler_not_configured` | Keys or destination missing, or withdrawn mid-request | retried (bounded) |
 | `503` with `status` `dispatch_pending`, `dispatch_unconfirmed`, `outbox_pending`, `attachment_cleanup_pending`, or `error` `flush_unavailable` | Work committed but not fully published or recorded | retried (bounded); the next tick also retries |
 | `408 scheduler_body_timeout` | The 1 KiB body did not arrive within 5 s (cancelled before storage) | retried (bounded) |
+| `408 scheduler_body_aborted` | The request was aborted while reading the body, before storage access | retried (bounded) |
 | `405` | Wrong method | retried as a failure; a schedule is always POST |
 
 ## Schedule and retries

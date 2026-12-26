@@ -385,8 +385,9 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
             tick = await verifyQStashTick({ config, signature: request.headers.get('upstash-signature'), body, now: clock(), diagnostic });
           } catch (error) {
             diagnostic.emit();
-            // A body that did not arrive in time is retryable; everything else is permanent.
-            if (error instanceof BridgeError && error.code === 'scheduler_body_timeout') return reply({ error: error.code }, 408);
+            // An interrupted or timed-out body is retryable.
+            if (error instanceof BridgeError && (error.code === 'scheduler_body_timeout' || error.code === 'scheduler_body_aborted'))
+              return reply({ error: error.code }, 408);
             return permanent(error instanceof BridgeError && error.status === 401 ? error.code : 'scheduler_signature_invalid');
           }
           // Rechecked after the awaits: the key that verified and the exact

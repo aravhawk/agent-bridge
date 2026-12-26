@@ -344,18 +344,80 @@ test('qstash replay cache: every accepted jti is representable, including reserv
   assert.deepEqual(await (await f.deliver({ signature })).json(), { status: 'duplicate_tick' });
 });
 
+test('qstash route: disconnect while awaiting EOF cancels the body before a signed tick can run', async () => {
+  const f = await fixture(), before = f.connects(), abort = new AbortController();
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(Buffer.from(QSTASH_TICK_BODY)); },
+    cancel() { cancelled = true; return new Promise<void>(() => {}); },
+  });
+  const request = new Request(DEST, { method: 'POST', duplex: 'half', body, signal: abort.signal,
+    headers: { 'upstash-signature': await sign({ at: start }) } });
+  const response = f.rt.cronHandler()(request);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  abort.abort();
+  const result = await response;
+  assert.equal(result.status, 408);
+  assert.deepEqual(await result.json(), { error: 'scheduler_body_aborted' });
+  assert.equal(result.headers.has('upstash-nonretryable-error'), false);
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
+  assert.equal(f.connects(), before);
+});
+
+test('qstash body read: a stream error racing a disconnect is still retryable', async () => {
+  const abort = new AbortController();
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) { c.error(Error('connection closed')); abort.abort(); },
+  });
+  const request = new Request(DEST, { method: 'POST', duplex: 'half', body, signal: abort.signal });
+  await assert.rejects(boundedBody(request), { code: 'scheduler_body_aborted', status: 408 });
+  assert.equal(body.locked, false);
+});
+
+test('qstash body read: declared and streamed oversize stop the producer and release the reader', async () => {
+  for (const declared of [true, false]) {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) { c.enqueue(new Uint8Array(MAX_TICK_BODY_BYTES + 1)); },
+      cancel() { cancelled = true; },
+    });
+    const request = new Request(DEST, { method: 'POST', duplex: 'half', body,
+      headers: declared ? { 'content-length': String(MAX_TICK_BODY_BYTES + 1) } : {} });
+    await assert.rejects(boundedBody(request), /scheduler_body_too_large/);
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  }
+});
+
+test('qstash body read: EOF after the deadline cannot win against a delayed timeout callback', async t => {
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const body = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(Buffer.from(QSTASH_TICK_BODY)); },
+    pull(c) { now += 1001; c.close(); },
+  }, { highWaterMark: 0 });
+  await assert.rejects(boundedBody(new Request(DEST, { method: 'POST', duplex: 'half', body }),
+    MAX_TICK_BODY_BYTES, 1000), /scheduler_body_timeout/);
+});
+
 test('qstash body read: bounded in total time; a stalled or slow-drip body is cancelled before storage (408, retryable)', async () => {
   let cancelled = false;
   const stalled = new Request(DEST, { method: 'POST', duplex: 'half', body: new ReadableStream({ pull() { return new Promise(() => {}); },
     cancel() { cancelled = true; } }) });
   await assert.rejects(boundedBody(stalled, MAX_TICK_BODY_BYTES, 50), (e: BridgeError) => e.code === 'scheduler_body_timeout' && e.status === 408);
   assert.equal(cancelled, true);
+  assert.equal(stalled.body!.locked, false);
   // Each chunk arrives quickly, but the total exceeds the deadline.
   const drip = new Request(DEST, { method: 'POST', duplex: 'half', body: new ReadableStream({
     async pull(c) { await new Promise(r => setTimeout(r, 20)); c.enqueue(new Uint8Array(1)); } }) });
   await assert.rejects(boundedBody(drip, MAX_TICK_BODY_BYTES, 100), /scheduler_body_timeout/);
   assert.deepEqual(await boundedBody(new Request(DEST, { method: 'POST', body: QSTASH_TICK_BODY }), MAX_TICK_BODY_BYTES, 1000),
     Buffer.from(QSTASH_TICK_BODY));
+
+  const valid = new Request(DEST, { method: 'POST', body: QSTASH_TICK_BODY });
+  await boundedBody(valid, MAX_TICK_BODY_BYTES, 1000);
+  assert.equal(valid.body!.locked, false);
 });
 
 test('qstash route: a failing outbox job is isolated (the ACK behind it is still offered) and the run is a 503', async () => {
