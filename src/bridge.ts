@@ -3,7 +3,7 @@ import { claimUncertain, held as needsReconciliation, holdClaim, reconciledCompl
 import { confirmed, settleOutbox, URGENT_RETRY_MS } from './outbox.ts';
 import { dailyMessage, validateMessage, retainMessages, reserveMessage, retainAtLeast, SYNC_HOLD_MS, MESSAGE_PROTOCOL, MESSAGE_TTL_MS, SYNC_MESSAGE_TTL_MS } from './messages.ts';
 import { randomUUID } from 'node:crypto';
-import { BridgeError, validateEnvelope, SCOPES } from './policy.ts';
+import { BridgeError, parseEnvelopeTime, validateEnvelope, SCOPES } from './policy.ts';
 import { appendDeliveryJobs, authorizeRecipient, hasDeliveryDestination, ownKeys, wakeCounts } from './events.ts';
 import { verifiedMessageAuthorization, messageAccessAllowed, subscriptionAccessAllowed, testEnvelopeAllowed } from './access.ts';
 import { diagnosticReadCandidate, diagnosticReadStatus, observeDiagnosticRead,
@@ -20,9 +20,11 @@ import type { FlushResult, SyncClassification, SyncItemDisposition } from './syn
 import type { BridgeState, CanaryReservation, DailyEnvelope, Envelope, FirstTransportOutcome, JobState, MessageAuthorization, Millis, PolicyIds, Principal,
   Role, Store, StoredMessage, SyncBatchOutcome } from './types.ts';
 
-/** Message tool input as read before validation: optional-chained reads only (any value is safe there). */
-type MessageInput = { readonly kind?: unknown; readonly id?: string | { toLowerCase?: () => string };
-  readonly sentAt?: unknown } | null | undefined;
+type MessageInput = { readonly kind?: unknown; readonly id?: unknown; readonly sentAt?: unknown } | null | undefined;
+function lookupId(input: unknown): string {
+  const id = (input as MessageInput)?.id;
+  return typeof id === 'string' ? id.toLowerCase() : '';
+}
 /** The recipient rollout: the enabled recipients, or the parsed BRIDGE_WAKE_SYNC_RECIPIENTS status. */
 export interface SyncConfiguration { valid: boolean; recipients: string[] }
 /** Present only for a wake/sync-enabled recipient. */
@@ -343,9 +345,8 @@ export class Bridge {
       // A replay of an already committed ID remains idempotent after downtime.
       // Only an exact canonical match skips the freshness rule; changed content
       // still conflicts, and a new stale ID is rejected.
-      // A probe kind implies a non-nullish input.
-      const saved = typeof (input as NonNullable<MessageInput>).id === 'string' && state.messages[((input as NonNullable<MessageInput>).id as string).toLowerCase()];
-      const { envelope, hash } = validateEnvelope(input, principal, saved ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : this.clock());
+      const saved = state.messages[lookupId(input)];
+      const { envelope, hash } = validateEnvelope(input, principal, saved ? parseEnvelopeTime((input as MessageInput)?.sentAt) : this.clock());
       if (this.probeMessageId && !testEnvelopeAllowed(envelope, this.probeMessageId, this.probeSender)) fail('contract_probe_only', 403);
       const authorization = saved ? undefined : verifiedMessageAuthorization(principal, envelope, this.clock(), this.deliveryUntil);
       // Exact retransmissions stay idempotent even at the limit or after the
@@ -363,11 +364,10 @@ export class Bridge {
     // callback and a failed DB commit without waking a recipient for absent data.
     const preparation = await this.store.transaction(state => {
       retainMessages(state, this.clock());
-      // A missing ID reads the key 'undefined', which never holds a message.
-      const id = (input as MessageInput)?.id?.toLowerCase?.() as string;
+      const id = lookupId(input);
       const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
       if (!prior && state.legacyUnresolved?.[id]) fail('message_id_conflict', 409);
-      const validated = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : this.clock());
+      const validated = validateMessage(input, principal, prior ? parseEnvelopeTime((input as MessageInput)?.sentAt) : this.clock());
       if (prior?.hash !== undefined && prior.hash !== validated.hash) fail('message_id_conflict', 409);
       if (this.canary) canaryEnvelope(validated.envelope, this.canary);
       if (!prior) {
@@ -400,10 +400,10 @@ export class Bridge {
     if (!this.dailyEnabled) fail('daily_messages_not_enabled', 503);
     if ((input as MessageInput)?.kind === 'ack') fail('use_receipt_complete_for_ack');
     const now = this.clock(); retainMessages(state, now);
-    const id = typeof (input as MessageInput)?.id === 'string' ? ((input as NonNullable<MessageInput>).id as string).toLowerCase() : '';
+    const id = lookupId(input);
     const prior = state.messages[id] || state.messageIds?.[id] || state.senderOutbox?.[id] || state.senderArchive?.[id];
     if (!prior && state.legacyUnresolved?.[id]) fail('message_id_conflict', 409);
-    const { envelope, hash } = validateMessage(input, principal, prior ? Date.parse((input as NonNullable<MessageInput>).sentAt as string) : now);
+    const { envelope, hash } = validateMessage(input, principal, prior ? parseEnvelopeTime((input as MessageInput)?.sentAt) : now);
     if (prior && prior.hash !== hash) fail('message_id_conflict', 409);
     if (this.canary) { canaryEnvelope(envelope, this.canary); reserveCanary(state, this.canary, principal, hash, !!prior, now); }
     if (prior) return state.messages[id]

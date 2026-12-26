@@ -42,6 +42,7 @@ test('offline inventory preserves source bytes, reports evidence and suppresses 
     assert.equal(report.receipts[0].ack, 'ack');
     assert.equal(report.tasks[0].proposedOwner, newOwner);
     assert.equal(report.tasks[1].proposedOwner, oldOwner);
+    assert.deepEqual(report.noticeLinks, [{ messageId: 'notice', taskId: 'open', owner: oldOwner }]);
     assert.equal(report.attachments[0].owner, oldOwner);
     assert.equal(report.subscriptions[0].status, 'unsubscribed');
     assert.equal(report.revocations[0].deniedAt, 12);
