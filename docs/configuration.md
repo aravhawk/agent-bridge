@@ -13,7 +13,7 @@ Read once when the function starts. An invalid value stops startup with a
 | Variable | Default | Meaning |
 |---|---|---|
 | `BRIDGE_PUBLIC_ORIGIN` | *(required)* | Public HTTPS origin, e.g. `https://bridge.example.com`. No path, port or trailing slash. Only this origin accepts MCP and resource-metadata requests; other aliases (such as a default `*.vercel.app` domain) serve public health only. |
-| `BRIDGE_PEERS` | *(required)* | Exactly two peers: `<id>:events,<id>:webhook`. IDs are lowercase letters, digits and inner hyphens (max 32). |
+| `BRIDGE_PEERS` | *(required)* | Exactly two peers: `<id>:events,<id>:webhook`. IDs are lowercase letters, digits and inner hyphens (max 32). The ID `constructor` is reserved. |
 | `BRIDGE_SERVICE_NAME` | `Agent Bridge` | Display label in `/`, `/health`, OAuth resource metadata and the armed canary text (1-64 printable ASCII characters). It does not rename MCP server identity, peers, routes, audiences, scopes, receiver IDs or protocol IDs. Read at startup; changing it requires a new deployment/function instance. |
 | `BRIDGE_MESSAGE_PROTOCOL` | `agent-inbox/1` | Protocol ID stored and advertised. `agent-inbox/1` and `jarvis-friday/1` are both accepted on input and normalized to this value. |
 | `BRIDGE_RECEIVER_ID` | `agent-inbox-bridge` | Receiver ID the webhook peer's attestation must match. |

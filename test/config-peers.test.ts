@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parsePeers, ConfigurationError } from '../src/config.ts';
 
+test('peer IDs cannot alias the inherited constructor of a per-peer state map', () => {
+  for (const peers of ['constructor:events,b:webhook', 'a:events,constructor:webhook']) {
+    assert.throws(() => parsePeers(peers), ConfigurationError, peers);
+  }
+});
+
 test('parsePeers rejects non-string, empty-entry and over-long peer IDs', () => {
   const max = 'a'.repeat(32), tooLong = 'a'.repeat(33);
   for (const value of [undefined, null, 42, ['a:events', 'b:webhook'], { a: 'events' }]) {

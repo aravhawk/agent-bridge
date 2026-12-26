@@ -84,6 +84,17 @@ async function fixture(options: { kernel?: Partial<TaskKernelOptions>; links?: T
 const fence = (claim: TaskOutput) => ({ attemptId: claim.attemptId, epoch: claim.epoch });
 const notice = () => ({ messageId: randomUUID() });
 
+test('a conflicting notice replay cannot revive an expired claim after clock rollback', async () => {
+  const f = await fixture(), actor = f.access('friday');
+  await f.service.apply(f.access('jarvis'), f.create(), notice());
+  const claim = f.update('claim', 'friday');
+  await f.service.apply(actor, claim, notice());
+  f.advance(60000);
+  await assert.rejects(f.service.apply(actor, claim, notice()), code('task_notice_conflict'));
+  f.advance(-1);
+  assert.equal((await f.kernel.get(actor, f.taskId)).phase, 'reconciliation_required');
+});
+
 test('rejected async adapters roll back without unhandled rejection or raw callback output', () => {
   const imports = ['tasks', 'task-notices', 'store'].map(name => new URL(`../src/${name}.ts`, import.meta.url).href);
   const child = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', `
