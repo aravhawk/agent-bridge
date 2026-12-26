@@ -381,6 +381,27 @@ test('prearmed native dispatcher survives an early callback/restart and queued c
   await assert.rejects(off.consume({ dispatchMessageId: m.id }, metadata), /queue_not_enabled/);
 });
 
+test('idle cleanup requeues when content expires during the cleanup commit', async () => {
+  const { createQueueAdapter } = await import('../src/queue.ts');
+  const f = await readyFixture(), m = f.message(), published: SendArgs[] = [];
+  await f.bridge.sendMessage(jarvis, m);
+  f.advance(CONTENT_RETENTION_MS - 1);
+  const adapter = createQueueAdapter({ maintenanceEnabled: true, clock: f.clock,
+    store: { async transaction(operation) {
+      const result = await f.store.transaction(operation);
+      f.advance(1);
+      return result;
+    } },
+    client: { async send(...args) { published.push(args); } }, worker: { async run() { assert.fail(); } } });
+  const metadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1 };
+  await adapter.consume({ cleanupMessageId: m.id }, metadata);
+  assert.ok(f.store.snapshot().messages[m.id]);
+  assert.deepEqual(published.map(([, , options]) => options.delaySeconds), [1]);
+  f.advance(1000);
+  await adapter.consume(published[0]![1], metadata);
+  assert.equal(f.store.snapshot().messages[m.id], undefined);
+});
+
 test('prearmed ACK dispatcher waits for atomic completion and ACK content shares the original retention deadline', async () => {
   const { createQueueAdapter } = await import('../src/queue.ts');
   const f = fixture(); await f.events.subscribe(jarvis, f.subscription);

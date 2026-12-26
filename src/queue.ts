@@ -108,14 +108,16 @@ export function createQueueAdapter({ client, policyIds, store, worker, enabled =
       const key = message && Object.keys(message).length === 1 ? Object.keys(message)[0] : null;
       // message[key] is a UUID string (checked) wherever it is used below.
       if (key === 'cleanupMessageId' && maintenanceEnabled && uuid.test(message[key] as string)) {
+        const id = message[key] as string;
         const next = await store.transaction(state => {
-          retainMessages(state, clock());
-          return state.messages[message[key] as string]?.retainUntil || state.messageIds?.[message[key] as string]?.until;
+          const now = clock();
+          retainMessages(state, now);
+          const deadline = state.messages[id]?.retainUntil ?? state.messageIds?.[id]?.until;
+          // A deadline crossed during commit still needs another cleanup pass.
+          return deadline !== undefined && deadline > now ? deadline : undefined;
         });
-        // Chain one delayed native cleanup for the remaining tombstone. No
-        // receiving assistant, clock daemon or interval participates.
-        if ((next as Millis) > clock()) await publish(message, `cleanup:${message[key]}:${next}`,
-          Math.max(1, Math.ceil(((next as Millis) - clock()) / 1000)));
+        if (next !== undefined) await publish(message, `cleanup:${id}:${next}`,
+          Math.max(1, Math.ceil((next - clock()) / 1000)));
         return;
       }
       gate();
