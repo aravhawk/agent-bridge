@@ -371,9 +371,16 @@ export function createAttachments({ store: db, clock = Date.now, policyIds, conf
     async finalize(principal: VerifiedPrincipal, params: unknown): Promise<AttachmentView> {
       ownKeys(params, ['id', 'etag'], ['id']);
       const id = typeof params.id === 'string' ? params.id.toLowerCase() : '';
-      if (!UUID_V4.test(id) || (params.etag !== undefined && (typeof params.etag !== 'string' || !OPAQUE_ETAG.test(params.etag)))) {
+      const { etag } = params;
+      if (!UUID_V4.test(id) || (etag !== undefined && (typeof etag !== 'string' || !OPAQUE_ETAG.test(etag)))) {
         fail('invalid_attachment');
       }
+      // A retry may see the winning finalize either before or after its own HEAD.
+      const alreadyAvailable = (r: AttachmentRecord): boolean => {
+        if (r.state !== 'available') return false;
+        if (etag !== undefined && etag !== r.etag) fail('attachment_upload_mismatch', 409);
+        return true;
+      };
       const pending = await tx(state => {
         const now = clock();
         caller(state, principal, policyIds, 'probe', now);
@@ -381,7 +388,7 @@ export function createAttachments({ store: db, clock = Date.now, policyIds, conf
         sameNamespace(r, namespace);
         if (r.policyId !== policyIds[r.from]) fail('attachment_authorization_inactive', 403);
         if (r.expiresAt <= now) fail('attachment_expired', 409);
-        if (r.state === 'available') return { available: snapshot(r), now };
+        if (alreadyAvailable(r)) return { available: snapshot(r), now };
         if (r.state !== 'reserved') fail('attachment_closed', 409);
         if (r.lease !== null && r.lease.until > now) fail('attachment_upload_busy', 409);
         if (r.issued.head >= MAX_HEAD_CALLS) fail('attachment_issue_budget_exhausted', 429);
@@ -398,10 +405,10 @@ export function createAttachments({ store: db, clock = Date.now, policyIds, conf
         if (mine) r.lease = null;
         const denied = authority(state, principal, r, at);
         if (denied) return denied;
-        if (r.state === 'available') return { record: snapshot(r), at };
+        if (alreadyAvailable(r)) return { record: snapshot(r), at };
         if (r.state !== 'reserved') return { error: 'attachment_closed', status: 409 };
         if (head.status === 200 && head.size === r.size && OPAQUE_ETAG.test(head.etag || '')) {
-          if (params.etag !== undefined && params.etag !== head.etag) return { error: 'attachment_upload_mismatch', status: 409 };
+          if (etag !== undefined && etag !== head.etag) return { error: 'attachment_upload_mismatch', status: 409 };
           Object.assign(r, { state: 'available', etag: head.etag, lease: null });
           return { record: snapshot(r), at };
         }
