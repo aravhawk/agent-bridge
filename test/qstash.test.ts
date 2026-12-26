@@ -412,8 +412,11 @@ test('qstash body read: bounded in total time; a stalled or slow-drip body is ca
   const drip = new Request(DEST, { method: 'POST', duplex: 'half', body: new ReadableStream({
     async pull(c) { await new Promise(r => setTimeout(r, 20)); c.enqueue(new Uint8Array(1)); } }) });
   await assert.rejects(boundedBody(drip, MAX_TICK_BODY_BYTES, 100), /scheduler_body_timeout/);
+  assert.deepEqual(await boundedBody(new Request(DEST, { method: 'POST', body: QSTASH_TICK_BODY }), MAX_TICK_BODY_BYTES, 1000),
+    Buffer.from(QSTASH_TICK_BODY));
+
   const valid = new Request(DEST, { method: 'POST', body: QSTASH_TICK_BODY });
-  assert.deepEqual(await boundedBody(valid, MAX_TICK_BODY_BYTES, 1000), Buffer.from(QSTASH_TICK_BODY));
+  await boundedBody(valid, MAX_TICK_BODY_BYTES, 1000);
   assert.equal(valid.body!.locked, false);
 });
 
