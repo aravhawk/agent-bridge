@@ -11,7 +11,7 @@ import { DeliveryWorker, reconcileOutbox } from '../src/worker.ts';
 import { createMcpHandler } from './fixtures/probe-mcp.ts';
 import { callbackUrl, validSecret, publicAddress, createPublicWebhookTransport, createProtector } from '../src/webhook.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
-import type { Principal, VerifiedPrincipal } from '../src/types.ts';
+import type { Principal, Transition, VerifiedPrincipal } from '../src/types.ts';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { StorePool } from '../src/store.ts';
 import type { SealedCallback } from '../src/types.ts';
@@ -191,6 +191,37 @@ test('expiry stops queued delivery, bounded attempts terminate repeated transien
   assert.equal(g.store.snapshot().jobs[q.jobIds[0]!]!.attempts, 3);
   assert.equal(g.store.snapshot().jobs[q.jobIds[0]!]!.state, 'dead');
 });
+test('waiting for the claim lock cannot spend a one-attempt lease before it starts', async () => {
+  const f = await fixture(), { jobIds: [id] } = await f.bridge.send(friday, probe());
+  let waiting = true;
+  const store = { transaction: <T>(op: Transition<T>) => f.store.transaction(state => {
+    if (waiting) { waiting = false; f.advance(1001); }
+    return op(state);
+  }) };
+  const worker = new DeliveryWorker({ ...f, store, enabled: true, leaseMs: 1000, maxAttempts: 1 });
+  assert.equal((await worker.run(id!)).transportAccepted, true);
+  assert.equal(f.store.snapshot().jobs[id!]!.attempts, 1);
+  assert.equal(f.calls.length, 2); // Verification and one delivery.
+});
+
+test('an expired worker cannot send after a delayed preflight commit and a successful reclaim', async () => {
+  const f = await fixture(), { jobIds: [id] } = await f.bridge.send(friday, probe());
+  const replacement = new DeliveryWorker({ ...f, enabled: true });
+  let transactions = 0;
+  const store = { async transaction<T>(op: Transition<T>) {
+    const result = await f.store.transaction(op);
+    if (++transactions === 2) {
+      f.advance(30001);
+      assert.equal((await replacement.run(id!)).transportAccepted, true);
+    }
+    return result;
+  } };
+  const stale = await new DeliveryWorker({ ...f, store, enabled: true }).run(id!);
+  assert.equal(stale.committed, false);
+  assert.equal(f.store.snapshot().jobs[id!]!.state, 'accepted');
+  assert.equal(f.calls.length, 2, 'verification and only the replacement delivery');
+});
+
 test('expired worker cannot overwrite accepted state after another worker reclaims its lease', async () => {
   const f = await fixture(); const queued = await f.bridge.send(friday, probe());
   let finish!: (value: { status: number; body?: string }) => void; let started!: () => void;

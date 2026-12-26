@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { slotSnapshot } from './slots.ts';
 import { BridgeError } from '../src/policy.ts';
+import { runTransition } from '../src/store.ts';
 import type { BridgeState, Store, Transition } from '../src/types.ts';
 import { commitDocument, expandOutbox, MAX_STATE_BYTES } from '../src/completion-capacity.ts';
 export { MAX_STATE_BYTES };
@@ -78,8 +79,7 @@ export class SQLiteStore implements Store {
       const row = this.row(); if (!row || row.mode !== 'active') return fail('storage_writer_frozen');
       const state = JSON.parse(row.document) as BridgeState;
       expandOutbox(state);
-      const output = operation(state);
-      if ((output as { then?: unknown } | null)?.then) return fail('async_storage_operation_forbidden');
+      const output = runTransition(operation, state);
       if (row.revision >= Number.MAX_SAFE_INTEGER) return fail('storage_revision_exhausted');
       validate(state);
       this.storage.sql.exec('UPDATE bridge_state SET document=?,revision=revision+1 WHERE id=1', commitDocument(state, row.document, mode));

@@ -2,7 +2,7 @@ import { BridgeError } from '../src/policy.ts';
 import { createPublicWebhookTransport } from '../src/webhook.ts';
 import { attachmentConfig, createBlobProvider, ATTACHMENT_KEY, HARD_MAX_BYTES } from '../src/blob.ts';
 import { QUEUE_TOPIC, QUEUE_REGION } from '../src/release.ts';
-import { authorized, bounded, errorResponse } from './protocol.ts';
+import { authorized, bounded, errorResponse, queueAcknowledged } from './protocol.ts';
 import type { RuntimeQueueClient } from '../src/runtime.ts';
 import type { BlobProvider, ValidAttachmentConfig } from '../src/blob.ts';
 import type { Env } from '../src/config.ts';
@@ -65,18 +65,45 @@ export function remoteEffects(endpoint: string, key: string, fetcher: Fetcher = 
   const url = new URL(endpoint);
   if (url.protocol !== 'https:' || url.pathname !== '/api/bridge-effects' || url.search || url.hash || url.username || url.password ||
       !/^[a-f0-9]{64}$/.test(key)) throw new BridgeError('backend_effect_configuration_required', 503);
-  async function call<T>(operation: string, args: unknown[]): Promise<T> {
+  async function request(operation: string, args: unknown[]): Promise<Response> {
     const req = new Request(url.href, { method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
       body: JSON.stringify({ operation, args }), signal: AbortSignal.timeout(15000), redirect: 'manual' });
-    const response = await fetcher(req);
-    if (!response.ok) throw new BridgeError('backend_effect_unavailable', 503);
-    const text = await bounded(response);
-    return JSON.parse(text) as T; // Authenticated closed adapter; core validates provider results again.
-
+    return fetcher(req);
   }
+  async function call<T>(operation: string, args: unknown[]): Promise<T> {
+    const response = await request(operation, args);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new BridgeError('backend_effect_unavailable', 503);
+    }
+    return JSON.parse(await bounded(response)) as T;
+  }
+  const transport: WebhookTransport = async (...args) => {
+    // Preserve the local transport's retry classification across the effects
+    // boundary. The worker still owns one-shot and reconciliation fences.
+    let response: Response, reply: unknown;
+    try {
+      response = await request('webhook.post', args);
+      reply = JSON.parse(await bounded(response));
+    } catch { throw new BridgeError('callback_transport_failed', 503); }
+    if (!response.ok) {
+      const code = (reply as { error?: unknown } | null)?.error;
+      if (code === 'callback_timeout' || code === 'callback_transport_failed' || code === 'callback_dns_failed')
+        throw new BridgeError(code, 503);
+      if (response.status === 502 || response.status === 504 || code === 'backend_unavailable')
+        throw new BridgeError('callback_transport_failed', 503);
+      throw new BridgeError('backend_effect_unavailable', 503);
+    }
+    const result = reply as { status?: unknown; body?: unknown } | null;
+    if (!integer(result?.status, 100, 599) || typeof result?.body !== 'string')
+      throw new BridgeError('callback_transport_failed', 503);
+    return { status: result.status, body: result.body };
+  };
   return {
-    queue: { send: (...args: Parameters<RuntimeQueueClient['send']>) => call('queue.send', args) } satisfies RuntimeQueueClient,
-    transport: ((...args) => call('webhook.post', args)) satisfies WebhookTransport,
+    queue: { async send(...args: Parameters<RuntimeQueueClient['send']>) {
+      if (!await queueAcknowledged(await request('queue.send', args))) throw new BridgeError('backend_effect_unavailable', 503);
+    } } satisfies RuntimeQueueClient,
+    transport,
     blob: (config: ValidAttachmentConfig): BlobProvider => ({ namespace: config.namespace, kind: 'vercel-blob',
       presignUpload: input => call('blob.presignUpload', [input]), presignGet: input => call('blob.presignGet', [input]),
       head: input => call('blob.head', [input]), delete: async () => { throw new BridgeError('attachment_retention_not_approved', 503); } }),

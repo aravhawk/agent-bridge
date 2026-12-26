@@ -10,7 +10,10 @@ export function authorized(request: Request, key: unknown): boolean {
 }
 export async function bounded(request: Pick<Request, 'body' | 'headers'>, limit = MAX_COMMAND_BYTES): Promise<string> {
   const length = request.headers.get('content-length');
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) throw new BridgeError('backend_request_too_large', 413);
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) {
+    void request.body?.cancel().catch(() => {});
+    throw new BridgeError('backend_request_too_large', 413);
+  }
   const reader = request.body?.getReader(); if (!reader) return '';
   const chunks: Uint8Array[] = []; let size = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -24,8 +27,18 @@ export async function bounded(request: Pick<Request, 'body' | 'headers'>, limit 
     }
     return Buffer.concat(chunks).toString('utf8');
   } catch (error) { void reader.cancel().catch(() => {}); throw error; }
-  finally { clearTimeout(timer); }
+  finally { clearTimeout(timer); reader.releaseLock(); }
 
+}
+// Both queue hops return { ok: true } only after completing their work.
+// An incomplete reply must leave the previous delivery eligible for retry.
+export async function queueAcknowledged(response: Response): Promise<boolean> {
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    return false;
+  }
+  try { return JSON.parse(await bounded(response, 1024))?.ok === true; }
+  catch { return false; }
 }
 export function errorResponse(error: unknown): Response {
   // Do not forward SDK errors, stack traces, tokens, URLs or SQL text.
