@@ -9,6 +9,7 @@ import { VERIFIED_AUTHORIZATION, SCOPES, BridgeError } from '../src/policy.ts';
 import { DeliveryWorker } from '../src/worker.ts';
 import { createWebhookSender } from '../src/webhook-sender.ts';
 import { createQueueAdapter, TOPIC } from '../src/queue.ts';
+import { createEffectHandler, remoteEffects } from '../cloudflare/effects.ts';
 import type { DeliveryWorkerOptions } from '../src/worker.ts';
 import type { QueueClient, QueueMetadata, QueuePayload } from '../src/queue.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
@@ -139,6 +140,35 @@ test('Jarvis callback timeout evidence survives restart, while pre-transport sto
   assert.equal(saved!.state, 'dead'); assert.equal(saved!.transportAttempts, 1);
   assert.deepEqual(saved!.firstTransportOutcome, job!.firstTransportOutcome);
   assert.equal(saved!.attempts, 2); assert.equal(calls, 1);
+});
+
+test('remote callback failures retain retry semantics for ACKs and the execution fence for direct work', async () => {
+  for (const code of ['callback_timeout', 'callback_transport_failed', 'callback_dns_failed', 'callback_response_too_large']) {
+    const f = fixture(); await f.subscribe();
+    const m = f.message(); await f.bridge.sendMessage(f.jarvis, m);
+    const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+    const ack = await f.complete(m.id, claim.claimId);
+    const id = f.store.snapshot().messages[ack.ackMessageId!]!.jobIds[0]!;
+    const direct = await f.bridge.sendMessage(f.friday, { ...f.message(), from: 'friday', to: 'jarvis' });
+    const key = '3'.repeat(64), ids: string[] = [];
+    const handler = createEffectHandler({ key, env: {}, queue: { send: async () => {} },
+      transport: async (_url, request) => {
+        ids.push(request.headers['webhook-id']!);
+        if (ids.length <= 2) throw new BridgeError(code, 503);
+        return { status: 202, body: '' };
+      } });
+    const { transport } = remoteEffects('https://effects.example.test/api/bridge-effects', key, handler);
+    const worker = new DeliveryWorker({ store: f.store, protector: f.protector, clock: f.clock, enabled: true,
+      policyId: policyIds.jarvis, messagePolicyIds: policyIds, transport });
+    const retry = code !== 'callback_response_too_large';
+    assert.equal(!!(await worker.run(id)).retryAt, retry, code);
+    assert.equal((await worker.run(direct.jobIds[0]!)).retryAt, null);
+    f.advance(1000);
+    assert.equal((await worker.run(direct.jobIds[0]!)).attempted, false);
+    assert.equal((await worker.run(id)).transportAccepted === true, retry);
+    assert.equal(ids.length, retry ? 3 : 2);
+    if (retry) assert.equal(ids[0], ids[2]);
+  }
 });
 
 test('an accepted ACK can expire before hosted handling without retransmission or renewed receipt authority', async () => {

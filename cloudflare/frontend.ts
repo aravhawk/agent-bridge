@@ -1,5 +1,5 @@
 import { BridgeError } from '../src/policy.ts';
-import type { Fetcher } from './protocol.ts';
+import { queueAcknowledged, type Fetcher } from './protocol.ts';
 import type { QueueMetadata, QueuePayload } from '../src/queue.ts';
 /** Constructor-only prototype. api/* remain on Postgres until an approved cutover. */
 export function createCloudflareFrontend({ endpoint, key, fetcher = request => fetch(request) }: { endpoint: string; key: string; fetcher?: Fetcher }) {
@@ -29,7 +29,7 @@ export function createCloudflareFrontend({ endpoint, key, fetcher = request => f
       const r = await fetcher(new Request(endpoint + '/queue', { method: 'POST', headers: h, redirect: 'manual', signal: AbortSignal.timeout(55000),
         body: JSON.stringify({ payload, metadata: { ...metadata,
           createdAt: metadata.createdAt?.getTime?.(), expiresAt: metadata.expiresAt?.getTime?.() } }) }));
-      if (!r.ok) {
+      if (!await queueAcknowledged(r)) {
         const header = r.headers.get('retry-after');
         const seconds = header && /^\d{1,3}$/.test(header) ? Number(header) : 60;
         throw new BridgeError('backend_queue_retry', 503, {

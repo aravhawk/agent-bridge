@@ -94,8 +94,8 @@ export class DeliveryWorker {
   // assistant listen/inbox check, or live queue registration in this module.
   async run(jobId: string): Promise<RunResult> {
     if (!this.enabled) throw new BridgeError('delivery_not_enabled', 503);
-    const now = this.clock();
     const claimed = await this.store.transaction(state => {
+      const now = this.clock();
       const job = state.jobs[jobId];
       if (!job || ['accepted', 'dead'].includes(job.state) || job.dueAt > now ||
           (job.state === 'leased' && (job.leaseUntil as Millis) > now) || this.outOfScope(state, job)) return null;
@@ -171,6 +171,9 @@ export class DeliveryWorker {
           }
           return { subscription: activeSub, resourceDenials: state.resourceDenials, message };
         });
+        // The preflight commit itself may have stalled past the lease. A
+        // replacement worker can already have dispatched this job.
+        if (this.clock() >= job.leaseUntil!) return { attempted: true, committed: false, transportAccepted: false, status, retryAt: null };
         if (!current) code = subscription ? 'subscription_inactive' : 'message_authorization_inactive';
         else {
           if (this.clock() >= this.deliveryUntil || !this.messageAllowed(current, current.message, this.clock())) {

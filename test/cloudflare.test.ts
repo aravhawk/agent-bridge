@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createFakeBlob } from './fixtures/fake-blob.ts';
-import { createBlobProvider } from '../src/blob.ts';
+import { attachmentConfig, createBlobProvider } from '../src/blob.ts';
 import type { BlobSdk } from '../src/blob.ts';
 import type { BeginResult, DownloadResult } from '../src/attachments.ts';
 import type { TaskToolOutput } from './types.ts';
@@ -16,7 +16,7 @@ import { createAccessVerifier, authorizationPolicyId } from '../src/policy.ts';
 import { resourceFor } from '../src/resource.ts';
 import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
 import { routeStateRequest } from '../cloudflare/vercel.ts';
-import { createEffectHandler } from '../cloudflare/effects.ts';
+import { createEffectHandler, remoteEffects } from '../cloudflare/effects.ts';
 import { QSTASH_TICK_BODY } from '../src/qstash.ts';
 import { TOPIC } from '../src/queue.ts';
 import type { RpcResponse, ToolCallResult } from './types.ts';
@@ -115,6 +115,73 @@ test('Cloudflare transfer: frozen source cannot resume; checksum/key/target/revi
 });
 
 const gatewayKey = '1'.repeat(64), migrationKey = '2'.repeat(64), effectKey = '3'.repeat(64);
+test('queue consumer requires a complete positive Worker acknowledgement before releasing the delivery', async () => {
+  const consume = (response: Response) => createCloudflareFrontend({ endpoint: 'https://worker.example.test',
+    key: gatewayKey, fetcher: async () => response }).consume({ dispatchMessageId: randomUUID() }, { deliveryCount: 1 });
+  for (const body of ['{"ok":tru', '{"ok":false}', '{}', '', 'x'.repeat(2048)]) {
+    await assert.rejects(consume(new Response(body)), { code: 'backend_queue_retry' });
+  }
+  const stream = new ReadableStream({ start(controller) {
+    for (const part of ['{"ok":', 'true}']) controller.enqueue(Buffer.from(part));
+    controller.close();
+  } });
+  await consume(new Response(stream));
+  assert.equal(stream.locked, false);
+});
+
+test('queue retry releases the rejected response stream and preserves the Worker delay', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }),
+    { status: 503, headers: { 'retry-after': '17' } });
+  const frontend = createCloudflareFrontend({ endpoint: 'https://worker.example.test', key: gatewayKey, fetcher: async () => response });
+  await assert.rejects(frontend.consume({ dispatchMessageId: randomUUID() }, { deliveryCount: 1 }),
+    { code: 'backend_queue_retry', details: { retryAfterSeconds: 17 } });
+  assert.equal(cancelled, true);
+});
+
+test('a declared oversized queue reply is cancelled without waiting for the stream', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }),
+    { headers: { 'content-length': '2048' } });
+  const frontend = createCloudflareFrontend({ endpoint: 'https://worker.example.test', key: gatewayKey, fetcher: async () => response });
+  await assert.rejects(frontend.consume({ dispatchMessageId: randomUUID() }, { deliveryCount: 1 }), { code: 'backend_queue_retry' });
+  assert.equal(cancelled, true);
+});
+
+test('failed Blob effects cancel the unread response even when cancellation rejects', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; throw Error('fixture disconnect'); } }),
+    { status: 503 });
+  const remote = remoteEffects('https://effects.example.test/api/bridge-effects', effectKey, async () => response);
+  const config = attachmentConfig(environment);
+  assert.ok(config.valid);
+  await assert.rejects(remote.blob(config).head('att/' + randomUUID()), { code: 'backend_effect_unavailable' });
+  assert.equal(cancelled, true);
+});
+
+test('queue publication requires a positive effects acknowledgement before handoff', async () => {
+  const publish = (response: Response) => remoteEffects('https://effects.example.test/api/bridge-effects',
+    effectKey, async () => response).queue.send(TOPIC, { dispatchMessageId: randomUUID() },
+    { region: 'iad1', delaySeconds: 60, retentionSeconds: 3600, idempotencyKey: 'fixture' });
+  for (const body of ['{"ok":false}', 'null', '{}', '{"ok":tr']) {
+    await assert.rejects(publish(new Response(body)), { code: 'backend_effect_unavailable' });
+  }
+  await publish(Response.json({ ok: true }));
+});
+
+test('lost and truncated effects replies report a transient callback failure without exposing the reply', async () => {
+  for (const fetcher of [
+    async () => { throw Error('fixture disconnect'); },
+    async () => new Response('{"status":20'),
+    async () => Response.json({ status: '202', body: '' }),
+    async () => Response.json({ error: 'fixture upstream failure' }, { status: 502 }),
+  ]) {
+    const remote = remoteEffects('https://effects.example.test/api/bridge-effects', effectKey, fetcher);
+    await assert.rejects(remote.transport('https://callback.example.test', { body: '{}', headers: {} }),
+      { code: 'callback_transport_failed', message: 'callback_transport_failed' });
+  }
+});
+
 const storageKey = randomBytes(32);
 // Public metadata shared by the synthetic signer, verifier and Worker configuration.
 const issuer = 'https://identity.jarvis-friday-bridge.aravhawk.com';

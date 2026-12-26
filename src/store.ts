@@ -6,6 +6,16 @@ import type { PoolClient } from 'pg';
 
 export const emptyState = (): BridgeState => ({ version: 1, messages: {}, subscriptions: {}, jobs: {}, receipts: {} });
 const clone = <T>(value: T): T => structuredClone(value);
+export function runTransition<T>(operation: Transition<T>, state: BridgeState): T {
+  const result = operation(state);
+  if ((result as { then?: unknown } | null | undefined)?.then) {
+    // Reject immediately, but observe an already-started async function's
+    // eventual failure. Never invoke an arbitrary thenable in the transaction.
+    if (result instanceof Promise) void result.catch(() => {});
+    throw new BridgeError('async_storage_operation_forbidden', 503);
+  }
+  return result;
+}
 // The durable row is the bridge's own JSON document; this is its load-time
 // shape check (each module validates its own section before use).
 function checkState(state: Partial<BridgeState> | null | undefined): asserts state is BridgeState {
@@ -26,10 +36,8 @@ export class MemoryStore implements Store {
     await previous;
     try {
       const next = clone(this.state);
-      const result = operation(next);
-      // A transition must be synchronous; a thenable result is refused.
-      if ((result as { then?: unknown } | null | undefined)?.then) throw new BridgeError('async_storage_operation_forbidden', 503);
-      this.state = next; return clone(result);
+      const result = clone(runTransition(operation, next));
+      this.state = next; return result;
     } finally { release(); }
   }
   snapshot(): BridgeState { return clone(this.state); }
@@ -50,7 +58,7 @@ export class PostgresStore implements Store {
     this.pool = pool;
   }
   async transaction<T>(operation: Transition<T>, mode?: 'maintenance'): Promise<T> {
-    let db: StoreClient | undefined;
+    let db: StoreClient | undefined, discard: true | undefined;
     try {
       db = await this.pool.connect();
       await db.query('BEGIN');
@@ -59,16 +67,15 @@ export class PostgresStore implements Store {
       const state = result.rows[0]?.document; checkState(state);
       const previous = JSON.stringify(state);
       expandOutbox(state);
-      const output = operation(state);
-      if ((output as { then?: unknown } | null | undefined)?.then) throw new BridgeError('async_storage_operation_forbidden', 503);
+      const output = runTransition(operation, state);
       const serialized = commitDocument(state, previous, mode);
       await db.query(`UPDATE ${STATE_TABLE} SET document=$1, revision=revision+1 WHERE id=1`, [serialized]);
       await db.query('COMMIT');
       return output;
     } catch (error) {
-      await db?.query('ROLLBACK').catch(() => {});
+      try { await db?.query('ROLLBACK'); } catch { discard = true; }
       if (error instanceof BridgeError) throw error;
       throw new BridgeError('storage_unavailable', 503);
-    } finally { db?.release(); }
+    } finally { db?.release(discard); }
   }
 }

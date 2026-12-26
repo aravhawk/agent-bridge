@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { BridgeError } from '../src/policy.ts';
 import { STATE_TABLE } from '../src/release.ts';
 import { serialize, checkTransfer, makeTransfer } from './sqlite-store.ts';
-import type { StorePool, StoreClient } from '../src/store.ts';
+import { runTransition, type StorePool, type StoreClient } from '../src/store.ts';
 import type { BridgeState, Store, Transition } from '../src/types.ts';
 import type { Transfer } from './sqlite-store.ts';
 /** Prepared fencing adapter. NOT wired into production. Apply authority-schema.sql explicitly first. */
@@ -12,6 +12,7 @@ export class FencedPostgresStore implements Store {
   readonly pool: StorePool; readonly identity: string; readonly keyId: string;
   private async locked<T>(operation: (db: StoreClient, row: {document:BridgeState;revision:string}, authority:{mode:string;epoch:string;handoff:string|null;export_target:string|null;import_checksum:string|null})=>Promise<T>):Promise<T> {
     const db=await this.pool.connect();
+    let discard: true | undefined;
     try {
       await db.query('BEGIN');await db.query("SET LOCAL lock_timeout = '5s'");
       // Match legacy PostgresStore: document lock first, authority second.
@@ -20,7 +21,10 @@ export class FencedPostgresStore implements Store {
       const authority=a.rows[0];if(!authority || authority.identity!==this.identity || authority.key_id!==this.keyId) throw new BridgeError('migration_identity_invalid',503);
       if(!row || !Number.isSafeInteger(Number(row.revision))) throw new BridgeError('storage_version_mismatch',503);
       const result=await operation(db,row,authority);await db.query('COMMIT');return result;
-    } catch(e){await db.query('ROLLBACK').catch(()=>{});throw e instanceof BridgeError?e:new BridgeError('storage_unavailable',503);}finally{db.release();}
+    } catch(e) {
+      try { await db.query('ROLLBACK'); } catch { discard = true; }
+      throw e instanceof BridgeError ? e : new BridgeError('storage_unavailable',503);
+    } finally { db.release(discard); }
   }
   status() { return this.locked(async(_db,row,a)=>({mode:a.mode,revision:Number(row.revision),epoch:a.epoch,keyId:this.keyId,handoff:a.handoff})); }
   inspect(revision:number) { return this.locked(async(_db,row,a)=>{
@@ -37,7 +41,7 @@ export class FencedPostgresStore implements Store {
       if(a.mode!=='active')throw new BridgeError('storage_writer_frozen',503);
       const previous=serialize(row.document);
       expandOutbox(row.document);
-      const result=operation(row.document);if((result as {then?:unknown}|null)?.then)throw new BridgeError('async_storage_operation_forbidden',503);
+      const result=runTransition(operation,row.document);
       if(Number(row.revision)>=Number.MAX_SAFE_INTEGER)throw new BridgeError('storage_revision_exhausted',503);
       await db.query(`UPDATE ${STATE_TABLE} SET document=$1,revision=revision+1 WHERE id=1`,[commitDocument(row.document,previous,mode)]);return result;
     });
