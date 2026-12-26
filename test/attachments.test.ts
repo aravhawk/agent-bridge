@@ -1142,6 +1142,20 @@ test('concurrent resume: discardPartial during a transfer never corrupts what th
 });
 
 // --- Complete partials: local finalization (crash after the last byte) ----------
+test('cancellation during snapshot verification keeps the complete partial unpublished', async t => {
+  const f = await fixture(), { grant } = await sentAttachment(f, Buffer.from('verified'));
+  const dest = path.join(tmp(), 'out'), first = await grant(), stop = new AbortController();
+  const stat = fs.lstat;
+  t.mock.method(fs, 'lstat', async (file: string) => {
+    const info = await stat(file);
+    if (file.endsWith('.verify')) stop.abort();
+    return info;
+  });
+  await assert.rejects(downloadFile(first, dest, { now: f.clock, fetchImpl: f.r2.fetch, signal: stop.signal }), /transfer_aborted/);
+  assert.equal(existsSync(dest), false);
+  assert.equal(await resumeOffset(dest, first), first.size);
+});
+
 test('complete partial (repro): stopped after the last byte, it finalizes locally with a fresh whole-object grant, no request', async () => {
   const { f, a, dir, dest, data, resume } = await seededResume();
   // The final bytes are persisted, then the process stops before publishing (here: aborted).
