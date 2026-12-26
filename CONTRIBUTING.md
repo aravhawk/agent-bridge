@@ -1,29 +1,38 @@
 # Contributing
 
-Thanks for your interest. This is a deliberately small, security-sensitive
-service, so changes favor explicit checks and tests over features.
+This is a deliberately small, security-sensitive service, so changes favor
+explicit checks and tests over features. Everyone taking part follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
+You need Node.js 26.15.1 or newer within major 26, pnpm 11.29.0 (see
+`engines` and `packageManager` in `package.json`) and Python 3.
+
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run typecheck             # strict TypeScript (tests and fixtures included)
+pnpm run typecheck             # strict TypeScript, tests and fixtures included
+pnpm run typecheck:cloudflare  # the Cloudflare Worker sources
+pnpm run build:cloudflare      # bundle the Worker locally (deploys nothing)
 pnpm run compile:check         # clean emit to dist/ and load the emitted entry points
-pnpm test                      # all tests are offline: no network, credentials or database
-pnpm audit
+pnpm test                      # offline: no network, credentials or database
+pnpm audit --audit-level moderate
 python3 scripts/audit_repo.py  # secret/identifier audit of the index and Git history
 ```
 
-Node.js 26.15.1 or newer within major 26 and pnpm 11.29.0 are required (see
-`engines` and `packageManager` in `package.json`). Dependency overrides and
-install-script policy live in `pnpm-workspace.yaml`; commit `pnpm-lock.yaml`
-changes with any dependency change. The source is TypeScript that Node 26 runs directly (type
-stripping, so only erasable syntax: no enums, namespaces or parameter
-properties) and Vercel compiles at deploy time; there is no build step to
-run before deploying. Vercel does not type-check, so `pnpm run typecheck` (also
-run in CI) is the gate: keep `strict` and the other compiler checks on, and
-do not add `any`, `@ts-ignore` or `@ts-expect-error`. If you have
-[Gitleaks](https://github.com/gitleaks/gitleaks), also run `gitleaks git .`.
+These are the checks CI runs. CI also runs a Worker rollback qualification
+against earlier commits (see `.github/workflows/ci.yml`); those tests are
+skipped locally unless the baseline directories are set.
+
+- The source is TypeScript that Node 26 runs directly by stripping types, so
+  use only erasable syntax: no enums, namespaces or parameter properties.
+- Vercel compiles at deploy time without type checking, so `pnpm run typecheck`
+  is the gate. Keep `strict` and the other compiler checks on, and do not add
+  `any`, `@ts-ignore` or `@ts-expect-error`.
+- Dependency overrides and the install-script policy live in
+  `pnpm-workspace.yaml`. Commit `pnpm-lock.yaml` with any dependency change.
+- If you have [Gitleaks](https://github.com/gitleaks/gitleaks), also run
+  `gitleaks git .`.
 
 ## Pull requests
 
@@ -40,16 +49,13 @@ do not add `any`, `@ts-ignore` or `@ts-expect-error`. If you have
   `test/generic-deployment.test.ts` in a child process, because deployment
   identity is read once at startup.
 - Keep dependencies minimal and pinned to exact versions.
-- The CodeQL workflow is skipped while the repository is private (code
-  scanning there requires GitHub Advanced Security) and runs automatically
-  once it is public.
 - Do not commit `.env` files, reports, transcripts or message history; see
   `.gitignore`.
 
 ## Reporting security issues
 
-See [SECURITY.md](SECURITY.md). Please do not file public issues for
-vulnerabilities.
+Do not open a public issue or pull request for a vulnerability. Follow
+[SECURITY.md](SECURITY.md).
 
 ## License
 

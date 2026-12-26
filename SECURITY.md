@@ -2,11 +2,11 @@
 
 ## Reporting a vulnerability
 
-Please **do not open a public issue** for security problems. If GitHub's
-[private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
-is enabled, use "Report a vulnerability" on the repository's **Security**
-tab. Otherwise, contact the repository owner privately; do not post
-vulnerability details in public issues.
+**Never report a security vulnerability in a public GitHub issue or a public
+pull request.** Report it privately, either way:
+
+- [GitHub private vulnerability reporting](https://github.com/aravhawk/agent-bridge/security/advisories/new)
+- Email [security@aravjain.dev](mailto:security@aravjain.dev)
 
 Include the affected version or commit, a description of the impact and steps
 to reproduce. Never include real tokens, secrets, database URLs or message
