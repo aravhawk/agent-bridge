@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -45,6 +45,9 @@ test('packaging fixture stays temporary and preserves any prepared release artif
   try {
     assert.notEqual(run([]).status, 0);
     assert.notEqual(run(['--issuer', 'https://issuer.example/path', ...client]).status, 0);
+    assert.equal(run(['--origin', 'https://bridge example.com', '--issuer', ISSUER, ...client]).status, 2);
+    for (const issuer of ['https://127.0.0.1', 'https://auth.localhost', 'https://idp.internal', 'https://login.local'])
+      assert.equal(run(['--issuer', issuer, ...client]).status, 2, issuer);
     assert.notEqual(run(['--issuer', 'https://old.clerk.accounts.dev', '--require-issuer-under-origin', ...client]).status, 0);
     assert.notEqual(run(['--issuer', ISSUER, '--peer', 'jarvis', '--counterpart', 'jarvis', ...client]).status, 0);
     assert.equal(existsSync(output), false);
@@ -65,4 +68,19 @@ test('packaging fixture stays temporary and preserves any prepared release artif
   }
   assert.equal(existsSync(temporary), false);
   assert.equal(fingerprint(), before, 'tests must never create or overwrite the default release ZIP');
+});
+
+test('a failed plugin rebuild preserves the complete previous ZIP', () => {
+  const cwd = tempDir('agent-inbox-rebuild-'), output = join(cwd, 'release.zip');
+  const root = new URL('..', import.meta.url), script = 'scripts/package_plugin.py';
+  const args = [script, '--origin', ORIGIN, '--issuer', ISSUER, '--client-id', 'FIXTURE_PUBLIC_CLIENT', '--output', output];
+  execFileSync('python3', args, { cwd: root });
+  const before = readFileSync(output);
+  // An incomplete source tree fails on the last archive member.
+  cpSync(new URL(script, root), join(cwd, script));
+  cpSync(new URL('plugin', root), join(cwd, 'plugin'), { recursive: true });
+  const failed = spawnSync('python3', args, { cwd });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr.toString(), /FileNotFoundError: .*LICENSE/);
+  assert.ok(readFileSync(output).equals(before), 'failed packaging replaced the previous release');
 });
