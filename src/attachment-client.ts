@@ -57,7 +57,7 @@ export interface PartialPaths { data: string; meta: string }
 /** A bounded provider JSON response. */
 interface ProviderResult {
   ok: boolean; status: number; code: string | null;
-  body: { pathname?: unknown; etag?: string; key?: string; uploadId?: string; error?: { code?: unknown } } | null;
+  body: { pathname?: unknown; etag?: unknown; key?: unknown; uploadId?: unknown; error?: { code?: unknown } } | null;
 }
 export interface MultipartPlan {
   size: number; sha256: string; partSize: number; parts: FileDigest[]; source: { path: string } & FileIdentity;
@@ -79,6 +79,7 @@ export class AttachmentClientError extends Error {
 // Explicitly typed so a bare fail(...) statement narrows control flow.
 const fail: (code: string) => never = code => { throw new AttachmentClientError(code); };
 const SHA256 = /^[a-f0-9]{64}$/;
+const validEtag = (value: unknown): value is string => typeof value === 'string' && OPAQUE_ETAG.test(value);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const UUID_V4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const RANGE = /^bytes=(0|[1-9][0-9]{0,9})-(0|[1-9][0-9]{0,9})$/;
@@ -276,12 +277,12 @@ export async function uploadFile(filePath: string, begun: UploadBegun | null | u
       body, duplex: 'half' }, signal);
     const out = await providerJson(response, signal);
     if (!out.ok) fail(out.status >= 400 && out.status < 500 ? 'upload_rejected' : 'upload_outcome_unknown');
-    // ok implies a parsed body.
-    if (out.body!.pathname !== key || !OPAQUE_ETAG.test(out.body!.etag || '')) fail('upload_outcome_unknown');
+    const etag = out.body?.etag;
+    if (out.body?.pathname !== key || !validEtag(etag)) fail('upload_outcome_unknown');
     const after = await handle.stat({ bigint: true }).catch(() => null), current = await fs.lstat(filePath, { bigint: true }).catch(() => null);
     if (sent !== expected.size || !after || !current || !sameIdentity(identity(info), identity(after)) ||
         !sameIdentity(identity(info), identity(current)) || sha256.digest('hex') !== expected.sha256) fail('file_changed_while_reading');
-    return { status: out.status, etag: out.body!.etag as string };
+    return { status: out.status, etag };
   } finally {
     await body?.cancel().catch(() => {});
     await handle.close().catch(() => {});
@@ -312,8 +313,13 @@ export function partialPaths(destinationPath: string, attachmentId: string | und
   return { data: path.join(dir, `.${base}.${attachmentId}.part`), meta: path.join(dir, `.${base}.${attachmentId}.part.json`) };
 }
 const missing = (error: unknown): boolean => (error as { code?: unknown } | null | undefined)?.code === 'ENOENT';
+async function checkDestination(destinationPath: string): Promise<void> {
+  const existing = await fs.lstat(destinationPath).catch(error => {
+    if (!missing(error)) fail('transfer_failed');
+  });
+  if (existing) fail('destination_exists');
+}
 const BINDING: (keyof PartialBinding)[] = ['v', 'attachmentId', 'messageId', 'size', 'sha256', 'etag'];
-const ETAG = OPAQUE_ETAG;
 async function readBinding(file: string): Promise<PartialBinding | null> {
   let handle: FileHandle;
   try { handle = await fs.open(file, fsc.O_RDONLY | fsc.O_NOFOLLOW); } catch (error) { if (missing(error)) return null; fail('partial_mismatch'); }
@@ -368,8 +374,8 @@ function checkDownloadGrant(download: DownloadGrant | null | undefined) {
   const grant = download?.download;
   if (grant?.method !== 'GET' || !grant.headers || typeof grant.headers !== 'object') fail('invalid_grant');
   const etag = grant.headers['if-match'];
-  if (!ETAG.test(etag || '')) fail('invalid_grant');
-  const expect = expectation(download, etag as string); // Matched the ETag pattern above.
+  if (!validEtag(etag)) fail('invalid_grant');
+  const expect = expectation(download, etag);
   const url = checkGet(grant.url, keyOf(expect.attachmentId));
   let start = 0, end = expect.size - 1, ranged = false;
   if (grant.headers.range !== undefined) {
@@ -379,7 +385,7 @@ function checkDownloadGrant(download: DownloadGrant | null | undefined) {
     if (start > end || end >= expect.size || grant.range?.start !== start || grant.range?.end !== end) fail('invalid_grant');
   } else if (grant.range !== undefined) fail('invalid_grant');
   // Both checked above (ETag pattern; Range pattern when ranged).
-  exactHeaders(grant.headers, { 'if-match': etag as string, ...(ranged ? { range: grant.headers.range as string } : {}) });
+  exactHeaders(grant.headers, { 'if-match': etag, ...(ranged ? { range: grant.headers.range as string } : {}) });
   return { url, expect, start, end, ranged };
 }
 // Publication never trusts the shared partial file or a hash of the incoming
@@ -449,7 +455,7 @@ export async function downloadFile(download: DownloadGrant | null | undefined, d
   const grant = download!.download!; // checkDownloadGrant accepted it.
   checkExpiry(grant.expiresAt, now);
   const paths = partialPaths(destinationPath, expect.attachmentId);
-  if (await fs.lstat(destinationPath).then(() => true, () => false)) fail('destination_exists');
+  await checkDestination(destinationPath);
   const signal = deadline(options);
   const current = await partialState(paths, expect);
   const finished = current.exists && current.offset === expect.size;
@@ -537,7 +543,7 @@ export async function consumeAttachment(request: AttachmentRequest, destinationP
   options: ConsumerOptions = {}): Promise<ConsumerResult> {
   const { chunkBytes = 16 * MIB, maxBytes = 500000000, timeoutMs = 45000, now = Date.now } = options;
   // Validate before filesystem access or authenticated grant acquisition.
-  expectation(request);
+  const expected = expectation(request);
   if (!validSize(maxBytes) || request.size > maxBytes) fail('consumer_size_limit');
   if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 16 * MIB || chunkBytes > 64 * MIB) fail('invalid_chunk_size');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 55000) fail('invalid_timeout');
@@ -545,7 +551,12 @@ export async function consumeAttachment(request: AttachmentRequest, destinationP
   const signal = deadline({ signal: options.signal, timeoutMs });
   try {
     if (signal.aborted) fail(abortCode(signal));
-    const offset = await bounded(() => resumeOffset(destinationPath, request), signal);
+    // A retry after publication must not spend another grant. downloadFile
+    // checks again after acquisition and link() still prevents replacement.
+    const paths = partialPaths(destinationPath, request.attachmentId);
+    const [{ offset }] = await bounded(() => Promise.all([
+      partialState(paths, expected), checkDestination(destinationPath),
+    ]), signal);
     if (signal.aborted) fail(abortCode(signal));
     const end = Math.min(offset + chunkBytes, request.size) - 1;
     const ranged = offset < request.size && (offset > 0 || end < request.size - 1);
@@ -621,6 +632,7 @@ export const MAX_PARTS = Math.ceil(MAX_ATTACHMENT_BYTES / PART_SIZES[0]!);
 export const MAX_PART_CONCURRENCY = 4, MAX_PART_ATTEMPTS = 5, MAX_SESSIONS = 3, MAX_COMPLETES = 3;
 const PHASES = ['new', 'creating', 'creation_unknown', 'open', 'completing', 'complete_unknown', 'completed'];
 const OPAQUE = /^[\x21-\x7e]{1,1024}$/;
+const validSessionId = (value: unknown): value is string => typeof value === 'string' && OPAQUE.test(value);
 const MAX_CHECKPOINT_BYTES = 64 * 1024;
 // Explicit refusals (the request was rejected before any session or object
 // was created); anything else is an unknown outcome.
@@ -670,15 +682,15 @@ function validCheckpoint(cp: MultipartCheckpoint): MultipartCheckpoint {
       !PHASES.includes(cp.phase) || !count(cp.creates) || !count(cp.completes) || !count(cp.abandoned) ||
       cp.creates > MAX_SESSIONS || cp.completes > MAX_COMPLETES ||
       !(cp.session === null || (obj(cp.session) && Object.keys(cp.session).sort().join() === 'key,uploadId' &&
-        OPAQUE.test(cp.session.key || '') && OPAQUE.test(cp.session.uploadId || ''))) ||
+        validSessionId(cp.session.key) && validSessionId(cp.session.uploadId))) ||
       ['open', 'completing', 'complete_unknown', 'completed'].includes(cp.phase) !== (cp.session !== null) ||
-      !(cp.result === null || (obj(cp.result) && Object.keys(cp.result).join() === 'etag' && OPAQUE_ETAG.test(cp.result.etag || ''))) ||
+      !(cp.result === null || (obj(cp.result) && Object.keys(cp.result).join() === 'etag' && validEtag(cp.result.etag))) ||
       (cp.phase === 'completed') !== (cp.result !== null) || !obj(cp.source) ||
       Object.keys(cp.source).sort().join() !== 'dev,ino,mtimeNs,path,size' || typeof cp.source.path !== 'string' ||
       !path.isAbsolute(cp.source.path) || cp.source.size !== String(cp.size) ||
       !['dev', 'ino', 'mtimeNs'].every(k => /^[0-9]{1,30}$/.test(cp.source[k as keyof FileIdentity])) ||
       !cp.parts.every(p => obj(p) && Object.keys(p).sort().join() === 'attempts,etag,sha256' && SHA256.test(p.sha256 || '') &&
-        (p.etag === null || OPAQUE_ETAG.test(p.etag)) && count(p.attempts) && p.attempts <= MAX_PART_ATTEMPTS)) fail('checkpoint_invalid');
+        (p.etag === null || validEtag(p.etag)) && count(p.attempts) && p.attempts <= MAX_PART_ATTEMPTS)) fail('checkpoint_invalid');
   return cp;
 }
 async function readCheckpoint(checkpointPath: string): Promise<MultipartCheckpoint> {
@@ -812,9 +824,9 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
     }, 'new');
     let out: ProviderResult;
     try { out = await call('create', {}); } catch { await update(c => { c.phase = 'creation_unknown'; }, 'creating'); fail('session_creation_unknown'); }
-    // ok implies a parsed body; both IDs were checked.
-    if (out.ok && OPAQUE.test(out.body!.key || '') && OPAQUE.test(out.body!.uploadId || '')) {
-      cp = await update(c => { c.session = { key: out.body!.key as string, uploadId: out.body!.uploadId as string }; c.phase = 'open'; }, 'creating');
+    const { key: sessionKey, uploadId } = out.body ?? {};
+    if (out.ok && validSessionId(sessionKey) && validSessionId(uploadId)) {
+      cp = await update(c => { c.session = { key: sessionKey, uploadId }; c.phase = 'open'; }, 'creating');
     } else if (refused(out)) {
       await update(c => { c.phase = 'new'; }, 'creating'); fail('upload_rejected');
     } else {
@@ -850,13 +862,14 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
         } catch (error) { if (await changed()) fail('source_changed'); throw error; }
         // A provider error may come before the whole body was read: that is a
         // failed attempt (or a refusal), unless the source itself changed.
-        if (!out.ok || !OPAQUE_ETAG.test(out.body?.etag || '')) {
+        const etag = out.body?.etag;
+        if (!out.ok || !validEtag(etag)) {
           if (await changed()) fail('source_changed');
           fail(refused(out) ? 'upload_rejected' : 'part_outcome_unknown');
         }
         // Accepted: the bytes sent must be exactly the planned part.
         if (sent !== size || sha.digest('hex') !== cp.parts[n - 1]!.sha256 || await changed()) fail('source_changed');
-        return out.body!.etag as string; // Checked above.
+        return etag;
       } finally { await handle.close().catch(() => {}); }
     };
     const worker = async () => {
@@ -907,9 +920,10 @@ async function runMultipart(checkpointPath: string, begun: UploadBegun | null | 
       out = await call('complete', { 'content-type': 'application/json', 'x-mpu-upload-id': cp.session!.uploadId,
         'x-mpu-key': encodeURIComponent(cp.session!.key) }, { body: JSON.stringify(parts) });
     } catch { await update(c => { c.phase = 'complete_unknown'; }, 'completing'); fail('completion_unknown'); }
-    if (out.ok && out.body!.pathname === key && OPAQUE_ETAG.test(out.body!.etag || '')) {
-      await update(c => { c.phase = 'completed'; c.result = { etag: out.body!.etag as string }; }, 'completing');
-      return { complete: true, etag: out.body!.etag as string };
+    const etag = out.body?.etag;
+    if (out.ok && out.body?.pathname === key && validEtag(etag)) {
+      await update(c => { c.phase = 'completed'; c.result = { etag }; }, 'completing');
+      return { complete: true, etag };
     }
     await update(c => { c.phase = 'complete_unknown'; }, 'completing');
     // The session is gone: an earlier, lost completion may have succeeded.
