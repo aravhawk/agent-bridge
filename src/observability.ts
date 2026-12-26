@@ -19,7 +19,7 @@ const time = (value: unknown): value is number => Number.isSafeInteger(value) &&
 const relations = new Set(['new', 'same', 'later', 'earlier', 'unknown']);
 const skipObservation = Symbol('no matching observation');
 const codes = new Set(['ok', 'invalid_params', 'events_not_enabled', 'authorization_lease_required',
-  'access_revoked', 'subscription_inactive', 'stale_authorization', 'subscription_expired',
+  'access_revoked', 'subscription_inactive', 'stale_authorization', 'subscription_expired', 'subscription_changed',
   'callback_endpoint_error', 'storage_configuration_required', 'storage_unavailable',
   'storage_version_mismatch', 'bridge_store_capacity_reached', 'message_not_found',
   'contract_probe_only', 'bridge_unavailable']);

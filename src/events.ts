@@ -140,10 +140,11 @@ export class NativeEvents {
       return requestedUntil;
     };
     const fingerprint = digest(secret);
-    const cached = await this.store!.transaction(s => {
-      const existing = s.subscriptions[id];
-      deadline(s, existing, this.clock());
-      return (existing?.verifiedUntil as Millis) > now && existing!.fingerprint === fingerprint && existing!.active;
+    const { previousFingerprint, cached } = await this.store!.transaction(s => {
+      const existing = s.subscriptions[id], at = this.clock();
+      deadline(s, existing, at);
+      return { previousFingerprint: existing?.fingerprint,
+        cached: existing?.fingerprint === fingerprint && (existing.verifiedUntil ?? 0) > at };
     });
     if (!cached) {
       const challenge = randomBytes(32).toString('base64url');
@@ -170,6 +171,10 @@ export class NativeEvents {
       const savedAt = this.clock();
       const old = s.subscriptions[id];
       const until = deadline(s, old, savedAt);
+      // Another request can rotate the secret while verification is in flight.
+      if (old?.fingerprint !== previousFingerprint && old?.fingerprint !== fingerprint) fail('subscription_changed', 409);
+      const verifiedUntil = cached ? old?.verifiedUntil : savedAt + 300000;
+      if (verifiedUntil === undefined || verifiedUntil <= savedAt) fail('subscription_changed', 409);
       let previous: { secret: string; until: Millis }[] = [];
       if (old?.fingerprint !== fingerprint && old?.sealed) {
         const prior = this.protector!.open(old.sealed, id) as SealedCallback;
@@ -180,7 +185,7 @@ export class NativeEvents {
       s.subscriptions[id] = { id, owner: principal.principalKey, recipient: EVENTS_PEER, name: EVENT_NAME,
         arguments: { recipient: EVENTS_PEER }, active: true, status: 'active', expiresAt: until, authorization, sealed, fingerprint,
         ...(old?.renewalObservations ? { renewalObservations: old.renewalObservations } : {}),
-        verifiedUntil: savedAt + 300000, firstSubscribedAt: old?.firstSubscribedAt || savedAt,
+        verifiedUntil, firstSubscribedAt: old?.firstSubscribedAt || savedAt,
         lastSubscribedAt: savedAt, renewalCount: (old?.renewalCount || 0) + (old ? 1 : 0) };
       return until;
     });
