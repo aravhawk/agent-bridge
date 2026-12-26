@@ -414,6 +414,9 @@ async function publishVerified(file: FileHandle, paths: PartialPaths, expect: Pa
     await out.sync(); await out.close();
     const info = await fs.lstat(snapshot);
     if (!info.isFile() || info.size !== expect.size) fail('sha256_mismatch');
+    // Cancellation can arrive during sync, close or stat. Once link starts,
+    // its result determines whether the destination was published.
+    if (signal.aborted) fail(abortCode(signal));
     // link() fails if the destination now exists: never clobber, even on a race.
     try { await fs.link(snapshot, destinationPath); linked = true; } catch (error) { fail((error as { code?: unknown } | null | undefined)?.code === 'EEXIST' ? 'destination_exists' : 'publish_failed'); }
   } finally {
