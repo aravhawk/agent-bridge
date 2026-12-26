@@ -86,6 +86,35 @@ test('draft maxAgeMs is accepted and ignored for null cursor/no-replay without c
   assert.deepEqual(f.store.snapshot().jobs, {});
 });
 
+test('cached renewals do not postpone the next callback challenge', async () => {
+  const f = fixture(), principal = f.who(f.clock() + 600000);
+  await f.events.subscribe(principal, f.params);
+  f.advance(299999);
+  await f.events.subscribe(principal, f.params);
+  assert.equal(f.calls.length, 1);
+  f.advance(1);
+  await f.events.subscribe(principal, f.params);
+  assert.equal(f.calls.length, 2);
+});
+
+test('a delayed renewal cannot undo a secret rotation committed during its challenge', async () => {
+  const f = fixture(), principal = f.who(f.clock() + 600000);
+  const { id } = await f.events.subscribe(principal, f.params);
+  f.advance(300000);
+  const rotated = { ...f.params, delivery: { ...f.params.delivery, secret: 'whsec_' + Buffer.alloc(32, 8).toString('base64') } };
+  const verify = f.events.transport!;
+  f.events.transport = async (url, request) => {
+    await f.create().subscribe(principal, rotated);
+    return verify(url, request);
+  };
+  await assert.rejects(f.events.subscribe(principal, f.params), code('subscription_changed'));
+  const saved = f.store.snapshot().subscriptions[id]!;
+  assert.equal(saved.renewalCount, 1);
+  assert.equal(saved.renewalObservations!.at(-1)!.code, 'subscription_changed');
+  const callback = f.events.protector!.open(saved.sealed!, id) as { secret: string };
+  assert.equal(callback.secret, rotated.delivery.secret);
+});
+
 test('secret rotation preserves identity; changed callback or owner is a different protocol identity', async () => {
   const f = fixture(), principal = f.who(f.clock() + 60000);
   const a = await f.events.subscribe(principal, f.params);
