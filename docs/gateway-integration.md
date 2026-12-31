@@ -18,6 +18,7 @@ const health = await call('bridge_health', {});
 const task = await call('bridge_task_get', { taskId, commandId });
 ```
 
+Each request is a Streamable HTTP POST with the `Accept` and `MCP-Protocol-Version` headers already set.
 Supply a trusted HTTPS URL and instance UUID. The credential provider receives the exact
 serialized RPC body and returns a bearer value. The transport must honor redirect rejection.
 Health checks the returned instance. Other calls include expectedInstanceId for the handler
