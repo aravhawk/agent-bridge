@@ -162,6 +162,7 @@ never in a public issue or pull request.
 | [Attachments](docs/attachments.md) | Private file transfer |
 | [Task data](docs/task-kernel.md), [task runtime](docs/task-activation.md) | Task coordination |
 | [Packages and gateways](docs/gateway-integration.md) | Client and contract packages, service authentication |
+| [Embedding](docs/embedding.md) | Run the Bridge inside another server application, pin a Git revision |
 | [Cloudflare backend](docs/cloudflare-migration.md) | Moving state off Postgres |
 | [Identity migration](docs/identity-migration.md) | Changing the owner identity offline |
 

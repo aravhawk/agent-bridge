@@ -20,7 +20,7 @@ walk(root);
 const specifier = /(?:from\s*|import\s*\()['"]\.{1,2}\/[^'"]*\.ts['"]/;
 const leftover = files.filter(file => specifier.test(readFileSync(file, 'utf8')));
 if (leftover.length) throw new Error('emitted JavaScript still imports .ts files: ' + leftover.join(', '));
-for (const entry of ['api/index.js', 'api/queue.js', 'api/cron.js', 'src/runtime.js', 'src/attachment-client.js']) {
+for (const entry of ['api/index.js', 'api/queue.js', 'api/cron.js', 'src/runtime.js', 'src/embed.js', 'src/attachment-client.js']) {
   const loaded: Record<string, unknown> = await import(pathToFileURL(path.join(root, entry)).href);
   if (!Object.keys(loaded).length) throw new Error('emitted entry point has no exports: ' + entry);
 }

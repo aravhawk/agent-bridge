@@ -57,5 +57,13 @@ jobs:
           sh scripts/rollback/build.sh "$RUNNER_TEMP/recovery" "$BRIDGE_FALLBACK_DIR"
           export BRIDGE_MAIN_DIR="$RUNNER_TEMP/main-reference" BRIDGE_RECOVERY_DIR="$RUNNER_TEMP/recovery"
           BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" node --test test/worker-rollback.test.ts test/worker-recovery-identity.test.ts
+      # Real PostgreSQL 17 and workerd: fencing, both handoff directions, late
+      # callbacks and the embedded entry, for this Worker and the live one.
+      - name: PostgreSQL writer qualification
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+          scripts/qualify-postgres.sh /usr/lib/postgresql/17/bin
+          BRIDGE_BASELINE_DIR="$RUNNER_TEMP/baseline" scripts/qualify-postgres.sh /usr/lib/postgresql/17/bin
       - run: pnpm audit --audit-level moderate
       - run: python3 scripts/audit_repo.py

@@ -80,9 +80,10 @@ Vercel reads these settings at deployment:
 | Setting | Behavior |
 | --- | --- |
 | `BRIDGE_STATE_BACKEND` | Unset or `postgres` uses the existing database; `paused` stops API, cron and queue operations; `cloudflare` routes all three to the selected Worker. Unknown values fail closed. |
+| `BRIDGE_POSTGRES_IDENTITY` | Optional writer identity recorded in `bridge_authority`. When set, Postgres transitions are fenced and require `BRIDGE_STATE_BACKEND=postgres` in production. |
 | `BRIDGE_CLOUDFLARE_ORIGIN` | Exact HTTPS origin of the selected Worker, without a path or trailing slash. |
 | `BRIDGE_CLOUDFLARE_GATEWAY_KEY` | Same secret as Worker `GATEWAY_KEY`. |
-| `BRIDGE_CLOUDFLARE_EFFECT_KEY` | Same secret as Worker `EFFECT_KEY`. The Vercel effects route returns 404 until the Cloudflare backend is selected. |
+| `BRIDGE_CLOUDFLARE_EFFECT_KEY` | Same secret as Worker `EFFECT_KEY`. The Vercel effects route returns 404 until the Cloudflare backend is selected. A fenced Postgres writer accepts only queue items that a frozen Worker hands over. |
 
 The API and cron forward the original request under the gateway key. The queue
 consumer remains behind the official Vercel SDK and sends one authenticated
@@ -114,6 +115,23 @@ For reverse transfer use `rollback`. Each mutating command also requires the
 observed source revision as its final argument and checks that the public
 origin responds with `bridge_migration_paused`. It does not promote or resume
 the Vercel deployment.
+
+`cutover` and `rollback` also require the paused runtime to prove that it holds the
+recorded identity, storage key, epoch and revision. The proof is a digest over a fresh
+nonce, so neither the key nor its fingerprint crosses the health endpoint. When the
+storage key exists only in Vercel, leave `subscriptionKey` empty and the helper uses the
+fingerprint the source authority recorded.
+
+`baseline <private-config> <document-sha256> <schema.table>` stages a previously reviewed
+snapshot into an empty database in the exported mode. It refuses an existing Bridge table
+and any change since that snapshot other than scheduler replay records.
+
+A frozen Worker stores late queue callbacks before acknowledging them, then hands them to
+the active Postgres writer with a stable idempotency key. In the other direction, a fenced
+Postgres deployment forwards a callback to the Worker only on a definite writer fence.
+
+Run `scripts/qualify-postgres.sh <postgresql-17-bin>` to qualify both directions against
+a disposable local PostgreSQL and workerd.
 
 ## Single-writer cutover rehearsal and runbook
 

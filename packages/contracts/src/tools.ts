@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { batch, dailyEnvelope, envelope } from './messages.js';
-import { taskCommand, taskOutput, taskView } from './tasks.js';
+import { batch, dailyEnvelope, envelope } from './messages.ts';
+import { taskCommand, taskOutput, taskView } from './tasks.ts';
 
 const id = z.uuid(), empty = z.strictObject({}), message = z.strictObject({ messageId: id });
 const attachment = z.looseObject({ attachmentId: id, state: z.string(), size: z.int(), sha256: z.string() });
@@ -54,4 +54,9 @@ export const rpcResponse = z.union([
   z.object({ jsonrpc: z.literal('2.0'), id, error: z.object({ message: z.string() }), result: z.never().optional() }),
   z.object({ jsonrpc: z.literal('2.0'), id, error: z.never().optional(),
     result: z.object({ isError: z.boolean().optional(), structuredContent: z.looseObject({}) }) }),
+]);
+/** Replies to native methods carry their result directly, without a tool envelope. */
+export const methodResponse = z.union([
+  z.object({ jsonrpc: z.literal('2.0'), id, error: z.object({ message: z.string() }), result: z.never().optional() }),
+  z.object({ jsonrpc: z.literal('2.0'), id, error: z.never().optional(), result: z.looseObject({}) }),
 ]);
