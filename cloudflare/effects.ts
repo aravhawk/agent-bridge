@@ -61,6 +61,24 @@ export function createEffectHandler({ key, queue, env, transport = createPublicW
     } catch (error) { return errorResponse(error); }
   };
 }
+// A frozen Worker keeps each late queue callback until the active PostgreSQL
+// writer accepts it. Admit that handover and nothing else: the Worker's stable
+// key keeps a repeated attempt from publishing the same callback twice.
+export function createHandoverHandler({ key, queue, env }: { key: string; queue: RuntimeQueueClient; env: Env }) {
+  const handler = createEffectHandler({ key, queue, env });
+  const denied = (status: number) => new Response(null, { status });
+  return async (request: Request): Promise<Response> => {
+    if (request.method !== 'POST' || !authorized(request, key)) return denied(401);
+    let body: { operation?: unknown; args?: unknown[] } | null;
+    try { body = JSON.parse(await bounded(request, 4096)); } catch { return denied(400); }
+    const options = body?.args?.[2] as Record<string, unknown> | undefined;
+    if (body?.operation !== 'queue.move' || typeof options?.idempotencyKey !== 'string' ||
+        !/^forward:[a-f0-9]{64}$/.test(options.idempotencyKey) ||
+        options.delaySeconds !== 1 || options.retentionSeconds !== 3601) return denied(403);
+    return handler(new Request(request.url, { method: 'POST', headers: request.headers,
+      body: JSON.stringify({ ...body, operation: 'queue.send' }) }));
+  };
+}
 export function remoteEffects(endpoint: string, key: string, fetcher: Fetcher = request => fetch(request)) {
   const url = new URL(endpoint);
   if (url.protocol !== 'https:' || url.pathname !== '/api/bridge-effects' || url.search || url.hash || url.username || url.password ||

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { SignJWT, generateKeyPair } from 'jose';
-import { createEmbeddedBridge, metadataFor, resourceFor, runtimeDatabaseUrl, PUBLIC_ORIGIN } from '../src/embed.ts';
+import { createEmbeddedBridge, metadataFor, resourceFor, runtimeDatabaseUrl, HANDOVER_PATH, PUBLIC_ORIGIN, QUEUE_REGION, QUEUE_TOPIC } from '../src/embed.ts';
 import { keyIdentity } from '../cloudflare/sqlite-store.ts';
 import { EVENTS_PEER as role, PEER_IDS } from '../src/config.ts';
 import { SCOPES } from '../src/policy.ts';
@@ -84,6 +84,28 @@ test('the scheduler route stays authenticated and closed without a configured tr
   assert.equal(stats.connects, 0);
   const ok = await mount(pool).fetch(new Request(url, { headers: { authorization: 'Bearer ' + secret } }));
   assert.deepEqual(await ok.json(), { status: 'skipped', reason: 'delivery_not_enabled' });
+});
+
+test('a frozen Worker hands stored callbacks over once per key, and nothing else', async () => {
+  const effectKey = randomBytes(32).toString('hex'), sent: unknown[][] = [];
+  const queueClient = { async send(...args: unknown[]) { sent.push(args); } };
+  const embedded = (overrides = {}) => createEmbeddedBridge({ env: { ...env, ...overrides }, pool: database().pool, identity,
+    keyResolver: pair.publicKey, queueClient });
+  const payload = { cleanupMessageId: randomUUID() };
+  const options = { region: QUEUE_REGION, delaySeconds: 1, retentionSeconds: 3601, idempotencyKey: 'forward:' + randomBytes(32).toString('hex') };
+  const request = (operation = 'queue.move', bearer = effectKey, opts = options) => new Request(PUBLIC_ORIGIN + HANDOVER_PATH, {
+    method: 'POST', headers: { authorization: 'Bearer ' + bearer }, body: JSON.stringify({ operation, args: [QUEUE_TOPIC, payload, opts] }) });
+  assert.equal((await embedded().fetch(request())).status, 404);
+  assert.equal((await embedded({ BRIDGE_CLOUDFLARE_EFFECT_KEY: 'short' }).fetch(request())).status, 404);
+  const bridge = embedded({ BRIDGE_CLOUDFLARE_EFFECT_KEY: effectKey });
+  assert.equal((await bridge.fetch(request('queue.move', randomBytes(32).toString('hex')))).status, 401);
+  for (const operation of ['queue.send', 'webhook.post', 'blob.head'])
+    assert.equal((await bridge.fetch(request(operation))).status, 403);
+  assert.equal((await bridge.fetch(request('queue.move', effectKey, { ...options, idempotencyKey: 'other' }))).status, 403);
+  assert.equal(sent.length, 0);
+  const accepted = await bridge.fetch(request());
+  assert.deepEqual(await accepted.json(), { ok: true });
+  assert.deepEqual(sent, [[QUEUE_TOPIC, payload, options]]);
 });
 
 test('database URLs require verified TLS and no unreviewed parameters', () => {

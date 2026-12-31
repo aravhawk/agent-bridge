@@ -4,6 +4,8 @@
 // everything the Bridge must enforce: the fenced writer, OAuth verification,
 // scheduler and queue authentication, and the exact public resource paths.
 // Nothing here is reachable until the host routes a request to it.
+import { QueueClient } from '@vercel/queue';
+import { createHandoverHandler } from '../cloudflare/effects.ts';
 import { runtimeDatabaseUrl, FencedPostgresStore } from '../cloudflare/postgres-migration.ts';
 import { keyIdentity } from '../cloudflare/sqlite-store.ts';
 import { PEER_IDS } from './config.ts';
@@ -25,6 +27,7 @@ export interface EmbeddedBridgeOptions extends Omit<RuntimeOptions, 'durableStor
 }
 
 export const CRON_PATH = '/api/cron';
+export const HANDOVER_PATH = '/api/bridge-effects';
 const unavailable = (error: string) => Response.json({ error }, { status: 503, headers: { 'cache-control': 'no-store' } });
 
 export function createEmbeddedBridge({ env, pool, identity, ...options }: EmbeddedBridgeOptions) {
@@ -36,12 +39,22 @@ export function createEmbeddedBridge({ env, pool, identity, ...options }: Embedd
     getProvider: () => providerConfiguration(env.BRIDGE_OAUTH_ISSUER) });
   let cron: ReturnType<typeof runtime.cronHandler> | undefined;
   let queue: ReturnType<typeof runtime.queueHandler> | undefined;
+  let handover: ReturnType<typeof createHandoverHandler> | undefined;
   const resources = new Set(PEER_IDS.map(role => resourceFor(role)));
 
-  /** Public routes: health, protected-resource metadata, peer MCP resources and the scheduler. */
+  /** A frozen Worker's stored callbacks. Absent unless the host still holds that Worker's effects key. */
+  function acceptHandover(request: Request): Response | Promise<Response> {
+    const effectKey = env.BRIDGE_CLOUDFLARE_EFFECT_KEY;
+    if (!effectKey || !/^[a-f0-9]{64}$/.test(effectKey)) return Response.json({ error: 'not_found' }, { status: 404 });
+    handover ||= createHandoverHandler({ key: effectKey, env,
+      queue: options.queueClient || new QueueClient({ region: QUEUE_REGION, telemetry: { isEnabled: false } }) });
+    return handover(request);
+  }
+  /** Public routes: health, protected-resource metadata, peer MCP resources, the scheduler and the Worker handover. */
   async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.origin !== PUBLIC_ORIGIN) return Response.json({ error: 'not_found' }, { status: 404 });
+    if (url.pathname === HANDOVER_PATH) return acceptHandover(request);
     if (url.pathname !== CRON_PATH) return route(request);
     try { return await (cron ||= runtime.cronHandler())(request); }
     catch { return unavailable('cron_unavailable'); }

@@ -12,7 +12,7 @@ const url = runtimeDatabaseUrl(databaseUrl);
 if (!url) throw new Error('verified database TLS is required');
 const bridge = createEmbeddedBridge({ env, identity, pool: new Pool({ connectionString: url.href, max: 2 }) });
 
-bridge.fetch(request);     // health, OAuth metadata, peer MCP resources, /api/cron
+bridge.fetch(request);     // health, OAuth metadata, peer MCP resources, /api/cron, Worker handover
 bridge.queue(request);     // private Vercel Queue consumer only
 bridge.peerFetch(url, init); // transport for the host's own peer clients
 ```
@@ -42,6 +42,13 @@ running until its queue drains. Both deployments can share one database because 
 transition locks the document row and the authority row. Work already published by the
 old deployment is delivered there, while new work goes to the host's topic. Claims and
 durable job state prevent a second delivery of a completed job.
+
+If the standalone deployment once used the Cloudflare writer, its frozen Worker may still
+hold late callbacks. It hands them to `/api/bridge-effects` on the public host. Set
+`BRIDGE_CLOUDFLARE_EFFECT_KEY` to that Worker's `EFFECT_KEY` and route the path to
+`bridge.fetch`, which publishes each callback to the host's topic under the Worker's stable
+key. Every other operation is refused, and the path returns 404 without the key. Remove the
+setting once the Worker's `forwardStatus` reports nothing pending and the Worker is retired.
 
 ## Pin a revision
 

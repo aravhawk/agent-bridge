@@ -1,8 +1,6 @@
-import { authorized, bounded } from '../cloudflare/protocol.ts';
-import { createEffectHandler } from '../cloudflare/effects.ts';
+import { createEffectHandler, createHandoverHandler } from '../cloudflare/effects.ts';
 import { createVercelQueueClient } from '../cloudflare/vercel.ts';
 
-const denied = (status: number) => new Response(null, { status });
 export function bridgeEffects(env: NodeJS.ProcessEnv, queue: Parameters<typeof createEffectHandler>[0]['queue']) {
   let handler: ReturnType<typeof createEffectHandler> | undefined;
   return async (request: Request): Promise<Response> => {
@@ -12,17 +10,8 @@ export function bridgeEffects(env: NodeJS.ProcessEnv, queue: Parameters<typeof c
     const forwarding = backend === 'postgres' && env.VERCEL_ENV === 'production' && !!env.BRIDGE_POSTGRES_IDENTITY;
     if ((backend !== 'cloudflare' && !forwarding) || !/^[a-f0-9]{64}$/.test(key))
       return Response.json({ error: 'not_found' }, { status: 404 });
-    handler ||= createEffectHandler({ key, queue, env });
-    if (!forwarding) return handler(request);
-    if (request.method !== 'POST' || !authorized(request, key)) return denied(401);
-    let body: { operation?: unknown; args?: unknown[] } | null;
-    try { body = JSON.parse(await bounded(request, 4096)); } catch { return denied(400); }
-    const options = body?.args?.[2] as Record<string, unknown> | undefined;
-    if (body?.operation !== 'queue.move' || typeof options?.idempotencyKey !== 'string' ||
-        !/^forward:[a-f0-9]{64}$/.test(options.idempotencyKey) ||
-        options.delaySeconds !== 1 || options.retentionSeconds !== 3601) return denied(403);
-    return handler(new Request(request.url, { method: 'POST', headers: request.headers,
-      body: JSON.stringify({ ...body, operation: 'queue.send' }) }));
+    handler ||= (forwarding ? createHandoverHandler : createEffectHandler)({ key, queue, env });
+    return handler(request);
   };
 }
 
