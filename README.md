@@ -35,7 +35,7 @@ Set up Agent Bridge from https://github.com/aravhawk/agent-bridge.git and verify
 
 1. Clone it, then read README.md, docs/setup.md, docs/configuration.md and
    docs/inbox-policy.md.
-2. With Node.js 26.15.1 or newer (26.x) and pnpm 11.29.0, run:
+2. With Node.js 26.15.1 or newer (26.x) and pnpm 11.29.2, run:
    pnpm install --frozen-lockfile --ignore-scripts
    pnpm run typecheck && pnpm run compile:check && pnpm test
 3. Walk me through deploying my own copy with docs/setup.md (fork, Vercel,
@@ -56,7 +56,7 @@ Check the current provider docs, and tell me where they differ from the repo.
 
 ## Quick start
 
-Requires Node.js 26.15.1 or newer within major 26, and pnpm 11.29.0.
+Requires Node.js 26.15.1 or newer within major 26, and pnpm 11.29.2.
 
 ```sh
 git clone https://github.com/aravhawk/agent-bridge.git && cd agent-bridge
