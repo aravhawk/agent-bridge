@@ -56,6 +56,6 @@ from the same commit and have the host's bundler compile them.
 }
 ```
 
-The client's own `workspace:` dependency needs a pnpm override that points
-`@aravhawk/agent-bridge-contracts` at the same commit. Published packages export compiled
-JavaScript instead and need neither step.
+Contracts are a peer of the client, so the host's own pin supplies them and pnpm needs no
+override or exotic sub-dependency exception. Published packages export compiled JavaScript
+instead and need no bundler step.

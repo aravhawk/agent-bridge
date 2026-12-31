@@ -28,7 +28,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },
-  "dependencies": {
+  "peerDependencies": {
+    "@aravhawk/agent-bridge-contracts": "1.0.0"
+  },
+  "devDependencies": {
     "@aravhawk/agent-bridge-contracts": "workspace:1.0.0"
   }
 }

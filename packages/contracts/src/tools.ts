@@ -12,11 +12,11 @@ const lifetime = { sentAt: messageTime, expiresAt: messageTime };
 export const tools = {
   bridge_health: [empty, z.looseObject({ status: z.literal('ok'), authenticated: z.literal(true), instanceId: id,
     readiness: z.looseObject({ deliveryEnabled: z.boolean() }).optional(),
-    caller: z.object({ role: z.string(), sendScope: z.boolean(), ackScope: z.boolean(), tools: z.array(z.string()) }) })],
+    caller: z.looseObject({ role: z.string(), sendScope: z.boolean(), ackScope: z.boolean(), tools: z.array(z.string()) }) })],
   bridge_read: [message, z.looseObject({ envelope, expired: z.boolean().optional(), syncBatches: batches.optional() })],
   bridge_task_get: [z.strictObject({ taskId: id, commandId: id.optional() }), taskView],
   bridge_task_from_notice: [message.extend({ commandId: id.optional() }),
-    z.object({ messageId: id, noticeRevision: z.int().positive(), task: taskView })],
+    z.looseObject({ messageId: id, noticeRevision: z.int().positive(), task: taskView })],
   bridge_task_command: [z.strictObject({ command: taskCommand, notice: message.extend(lifetime) }),
     taskOutput.extend({ noticeMessageId: id })],
   bridge_message_send: [dailyEnvelope.omit({ correlationId: true }).extend({
@@ -35,7 +35,7 @@ export const tools = {
       disposition: z.enum(['handled','skipped_expired']), handledAt: z.iso.datetime().optional() })).optional() }),
     z.looseObject({ completed: z.literal(true), duplicate: z.boolean(), ackMessageId: id.nullable().optional() })],
   bridge_status: [message, z.looseObject({ messageId: id, deliveryState: z.string().optional() })],
-  bridge_subscription_status: [empty, z.object({ subscriptions: z.array(z.looseObject({
+  bridge_subscription_status: [empty, z.looseObject({ subscriptions: z.array(z.looseObject({
     id: z.string(), active: z.boolean(), refreshBefore: z.iso.datetime().nullable() })) })],
   bridge_attachment_begin: [z.strictObject({ id: id.optional(), name: z.string().min(1).max(200),
     size: z.int().positive(), sha256: z.string().regex(/^[a-f0-9]{64}$/i),

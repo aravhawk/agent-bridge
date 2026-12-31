@@ -168,3 +168,16 @@ test('native methods use the server wire format', async () => {
   await assert.rejects(request('events/subscribe', params as never), { code: 'invalid_arguments' });
   await assert.rejects(request('tools/list' as never, {} as never), { code: 'unknown_method' });
 });
+
+test('fields added by a newer server survive output validation', () => {
+  const caller = { role, sendScope: true, ackScope: true, tools: [], added: 1 };
+  const health = { status: 'ok', authenticated: true, instanceId, caller, added: 1 };
+  assert.deepEqual(tools.bridge_health[1].parse(health), health);
+  const at = Date.now(), task = { id: taskId, revision: 1, epoch: 1, phase: 'running', description: 'fixture', deadline: at,
+    coordinator: role, assignee: role, createdAt: at, updatedAt: at, result: null, added: 1,
+    lease: { id: commandId, epoch: 1, role, until: at, added: 1 },
+    caller: { role, nextSequence: 2, added: 1, command: { commandId, status: 'committed', added: 1 } } };
+  assert.deepEqual(tools.bridge_task_get[1].parse(task), task);
+  const notice = { messageId, noticeRevision: 1, task, added: 1 };
+  assert.deepEqual(tools.bridge_task_from_notice[1].parse(notice), notice);
+});
