@@ -1,3 +1,9 @@
+import pg from 'pg';
+import { timingSafeEqual } from 'node:crypto';
+import { bindingDigest } from './handoff.ts';
+import { FencedPostgresStore, runtimeDatabaseUrl } from './postgres-migration.ts';
+import { keyIdentity } from './sqlite-store.ts';
+import { decodeStorageKey } from '../src/webhook.ts';
 import { QueueClient } from '@vercel/queue';
 import { BridgeError } from '../src/policy.ts';
 import { PUBLIC_ORIGIN, QUEUE_REGION } from '../src/release.ts';
@@ -8,6 +14,11 @@ import type { QueuePayload } from '../src/queue.ts';
 import type { Fetcher } from './protocol.ts';
 
 export function selectStateBackend(env: Env, fetcher?: Fetcher) {
+  // A named writer opts in to fencing. Previews and deployments without an
+  // explicit backend then never inherit the implicit Postgres writer.
+  if (env.BRIDGE_POSTGRES_IDENTITY !== undefined && (env.VERCEL || env.VERCEL_ENV) &&
+      (env.VERCEL_ENV !== 'production' || !env.BRIDGE_STATE_BACKEND))
+    throw new BridgeError('bridge_migration_paused', 503);
   switch (env.BRIDGE_STATE_BACKEND) {
     case undefined:
     case 'postgres':
@@ -35,9 +46,38 @@ export function cloudflareQueueHandler(frontend: NonNullable<ReturnType<typeof s
     } });
 }
 
+// Health stays unavailable while paused. Only a matching operator request
+// may open the restricted connection. No transition or delivery is invoked.
+export async function pausedBinding(request: Request, env: Env, Pool = pg.Pool) {
+  const nonce = request.headers.get('x-bridge-nonce');
+  const probe = request.headers.get('x-bridge-binding');
+  const key = decodeStorageKey(env.BRIDGE_SUBSCRIPTION_STORAGE_KEY);
+  const identity = env.BRIDGE_POSTGRES_IDENTITY;
+  if (env.VERCEL_ENV !== 'production' || env.BRIDGE_STATE_BACKEND !== 'paused' ||
+      !nonce || !/^[a-f0-9-]{36}$/.test(nonce) || !probe || !/^[a-f0-9]{64}$/.test(probe) ||
+      !identity || !key || !env.DATABASE_URL) return;
+  const fingerprint = keyIdentity(key);
+  if (!timingSafeEqual(Buffer.from(probe), Buffer.from(bindingDigest(identity, fingerprint, nonce)))) return;
+  const db = runtimeDatabaseUrl(env.DATABASE_URL);
+  if (!db) return;
+  const pool = new Pool({connectionString:db.href, max:1, connectionTimeoutMillis:4000, query_timeout:5000});
+  try {
+    const state = await new FencedPostgresStore(pool, identity, fingerprint).status();
+    return bindingDigest(identity, fingerprint, nonce, state.epoch, state.revision);
+  } finally { await pool.end(); }
+}
+
 export async function routeStateRequest(request: Request, postgres: (request: Request) => Response | Promise<Response>,
   env: Env = process.env, fetcher?: Fetcher) {
   try {
+    if (env.BRIDGE_STATE_BACKEND === 'paused' && request.method === 'GET' &&
+        new URL(request.url).pathname === '/health') {
+      const response = errorResponse(new BridgeError('bridge_migration_paused', 503));
+      // Preserve pause status on a failed probe. The operator reports the missing proof separately.
+      const proof = await pausedBinding(request, env).catch(() => undefined);
+      if (proof) response.headers.set('x-bridge-binding', proof);
+      return response;
+    }
     const frontend = selectStateBackend(env, fetcher);
     const url = new URL(request.url);
     if (frontend && request.method === 'GET' && ['/', '/health'].includes(url.pathname) && url.origin !== PUBLIC_ORIGIN) {

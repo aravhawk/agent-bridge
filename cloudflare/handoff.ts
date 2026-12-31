@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { BridgeError } from '../src/policy.ts';
 import type { Transfer } from './sqlite-store.ts';
 export interface AuthorityStatus {mode:string;revision?:number;epoch?:string;keyId?:string;handoff?:string|null}
@@ -18,7 +19,9 @@ export async function handoff(source:MigrationControl,target:MigrationControl,re
   const preview=await source.inspect(revision);await target.validateCapacity(preview.document);
   // Export is irreversible. A fresh transfer needs a dormant destination
   // or an older export on the reverse path. Retries may already be staged.
-  const {mode,revision:previous}=await target.status();
+  const {mode,revision:previous,keyId}=await target.status();
+  if (mode !== 'dormant' && (!before.keyId || !keyId || before.keyId !== keyId))
+   throw new BridgeError('migration_identity_invalid',503);
   const rollback=mode==='exported'&&previous!==undefined&&Number.isSafeInteger(previous)&&previous<revision;
   if(mode!=='dormant'&&!rollback)
    throw new BridgeError('migration_destination_not_ready',503);
@@ -44,4 +47,10 @@ export async function handoff(source:MigrationControl,target:MigrationControl,re
   return {revision:actual.revision,checksum:transfer.checksum,handoff:transfer.handoff};
  }
  return {revision:revision+1,checksum:transfer.checksum,handoff:transfer.handoff};
+}
+
+// Bind the paused deployment check to this exact authority. Neither the
+// subscription key nor its fingerprint crosses the public health endpoint.
+export function bindingDigest(identity:string, keyId:string, nonce:string, epoch?:string, revision?:number) {
+  return createHash('sha256').update(JSON.stringify(['bridge-runtime-v1', identity, keyId, nonce, epoch, revision])).digest('hex');
 }

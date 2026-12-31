@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { QUEUE_TOPIC, QUEUE_REGION } from '../src/release.ts';
 import { DurableObject } from 'cloudflare:workers';
 import type { Request as CFRequest, Response as CFResponse, DurableObjectNamespace, DurableObjectState } from '@cloudflare/workers-types';
 import { createRuntime } from '../src/runtime.ts';
@@ -15,11 +17,19 @@ interface Bindings { BRIDGE: DurableObjectNamespace; GATEWAY_KEY: string; MIGRAT
 export { default } from './gateway.ts';
 export class BridgeObject extends DurableObject<Bindings> {
   readonly store: SQLiteStore;
+  readonly state: DurableObjectState;
   readonly runtime: ReturnType<typeof createRuntime>;
   readonly route: ReturnType<typeof createResourceRouter>;
   readonly environment: Readonly<Record<string, string | undefined>>;
   constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env);
+    this.state = ctx;
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS bridge_forward (
+      id TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT, due INTEGER NOT NULL)`);
+    if (ctx.storage.sql.exec('SELECT 1 FROM bridge_forward WHERE payload IS NOT NULL LIMIT 1').toArray().length)
+      ctx.blockConcurrencyWhile(async () => {
+        if (await ctx.storage.getAlarm() === null) await ctx.storage.setAlarm(Date.now()+100);
+      });
     this.store = new SQLiteStore(ctx.storage, env.STORE_IDENTITY);
     const settings: unknown = JSON.parse(env.RUNTIME_ENV);
     if (!settings || typeof settings !== 'object' || Array.isArray(settings) || Object.values(settings).some(v => typeof v !== 'string')) throw Error('backend_configuration_required');
@@ -43,6 +53,58 @@ export class BridgeObject extends DurableObject<Bindings> {
       return this.provider();
     } });
   }
+  // Independent of the frozen document. Commit ownership before returning
+  // success to an older deployment, including its last delivery attempt.
+  private async acceptLate(payload: QueuePayload, meta: QueueMetadata) {
+    if (meta.topicName !== QUEUE_TOPIC || meta.region !== QUEUE_REGION ||
+        typeof meta.messageId !== 'string' || !meta.messageId || meta.messageId.length > 256)
+      throw new BridgeError('invalid_params',400);
+    const keys = Object.keys(payload).filter(k => k !== 'recoveryUntil');
+    const key = keys[0];
+    if (keys.length !== 1 || !key || !['jobId','dispatchMessageId','dispatchReceiptOf','cleanupMessageId'].includes(key) ||
+        typeof payload[key] !== 'string' ||
+        !(key === 'jobId' ? /^job_[a-f0-9]{64}$/ : /^[a-f0-9-]{36}$/).test(payload[key]) ||
+        ('recoveryUntil' in payload && (!Number.isSafeInteger(payload.recoveryUntil) || Number(payload.recoveryUntil)<1)))
+      throw new BridgeError('invalid_params',400);
+    const id = createHash('sha256').update(meta.messageId).digest('hex');
+    const body = JSON.stringify(payload, Object.keys(payload).sort());
+    const digest = createHash('sha256').update(body).digest('hex');
+    const sql = this.state.storage.sql;
+    const prior = sql.exec('SELECT digest,payload FROM bridge_forward WHERE id=?',id).toArray()[0];
+    if (prior && prior.digest !== digest) throw new BridgeError('invalid_params',400);
+    if (!prior && this.store.status().mode === 'active') return;
+    if (!prior) sql.exec('INSERT INTO bridge_forward VALUES (?,?,?,?)',id,digest,body,Date.now());
+    if (!prior || prior.payload !== null) await this.state.storage.setAlarm(Date.now()+100);
+    return Response.json({ok:true});
+  }
+
+  async alarm() {
+    const sql = this.state.storage.sql;
+    const rows = sql.exec('SELECT id,payload FROM bridge_forward WHERE payload IS NOT NULL ORDER BY due LIMIT 8').toArray();
+    if (!rows.length) return;
+    // Persist a wake before network I/O. The same publication key covers
+    // timeouts after the queue accepted a send but the reply was lost.
+    await this.state.storage.setAlarm(Date.now()+30000);
+    // Old deployments must refuse this operation until the Worker is
+    // active again. Otherwise they enqueue a new callback to a frozen store.
+    const queue = remoteEffects(this.env.EFFECT_ENDPOINT,this.env.EFFECT_KEY,async request => {
+      if (this.store.status().mode === 'active') return fetch(request);
+      const {args} = await request.json() as {args:unknown[]};
+      return fetch(new Request(request.url, {method:'POST',headers:request.headers,
+        signal:request.signal,redirect:'manual',body:JSON.stringify({operation:'queue.move',args})}));
+    }).queue;
+    for (const row of rows) {
+      try {
+        await queue.send(QUEUE_TOPIC,JSON.parse(String(row.payload)),{
+          region:QUEUE_REGION,delaySeconds:1,retentionSeconds:3601,idempotencyKey:'forward:'+row.id,
+        });
+        sql.exec('UPDATE bridge_forward SET payload=NULL WHERE id=?',row.id);
+      } catch {
+        sql.exec('UPDATE bridge_forward SET due=? WHERE id=?',Date.now(),row.id);
+      }
+    }
+  }
+
   private provider() { return providerConfiguration(this.environment.BRIDGE_OAUTH_ISSUER); }
   override async fetch(request: CFRequest): Promise<CFResponse> {
     return this.handle(request as unknown as Request) as unknown as Promise<CFResponse>;
@@ -57,6 +119,8 @@ export class BridgeObject extends DurableObject<Bindings> {
         const c = command as Record<string, unknown>;
         const key = decodeStorageKey(this.environment.BRIDGE_SUBSCRIPTION_STORAGE_KEY); if (!key) throw Error();
         switch (c.operation) {
+          case 'forwardStatus':
+            return Response.json(this.state.storage.sql.exec('SELECT count(*) AS total, count(payload) AS pending FROM bridge_forward').one());
           case 'identity': return Response.json({ identity: this.store.identity });
           case 'status': return Response.json(this.store.status());
           case 'slots':
@@ -79,9 +143,13 @@ export class BridgeObject extends DurableObject<Bindings> {
         const { createdAt, expiresAt, ...rest } = m;
         const metadata = { ...rest, ...(typeof createdAt === 'number' ? { createdAt: new Date(createdAt) } : {}),
           ...(typeof expiresAt === 'number' ? { expiresAt: new Date(expiresAt) } : {}) };
+        const accepted = await this.acceptLate(c.payload,metadata);
+        if (accepted) return accepted;
         try {
           await this.runtime.consumeQueue(c.payload, metadata);
         } catch (error) {
+          const deferred = await this.acceptLate(c.payload,metadata);
+          if (deferred) return deferred;
           const directive = this.runtime.queueRetry(error, metadata);
           if (!directive.acknowledge) {
             return Response.json({ error: 'backend_queue_retry' }, {

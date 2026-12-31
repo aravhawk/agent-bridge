@@ -1,21 +1,37 @@
 {
   "name": "@aravhawk/agent-bridge-client",
   "version": "1.0.0",
+  "description": "Validated client for Agent Bridge MCP resources.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aravhawk/agent-bridge.git",
+    "directory": "packages/client"
+  },
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },
-  "dependencies": {
+  "peerDependencies": {
+    "@aravhawk/agent-bridge-contracts": "1.0.0"
+  },
+  "devDependencies": {
     "@aravhawk/agent-bridge-contracts": "workspace:1.0.0"
   }
 }

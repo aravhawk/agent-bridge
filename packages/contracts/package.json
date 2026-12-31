@@ -1,15 +1,28 @@
 {
   "name": "@aravhawk/agent-bridge-contracts",
   "version": "1.0.0",
+  "description": "Schemas and types for the Agent Bridge wire format.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aravhawk/agent-bridge.git",
+    "directory": "packages/contracts"
+  },
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
     }
   },
   "scripts": {

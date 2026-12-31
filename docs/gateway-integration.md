@@ -1,5 +1,7 @@
 # Bridge packages and trusted gateways
 
+To run the Bridge inside the gateway's own process, see [Embedding](embedding.md).
+
 Build both packages with `pnpm run build:packages`. The v1 ESM packages target Node 26.
 Use exact versions of @aravhawk/agent-bridge-contracts and @aravhawk/agent-bridge-client.
 Run `pnpm run build:all` for the packages, emitted server checks and local Worker bundle.
@@ -21,7 +23,12 @@ serialized RPC body and returns a bearer value. The transport must honor redirec
 Health checks the returned instance. Other calls include expectedInstanceId for the handler
 to check before dispatch. Older servers may reject this field. Never retry without the pin.
 BridgeClientError carries a code, requestId and optional HTTP status. The client makes one
-attempt. Recover a lost command reply by looking up the original commandId and taskId.
+attempt. With the optional `renew` provider, an HTTP 401 permits one more attempt with the same
+request ID and body, and only when the provider returns a different token. Recover a lost command reply by looking up the original commandId and taskId.
+Pass `{ admit }` as the third argument to record a durable reservation. It runs once, after a
+credential is available and before dispatch. If it throws, nothing is sent and the caller gets that error.
+`call.request(method, params)` covers server/discover and the native events methods. These have
+no instance argument, so check `bridge_health` first.
 Keep request bodies, credentials, signed capabilities and private results out of logs.
 
 ## Opt-in service authentication

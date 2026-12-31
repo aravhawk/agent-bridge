@@ -2,12 +2,15 @@ import pg from 'pg';
 import { createRemoteJWKSet } from 'jose';
 import { QueueClient } from '@vercel/queue';
 import { createAccessVerifier, BridgeError, authorizationPolicyId, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
+import { FencedPostgresStore, runtimeDatabaseUrl } from '../cloudflare/postgres-migration.ts';
+import { keyIdentity } from '../cloudflare/sqlite-store.ts';
 import { PostgresStore } from './store.ts';
 import { Bridge } from './bridge.ts';
 import { NativeEvents, authorizeRecipient } from './events.ts';
 import { createProtector, createPublicWebhookTransport, decodeStorageKey } from './webhook.ts';
 import { DeliveryWorker, reofferOverdueJobs } from './worker.ts';
 import { createMcpHandler } from './mcp.ts';
+import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
 import { createQueueAdapter } from './queue.ts';
 import { resourceFor, metadataFor, providerConfiguration } from './resource.ts';
 import { messageAccessAllowed, subscriptionAccessAllowed } from './access.ts';
@@ -16,7 +19,7 @@ import { createWebhookSender, webhookSenderConfigured } from './webhook-sender.t
 import { createWebhookDiagnostic, diagnosticWindowOpen } from './webhook-diagnostic.ts';
 import { canaryConfiguration, canaryTarget, canaryJob, canaryDispatch } from './canary.ts';
 import { VERSION, RECEIVER_ID, QUEUE_REGION } from './release.ts';
-import { CONFIG, EVENTS_PEER, WEBHOOK_PEER, PEER_IDS, NAMES, peerCode, webhookPeerSettings } from './config.ts';
+import { EVENTS_PEER, WEBHOOK_PEER, PEER_IDS, NAMES, peerCode, webhookPeerSettings } from './config.ts';
 import { createTaskCapability, validateTaskCapabilityOptions } from './task-capability.ts';
 import { createTaskAccess } from './task-access.ts';
 import { wakeSyncRecipients, WAKE_SYNC_FLAG, digestFlushTimes, DIGEST_FLUSH_FLAG } from './sync.ts';
@@ -53,6 +56,8 @@ export type RuntimePoolConstructor = new (config: pg.PoolConfig) => RuntimePool;
 /** Publishing (queue.ts), plus the SDK callback handler that only queueHandler() uses. */
 export type RuntimeQueueClient = QueuePublisher & { handleCallback?: QueueClient['handleCallback'] };
 export interface RuntimeOptions {
+  /** Test seam for forwarding a queue item to the Worker after a storage reversal. */
+  rollbackFetch?: (request: Request) => Promise<Response>;
   /** Constructor-only durable backend: state transitions execute in its host, never serialized closures. */
   durableStore?: Store | undefined;
   env?: Env; Pool?: RuntimePoolConstructor; keyResolver?: KeyResolver | undefined; queueClient?: RuntimeQueueClient | undefined;
@@ -89,7 +94,7 @@ function terminalTransport(transport: WebhookTransport): DeliveryTransport {
 // Resource server only. The approved production provider owns consent,
 // credentials, issuance and refresh. Secrets are injected by the platform, never pulled.
 export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
-  queueClient, accessAllowed, webhookSender, clock = Date.now, transportFactory = createPublicWebhookTransport,
+  rollbackFetch, queueClient, accessAllowed, webhookSender, clock = Date.now, transportFactory = createPublicWebhookTransport,
   taskData, attachmentProviderFactory, attachmentRetention, durableStore }: RuntimeOptions = {}) {
   // Constructor-only opt-in. No environment variable or request can enable it;
   // the exported production instance below deliberately supplies no option.
@@ -215,20 +220,23 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     if (durableStore) store = durableStore;
     else {
       if (!env.DATABASE_URL) throw new BridgeError('storage_configuration_required', 503);
-      const db = new URL(env.DATABASE_URL);
-      // Any PostgreSQL with a publicly trusted TLS certificate; an optional
-      // BRIDGE_DATABASE_HOST_SUFFIX pins the provider (compatibility: .neon.tech).
-      if (!['postgres:', 'postgresql:'].includes(db.protocol) ||
-          (CONFIG.databaseHostSuffix && !db.hostname.endsWith(CONFIG.databaseHostSuffix)) ||
-          !['require', 'verify-full'].includes(db.searchParams.get('sslmode') as string) ||
-          [...db.searchParams.keys()].some(k => ['sslrootcert', 'sslkey', 'sslcert'].includes(k))) {
-        throw new BridgeError('storage_tls_configuration_required', 503);
+      const db = runtimeDatabaseUrl(env.DATABASE_URL);
+      if (!db) throw new BridgeError('storage_tls_configuration_required', 503);
+      // Naming the writer opts in to fencing: every transition then proves
+      // this identity, key and active mode. Unset keeps the plain store.
+      const identity = env.BRIDGE_POSTGRES_IDENTITY;
+      let fingerprint: string | undefined;
+      if (identity !== undefined) {
+        if (env.BRIDGE_STATE_BACKEND !== 'postgres' || ((env.VERCEL || env.VERCEL_ENV) && env.VERCEL_ENV !== 'production'))
+          throw new BridgeError('bridge_migration_paused', 503);
+        const storageKey = decodeStorageKey(env.BRIDGE_SUBSCRIPTION_STORAGE_KEY);
+        if (!storageKey) throw new BridgeError('storage_key_required', 503);
+        fingerprint = keyIdentity(storageKey);
       }
-      db.searchParams.set('sslmode', 'verify-full'); db.searchParams.delete('uselibpqcompat');
       pool = new Pool({ connectionString: db.href, max: 2, connectionTimeoutMillis: 5000,
         idleTimeoutMillis: 10000, query_timeout: 10000 });
       pool.on('error', () => {});
-      store = new PostgresStore(pool);
+      store = identity !== undefined && fingerprint ? new FencedPostgresStore(pool, identity, fingerprint) : new PostgresStore(pool);
     }
     const ready = readiness(), delivery = ready.deliveryEnabled;
     const key = decodeStorageKey(env.BRIDGE_SUBSCRIPTION_STORAGE_KEY);
@@ -290,7 +298,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
       return taskCapability[method](...args);
     }])),
   } as McpTasks : undefined;
-  const consumeQueue = async (...args: Parameters<QueueAdapter['consume']>) => {
+  const consumeLocal = async (...args: Parameters<QueueAdapter['consume']>) => {
     configure();
     const payload = args[0];
     const cleanup = payload && Object.keys(payload).length === 1 &&
@@ -303,6 +311,21 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
     if (canary && canaryDispatch(payload, canary)) return canaryParts(canary).queue.consume(...(args as Parameters<QueueAdapter['consume']>));
     throw new BridgeError('delivery_not_enabled', 503);
 
+  };
+  // Only a definite writer fence permits a callback to follow a reversal.
+  // Connection errors and ambiguous commits stay on the SDK retry path.
+  const consumeQueue = async (...args: Parameters<QueueAdapter['consume']>) => {
+    try { return await consumeLocal(...args); }
+    catch (error) {
+      if (!(error instanceof BridgeError) || error.code !== 'storage_writer_frozen' ||
+          durableStore || env.VERCEL_ENV !== 'production' || env.BRIDGE_STATE_BACKEND !== 'postgres' ||
+          !env.BRIDGE_CLOUDFLARE_ORIGIN || !env.BRIDGE_CLOUDFLARE_GATEWAY_KEY) throw error;
+      return createCloudflareFrontend({
+        endpoint: env.BRIDGE_CLOUDFLARE_ORIGIN,
+        key: env.BRIDGE_CLOUDFLARE_GATEWAY_KEY,
+        ...(rollbackFetch ? {fetcher:rollbackFetch} : {}),
+      }).consume(...args);
+    }
   };
   return {
     // Only a trusted queue SDK adapter may call this constructor-assembled path.

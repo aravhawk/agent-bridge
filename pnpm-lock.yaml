@@ -62,7 +62,7 @@ importers:
         version: 7.1.2
 
   packages/client:
-    dependencies:
+    devDependencies:
       '@aravhawk/agent-bridge-contracts':
         specifier: workspace:1.0.0
         version: link:../contracts

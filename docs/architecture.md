@@ -28,6 +28,9 @@ serializes mutations on a locked Postgres row. With `cloudflare`, Vercel
 forwards requests to the Worker and one SQLite-backed Durable Object owns
 message, outbox and receipt transitions. Vercel retains the public routes,
 queue and external effects. QStash drives ticks for either backend.
+Setting `BRIDGE_POSTGRES_IDENTITY` names the Postgres writer and turns on fencing:
+every transition then checks the recorded identity, storage key and active mode, and
+previews or deployments without an explicit backend stay paused.
 `paused` returns 503. There is no automatic failover or in-memory fallback.
 Callback secrets use subscription-ID AAD.
 

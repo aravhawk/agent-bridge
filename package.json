@@ -8,6 +8,10 @@
     "url": "git+https://github.com/aravhawk/agent-bridge.git"
   },
   "type": "module",
+  "exports": {
+    "./embed": "./src/embed.ts",
+    "./package.json": "./package.json"
+  },
   "packageManager": "pnpm@11.29.2",
   "engines": {
     "node": ">=26.15.1 <27",
