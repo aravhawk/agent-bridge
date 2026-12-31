@@ -31,7 +31,9 @@ export function createBridgeClient({ endpoint, instanceId, credential, renew, tr
     const prepare = (token: string) => {
       if (!token) throw new TypeError();
       return new Request(url, { method: 'POST', redirect: 'error', body, ...(signal ? { signal } : {}),
-        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' } });
+        // Streamable HTTP servers may refuse a request without the last two.
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json',
+          accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' } });
     };
     const attempt = async (request: Request) => {
       try { return await transport(request); }

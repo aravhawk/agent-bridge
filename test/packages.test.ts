@@ -128,6 +128,9 @@ test('one renewal reuses the refused request and never repeats its admission', a
   const transport = async (request: Request) => {
     const { id } = JSON.parse(await request.text());
     seen.push({ id, token: request.headers.get('authorization') });
+    // Required of every Streamable HTTP client request, including the renewal.
+    assert.equal(request.headers.get('accept'), 'application/json, text/event-stream');
+    assert.equal(request.headers.get('mcp-protocol-version'), '2025-11-25');
     if (seen.length === 1) return new Response(null, { status });
     return Response.json({ jsonrpc: '2.0', id, result: { structuredContent: { messageId, deliveryState: 'queued' } } });
   };
