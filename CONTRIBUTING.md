@@ -6,7 +6,7 @@ explicit checks and tests over features. Everyone taking part follows the
 
 ## Development setup
 
-You need Node.js 26.15.1 or newer within major 26, pnpm 11.29.0 (see
+You need Node.js 26.15.1 or newer within major 26, pnpm 11.29.2 (see
 `engines` and `packageManager` in `package.json`) and Python 3.
 
 ```sh

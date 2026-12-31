@@ -5,7 +5,7 @@ described in the [configuration reference](configuration.md).
 
 You need:
 
-- Node.js 26.15.1 or newer within major 26, pnpm 11.29.0 and Python 3.
+- Node.js 26.15.1 or newer within major 26, pnpm 11.29.2 and Python 3.
 - A Vercel project with Vercel Queues.
 - A Postgres database with a publicly trusted TLS certificate.
 - An OAuth provider that signs JWT access tokens.
