@@ -1,5 +1,5 @@
 import { runtime } from '../src/runtime.ts';
-import { cloudflareQueueHandler, selectStateBackend } from '../cloudflare/vercel.ts';
+import { cloudflareQueueHandler, selectStateBackend } from '../adapters/vercel.ts';
 let consumer: ((request: Request) => Promise<Response>) | undefined;
 export default { async fetch(request: Request) {
   // queue/v2beta consumers have no public URL. Preserve the trusted internal

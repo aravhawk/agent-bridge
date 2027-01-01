@@ -19,8 +19,8 @@ import type { RpcResponse } from './types.ts';
 function fixture() {
   let now = Date.parse('2026-10-22T00:00:00Z');
   const clock = () => now, store = new MemoryStore(), policyId = 'd'.repeat(64), calls: TransportRequest[] = [];
-  const who = (expiry: number, owner = 'a'.repeat(64), scope: string[] = [SCOPES.jarvis!.ack]) =>
-    Object.defineProperty<Principal>({ role: 'jarvis', principalKey: owner, scopes: scope }, VERIFIED_AUTHORIZATION,
+  const who = (expiry: number, owner = 'a'.repeat(64), scope: string[] = [SCOPES.atlas!.ack]) =>
+    Object.defineProperty<Principal>({ role: 'atlas', principalKey: owner, scopes: scope }, VERIFIED_AUTHORIZATION,
       { value: { expiresAt: expiry, policyId } }) as VerifiedPrincipal;
   const transport = async (_url: string, request: TransportRequest): Promise<TransportResponse> => {
     calls.push(request);
@@ -29,7 +29,7 @@ function fixture() {
   const protector = createProtector(Buffer.alloc(32, 5));
   const create = (initial?: BridgeState) => new NativeEvents({ store: initial ? new MemoryStore(initial) : store,
     clock, policyId, protector, transport, enabled: true });
-  const params = { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, cursor: null,
+  const params = { name: EVENT_NAME, arguments: { recipient: 'atlas' }, cursor: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/native',
       secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') } };
   return { clock, store, who, calls, create, events: create(), params, advance: (ms: number) => { now += ms; } };
@@ -136,7 +136,7 @@ test('invalid ID/delivery/filter inputs stay rejected; only recognizable owned b
   const a = await f.events.subscribe(principal, f.params), before = f.store.snapshot();
   for (const params of [{ ...f.params, id: a.id },
     { ...f.params, delivery: { ...f.params.delivery, subscriptionId: a.id } },
-    { ...f.params, arguments: { recipient: 'friday' } }])
+    { ...f.params, arguments: { recipient: 'relay' } }])
     await assert.rejects(f.events.subscribe(principal, params), code('invalid_params'));
   const after = f.store.snapshot(), records = after.subscriptions[a.id]!.renewalObservations!;
   assert.equal(records.length, 3);
@@ -151,7 +151,7 @@ test('callback error has the OpenAI integration code/reason; MCP metadata does n
   const f = fixture(), principal = f.who(f.clock() + 60000);
   const handler = createMcpHandler({ enabled: true, verify: async () => principal, bridge: {} as McpBridge, events: f.events,
     scheduleJobs: async () => {}, health: () => ({}) });
-  const request = (params: object) => new Request(resourceFor('jarvis'), { method: 'POST',
+  const request = (params: object) => new Request(resourceFor('atlas'), { method: 'POST',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 41,
       method: 'events/subscribe', params }) });
   const success = await handler(request({ ...f.params, _meta: { progressToken: 'fixture-context' } }));
@@ -173,25 +173,25 @@ test('callback error has the OpenAI integration code/reason; MCP metadata does n
 test('expired JWT returns401 with challenge across the former tolerance boundary before subscription work', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const expiry = 2000000000;
-  const token = await new SignJWT({ scope: SCOPES.jarvis!.ack }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject('fixture-recovery').setAudience(resourceFor('jarvis'))
+  const token = await new SignJWT({ scope: SCOPES.atlas!.ack }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject('fixture-recovery').setAudience(resourceFor('atlas'))
     .setIssuedAt(expiry - 60).setExpirationTime(expiry).sign(privateKey);
   const f = fixture();
   for (const delta of [0, 1000, 5001]) {
     const when = expiry * 1000 + delta;
-    const verify = createAccessVerifier({ issuer: ISSUER, audience: resourceFor('jarvis'),
-      subject: 'fixture-recovery', role: 'jarvis', keyResolver: publicKey, currentDate: new Date(when) });
+    const verify = createAccessVerifier({ issuer: ISSUER, audience: resourceFor('atlas'),
+      subject: 'fixture-recovery', role: 'atlas', keyResolver: publicKey, currentDate: new Date(when) });
     const events = new NativeEvents({ store: new MemoryStore(), clock: () => when, policyId: 'd'.repeat(64),
       enabled: true, protector: createProtector(Buffer.alloc(32, 5)), transport: async () => assert.fail('no callback') });
     const handler = createMcpHandler({ enabled: true, verify, bridge: {} as McpBridge, events, scheduleJobs: async () => {},
-      health: () => ({}), resourceMetadataUrl: metadataFor('jarvis') });
-    const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST', headers: {
+      health: () => ({}), resourceMetadataUrl: metadataFor('atlas') });
+    const response = await handler(new Request(resourceFor('atlas'), { method: 'POST', headers: {
       'content-type': 'application/json', authorization: 'Bearer ' + token },
       body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'events/subscribe', params: f.params }) }));
     const rpc = await response.json() as RpcResponse;
     assert.equal(response.status, 401);
     assert.equal(rpc.error.message, 'unauthorized');
-    assert.equal(response.headers.get('www-authenticate'), `Bearer resource_metadata="${metadataFor('jarvis')}"`);
+    assert.equal(response.headers.get('www-authenticate'), `Bearer resource_metadata="${metadataFor('atlas')}"`);
     assert.deepEqual((events.store as MemoryStore).snapshot().subscriptions, {});
   }
 });

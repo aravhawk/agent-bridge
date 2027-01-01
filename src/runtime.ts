@@ -2,15 +2,15 @@ import pg from 'pg';
 import { createRemoteJWKSet } from 'jose';
 import { QueueClient } from '@vercel/queue';
 import { createAccessVerifier, BridgeError, authorizationPolicyId, DELIVERY_TRANSPORT_OUTCOME } from './policy.ts';
-import { FencedPostgresStore, runtimeDatabaseUrl } from '../cloudflare/postgres-migration.ts';
-import { keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { FencedPostgresStore, runtimeDatabaseUrl } from '../adapters/postgres-migration.ts';
+import { keyIdentity } from '../adapters/sqlite-store.ts';
 import { PostgresStore } from './store.ts';
 import { Bridge } from './bridge.ts';
 import { NativeEvents, authorizeRecipient } from './events.ts';
 import { createProtector, createPublicWebhookTransport, decodeStorageKey } from './webhook.ts';
 import { DeliveryWorker, reofferOverdueJobs } from './worker.ts';
 import { createMcpHandler } from './mcp.ts';
-import { createCloudflareFrontend } from '../cloudflare/frontend.ts';
+import { createCloudflareFrontend } from '../adapters/frontend.ts';
 import { createQueueAdapter } from './queue.ts';
 import { resourceFor, metadataFor, providerConfiguration } from './resource.ts';
 import { messageAccessAllowed, subscriptionAccessAllowed } from './access.ts';
@@ -134,7 +134,7 @@ export function createRuntime({ env = process.env, Pool = pg.Pool, keyResolver,
   const instanceId = configuredInstanceId &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(configuredInstanceId)
     ? configuredInstanceId : undefined;
-  // Webhook peer settings: BRIDGE_PEER_<ID>_* with FRIDAY_* fallbacks. Read per
+  // Webhook peer settings: BRIDGE_PEER_<ID>_* with optional namespaced fallbacks. Read per
   // use, like every other readiness input, so withdrawn settings close at once.
   const peerSettings = () => webhookPeerSettings(env);
   const destination = () => { const peer = peerSettings(); return { endpoint: peer.url, secret: peer.secret, auth: peer.auth }; };

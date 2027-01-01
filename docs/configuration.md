@@ -15,9 +15,13 @@ Read once when the function starts. An invalid value stops startup with a
 | `BRIDGE_PUBLIC_ORIGIN` | *(required)* | Public HTTPS origin, e.g. `https://bridge.example.com`. No path, port or trailing slash. Only this origin accepts MCP and resource-metadata requests; other aliases (such as a default `*.vercel.app` domain) serve public health only. |
 | `BRIDGE_PEERS` | *(required)* | Exactly two peers: `<id>:events,<id>:webhook`. IDs are lowercase letters, digits and inner hyphens (max 32). The ID `constructor` is reserved. |
 | `BRIDGE_SERVICE_NAME` | `Agent Bridge` | Display label in `/`, `/health`, OAuth resource metadata and the armed canary text (1-64 printable ASCII characters). It does not rename MCP server identity, peers, routes, audiences, scopes, receiver IDs or protocol IDs. Read at startup; changing it requires a new deployment/function instance. |
-| `BRIDGE_MESSAGE_PROTOCOL` | `agent-inbox/1` | Protocol ID stored and advertised. `agent-inbox/1` and `jarvis-friday/1` are both accepted on input and normalized to this value. |
+| `BRIDGE_MESSAGE_PROTOCOL` | `agent-inbox/1` | Versioned ID stored and advertised, such as `inbox/1`. Input also accepts `agent-inbox/1` and normalizes it to the configured ID. |
+| `BRIDGE_PROTOCOL_ALIAS` | *(unset)* | An additional accepted versioned protocol ID for reading older envelopes. |
+| `BRIDGE_SERVER_NAME` | `agent-inbox-bridge` | MCP server identifier. |
+| `BRIDGE_WEBHOOK_NAMESPACE` | *(unset)* | Optional lowercase name for existing webhook integrations. See below. |
+| `BRIDGE_PROBE_ID` | `AGENT-BRIDGE-SYNTHETIC` | Preserve the original ID when completing stored synthetic probes. |
 | `BRIDGE_RECEIVER_ID` | `agent-inbox-bridge` | Receiver ID the webhook peer's attestation must match. |
-| `BRIDGE_QUEUE_TOPIC` | `jarvis-friday-bridge-v1` | Vercel Queue topic. **Must equal** the trigger topic in `vercel.json`. The default is historical; change both together if you rename it. |
+| `BRIDGE_QUEUE_TOPIC` | `agent-inbox-v1` | Vercel Queue topic. **Must equal** the trigger topic in `vercel.json`. Change both together if you rename it. |
 | `BRIDGE_QUEUE_REGION` | `iad1` | Vercel Queue region; keep it aligned with `regions` in `vercel.json`. |
 | `BRIDGE_REQUIRE_ISSUER_UNDER_ORIGIN` | `false` | When `true`, the OAuth issuer must be a subdomain of the public origin (e.g. `https://clerk.bridge.example.com`). |
 | `BRIDGE_DATABASE_HOST_SUFFIX` | *(empty)* | Optional pin for the database hostname, e.g. `.neon.tech`. |
@@ -38,22 +42,19 @@ registers itself with `events/subscribe`. The **webhook peer** receives a POST
 to a server-configured URL. The bridge is deliberately a two-party inbox; it
 does not fan out, relay or route between more peers.
 
-### Compatibility mode
+### Upgrading an existing integration
 
-If `BRIDGE_PUBLIC_ORIGIN` is **unset**, the bridge uses fixed legacy defaults
-so existing deployments need no environment change. These are compatibility
-values, not a template for new installations: origin
-`https://jarvis-friday-bridge.aravhawk.com`, peers `jarvis:events,friday:webhook`,
-service name `Jarvis Friday Bridge`, protocol `jarvis-friday/1`, receiver ID
-`jarvis-friday-bridge-inbox`, the issuer-under-origin rule on, and the database
-host pinned to `.neon.tech`. Webhook-peer names keep their original spelling:
-the `bridge_friday_webhook_diagnostic` tool, the `friday*` readiness keys, the
-`friday_*` error codes and the `fridayWebhookDiagnostic`/`fridayCanary` state
-keys. In generic mode these become `bridge_webhook_diagnostic`, `webhook*` and
-`webhook_*`. New deployments should always set `BRIDGE_PUBLIC_ORIGIN`.
-They may set `BRIDGE_SERVICE_NAME` to their own display label. Leaving it unset
-uses `Agent Bridge` in generic mode; compatibility mode deliberately keeps
-`Jarvis Friday Bridge`, so existing compatibility deployments need no new variable.
+Set the origin, peers and public identity before importing the bridge, including
+in build and test processes. Preserve the existing issuer and database restrictions,
+receiver ID, server name, queue trigger and protocol when reusing stored state.
+Pass an old protocol as `BRIDGE_PROTOCOL_ALIAS` if changing the advertised ID.
+
+By default the diagnostic tool is `bridge_webhook_diagnostic`. For a receiver
+that already uses namespaced keys, `BRIDGE_WEBHOOK_NAMESPACE=relay` preserves
+`bridge_relay_webhook_diagnostic`, readiness fields such as `relaySenderConfigured`,
+`relay_*` errors and the stored `relayWebhookDiagnostic` and `relayCanary` records.
+Use the original namespace to keep one-time operations fenced. The namespace
+starts with a lowercase letter and contains up to 32 lowercase letters or digits.
 
 ## OAuth provider and identity
 
@@ -100,8 +101,7 @@ uses a Bearer key and reports acceptance with HTTP 200. For that endpoint set
 `BRIDGE_PEER_<ID>_WEBHOOK_AUTH=bearer`; a per-peer secret otherwise defaults to
 `standard-webhooks`. This is different from
 [Grok Automations webhooks](https://docs.x.ai/grok/automations/webhooks), which
-use Standard Webhooks signatures and HTTP 202. Compatibility mode preserves
-the existing `FRIDAY_WEBHOOK_KEY` Bearer behavior.
+use Standard Webhooks signatures and HTTP 202.
 
 ### Verify the production connection
 
@@ -150,18 +150,18 @@ tools.
 
 Per-peer variables use the prefix `BRIDGE_PEER_<ID>_`, where `<ID>` is the
 webhook peer ID upper-cased with `-` replaced by `_` (peer `ops-bot` →
-`BRIDGE_PEER_OPS_BOT_`). The original `FRIDAY_*` names are still accepted as
-fallbacks; the per-peer name wins when both are set.
+`BRIDGE_PEER_OPS_BOT_`). The fallback column applies only when an explicit
+namespace is configured (shown for `relay`). Per-peer values take precedence.
 
 | Suffix | Legacy fallback | Meaning |
 |---|---|---|
-| `WEBHOOK_URL` | `FRIDAY_WEBHOOK_URL` | HTTPS endpoint (port 443, no credentials, not an IP). DNS is resolved and must be public; the socket is pinned to the checked address. |
-| `WEBHOOK_SECRET` | `FRIDAY_WEBHOOK_KEY` | Signing secret. With a per-peer secret the default mode is Standard Webhooks and the secret must be `whsec_` + base64 (24–64 bytes). The legacy key defaults to bearer mode. |
+| `WEBHOOK_URL` | `RELAY_WEBHOOK_URL` | HTTPS endpoint (port 443, no credentials, not an IP). DNS is resolved and must be public; the socket is pinned to the checked address. |
+| `WEBHOOK_SECRET` | `RELAY_WEBHOOK_KEY` | Signing secret. With a per-peer secret the default mode is Standard Webhooks and the secret must be `whsec_` + base64 (24–64 bytes). The legacy key defaults to bearer mode. |
 | `WEBHOOK_AUTH` | — | `standard-webhooks` or `bearer`. Overrides the default above. |
-| `RECEIVER_ID` | `FRIDAY_RECEIVER_ID` | Must equal `BRIDGE_RECEIVER_ID` to attest the receiver is configured for this bridge. |
-| `WEBHOOK_CONTRACT_VERIFIED` | `FRIDAY_WEBHOOK_CONTRACT_VERIFIED` | `true` only after the receiver's native run has shown the exact event (see the diagnostic below). |
-| `DIAGNOSTIC_FROM` / `DIAGNOSTIC_UNTIL` | `FRIDAY_WEBHOOK_DIAGNOSTIC_FROM` / `_UNTIL` | One-time diagnostic window. |
-| `CANARY_MESSAGE_ID`, `CANARY_RETURN_SUBSCRIPTION_ID`, `CANARY_FROM`, `CANARY_UNTIL` | `FRIDAY_CANARY_*` | One stored-message canary. |
+| `RECEIVER_ID` | `RELAY_RECEIVER_ID` | Must equal `BRIDGE_RECEIVER_ID` to attest the receiver is configured for this bridge. |
+| `WEBHOOK_CONTRACT_VERIFIED` | `RELAY_WEBHOOK_CONTRACT_VERIFIED` | `true` only after the receiver's native run has shown the exact event (see the diagnostic below). |
+| `DIAGNOSTIC_FROM` / `DIAGNOSTIC_UNTIL` | `RELAY_WEBHOOK_DIAGNOSTIC_FROM` / `_UNTIL` | One-time diagnostic window. |
+| `CANARY_MESSAGE_ID`, `CANARY_RETURN_SUBSCRIPTION_ID`, `CANARY_FROM`, `CANARY_UNTIL` | `RELAY_CANARY_*` | One stored-message canary. |
 
 Every delivery is one POST with this exact body:
 
@@ -414,8 +414,7 @@ python3 scripts/check_v1.py --origin https://bridge.example.com --peers alice,bo
 
 `scripts/package_plugin.py` renders the MCP plugin template in `plugin/` for
 one peer into the ignored `.reports/` directory. It never uploads or installs
-anything. Its `jarvis`/`friday` defaults exist only for compatibility; generic
-deployments must pass the actual `--peer` and `--counterpart` from
+anything. Pass the actual `--peer` and `--counterpart` from
 `BRIDGE_PEERS` explicitly:
 
 ```sh
@@ -428,4 +427,27 @@ python3 scripts/package_plugin.py --origin https://bridge.example.com --peer ali
 Unset or `postgres` uses Postgres. With `cloudflare`, Vercel uses
 `BRIDGE_CLOUDFLARE_ORIGIN` and the gateway key for the Worker and verifies
 effect requests with the effect key. `paused` stops requests during cutover.
-See the [single-writer runbook](cloudflare-migration.md).
+The external adapter is for existing installations. This repository does not ship a Worker.
+
+### Existing remote writers
+
+Keep the public routes and queue consumer on the host. The adapter uses
+`BRIDGE_CLOUDFLARE_GATEWAY_KEY` for outgoing requests and
+`BRIDGE_CLOUDFLARE_EFFECT_KEY` for incoming effects. Never use one key for both.
+A failed remote request does not switch writers.
+
+For a previously provisioned remote writer, `node scripts/handoff-cloudflare.ts
+status <private-config>` reports modes and revisions. The private JSON file must
+be readable only by its owner and contain exactly `databaseUrl`, `postgresIdentity`,
+`cloudflareOrigin`, `cloudflareIdentity`, `migrationKey` and `subscriptionKey`.
+Keep this file outside the checkout. The command also needs the deployment
+identity in the environment.
+
+Before a transfer, pause traffic, drain active leases and verify the writer
+identities, storage key and source revision. With both writers fenced, use
+`cutover <private-config> <source-revision>` for Postgres to remote or
+`rollback <private-config> <source-revision>` for remote to Postgres. If the
+reply is lost, inspect status and reconcile the same transfer. Never manually
+reactivate an exported source. Resume only after confirming the destination is
+active and the source is exported. See [embedding](embedding.md) for handling
+late queue callbacks.

@@ -5,9 +5,9 @@
 // scheduler and queue authentication, and the exact public resource paths.
 // Nothing here is reachable until the host routes a request to it.
 import { QueueClient } from '@vercel/queue';
-import { createHandoverHandler } from '../cloudflare/effects.ts';
-import { runtimeDatabaseUrl, FencedPostgresStore } from '../cloudflare/postgres-migration.ts';
-import { keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { createHandoverHandler } from '../adapters/effects.ts';
+import { runtimeDatabaseUrl, FencedPostgresStore } from '../adapters/postgres-migration.ts';
+import { keyIdentity } from '../adapters/sqlite-store.ts';
 import { PEER_IDS } from './config.ts';
 import { BridgeError } from './policy.ts';
 import { PUBLIC_ORIGIN, QUEUE_REGION, QUEUE_TOPIC } from './release.ts';

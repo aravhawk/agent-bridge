@@ -30,9 +30,9 @@ test('canonical routing rejects old aliases, legacy routes and unset provider me
   let calls = 0;
   const handler = createResourceRouter({ getHandler: () => { calls++; return () => Response.json({}); }, getProvider: () => null });
   for (const path of ['/mcp', '/oauth-diag/public/mcp', '/oauth-diag/dcr/token']) assert.equal((await handler(request(ORIGIN + path, {}))).status, 404);
-  assert.equal((await handler(request('https://old-project.vercel.app/bridge/jarvis/mcp', {}))).status, 404);
-  assert.equal((await handler(new Request(ORIGIN + '/.well-known/oauth-protected-resource/bridge/jarvis/mcp'))).status, 503);
-  assert.equal((await handler(request(resourceFor('jarvis'), {}))).status, 401); assert.equal(calls, 0);
+  assert.equal((await handler(request('https://old-project.vercel.app/bridge/atlas/mcp', {}))).status, 404);
+  assert.equal((await handler(new Request(ORIGIN + '/.well-known/oauth-protected-resource/bridge/atlas/mcp'))).status, 503);
+  assert.equal((await handler(request(resourceFor('atlas'), {}))).status, 401); assert.equal(calls, 0);
   const health = await (await handler(new Request(ORIGIN + '/'))).json() as { version: string }; assert.equal(health.version, VERSION);
 });
 
@@ -43,10 +43,10 @@ test('new verified identity can bootstrap through health only before OAuth-contr
     // Fakes that bootstrap never reaches.
     keyResolver: publicKey, queueClient: {} as RuntimeQueueClient, Pool: class { constructor() { assert.fail('bootstrap must not access DB'); } } as unknown as RuntimePoolConstructor,
     transportFactory() { assert.fail('bootstrap must not prepare transport'); } });
-  const token = await new SignJWT({ scope: 'bridge:ack:jarvis bridge:send:friday' }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject('fixture-user').setAudience(resourceFor('jarvis')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  const token = await new SignJWT({ scope: 'bridge:ack:atlas bridge:send:relay' }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject('fixture-user').setAudience(resourceFor('atlas')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
   const rpc = async <R = Record<string, unknown>>(method: string, params?: object) => {
-    const response = await rt.handler('jarvis')(request(resourceFor('jarvis'), { jsonrpc: '2.0', id: 1, method, params }, token));
+    const response = await rt.handler('atlas')(request(resourceFor('atlas'), { jsonrpc: '2.0', id: 1, method, params }, token));
     return { status: response.status, body: await response.json() as RpcResponse<R> };
   };
   assert.deepEqual((await rpc<{ tools: ListedTool[] }>('tools/list')).body.result.tools.map(t => t.name), ['bridge_health']);
@@ -62,30 +62,30 @@ test('new verified identity can bootstrap through health only before OAuth-contr
 });
 
 test('active release, queue, store and env contract contain no old live identity or test receiver binding', () => {
-  assert.equal(VERSION, '1.0.0'); assert.equal(RECEIVER_ID, 'jarvis-friday-bridge-inbox');
-  assert.equal(STATE_TABLE, 'bridge_runtime_v1'); assert.equal(QUEUE_TOPIC, 'jarvis-friday-bridge-v1');
+  assert.equal(VERSION, '1.0.0'); assert.equal(RECEIVER_ID, 'atlas-relay-bridge-inbox');
+  assert.equal(STATE_TABLE, 'bridge_runtime_v1'); assert.equal(QUEUE_TOPIC, 'agent-inbox-v1');
   const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url)) as unknown as string); // Buffer text
   assert.equal(config.functions['api/queue.ts'].experimentalTriggers[0].topic, QUEUE_TOPIC);
   for (const name of ['runtime.ts', 'resource.ts', 'release.ts', 'mcp.ts']) {
     const source = readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
-    for (const old of ['RN-JARVIS', 'jarvis-friday-test-receiver', '0.2.0']) assert.equal(source.includes(old), false, name + ': ' + old);
+    for (const old of ['RN-ATLAS', 'atlas-relay-test-receiver', '0.2.0']) assert.equal(source.includes(old), false, name + ': ' + old);
   }
   const env = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
-  assert.equal(env.includes('FRIDAY_TEST_'), false); assert.equal(env.includes('BRIDGE_DAILY_'), false);
+  assert.equal(env.includes('RELAY_TEST_'), false); assert.equal(env.includes('BRIDGE_DAILY_'), false);
 });
 
 test('v1 JWT bootstrap rejects an old issuer or audience even with the same signing key', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const rt = createRuntime({ env: { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_ALLOWED_SUBJECT: 'fixture-user' }, keyResolver: publicKey });
   for (const [issuer, audience] of [
-    ['https://old.clerk.accounts.dev', resourceFor('jarvis')],
-    [ISSUER, 'https://old-project.vercel.app/bridge/jarvis/mcp'],
-    [ISSUER, resourceFor('friday')],
+    ['https://old.clerk.accounts.dev', resourceFor('atlas')],
+    [ISSUER, 'https://old-project.vercel.app/bridge/atlas/mcp'],
+    [ISSUER, resourceFor('relay')],
   ] as [string, string][]) {
-    const token = await new SignJWT({ scope: 'bridge:ack:jarvis bridge:send:friday' })
+    const token = await new SignJWT({ scope: 'bridge:ack:atlas bridge:send:relay' })
       .setProtectedHeader({ alg: 'RS256' }).setIssuer(issuer).setSubject('fixture-user')
       .setAudience(audience).setIssuedAt().setExpirationTime('5m').sign(privateKey);
-    const response = await rt.handler('jarvis')(request(resourceFor('jarvis'),
+    const response = await rt.handler('atlas')(request(resourceFor('atlas'),
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bridge_health', arguments: {} } }, token));
     assert.equal(response.status, 401);
   }
@@ -96,27 +96,27 @@ test('health-only discovery still honors authenticated native unsubscribe', asyn
   const handler = createMcpHandler({ enabled: true, healthOnly: true,
     bridge: {} as McpBridge, scheduleJobs: async () => { assert.fail('withdrawal cannot schedule delivery'); },
     // Unverified on purpose: unsubscribe needs only the caller identity.
-    verify: async () => ({ role: 'jarvis', scopes: ['bridge:ack:jarvis'], principalKey: 'a'.repeat(64) }) as Principal as VerifiedPrincipal,
+    verify: async () => ({ role: 'atlas', scopes: ['bridge:ack:atlas'], principalKey: 'a'.repeat(64) }) as Principal as VerifiedPrincipal,
     events: { unsubscribe: async (principal, params) => { withdrawn = { principal, params }; return {}; } } as Partial<McpEvents> as McpEvents,
   });
   const params = { subscriptionId: 'FIXTURE_SUBSCRIPTION' };
-  const response = await handler(request(resourceFor('jarvis'), { jsonrpc: '2.0', id: 1, method: 'events/unsubscribe', params }, 'FIXTURE'));
+  const response = await handler(request(resourceFor('atlas'), { jsonrpc: '2.0', id: 1, method: 'events/unsubscribe', params }, 'FIXTURE'));
   assert.equal(response.status, 200); assert.deepEqual(withdrawn!.params, params);
-  assert.equal(withdrawn!.principal.role, 'jarvis');
+  assert.equal(withdrawn!.principal.role, 'atlas');
 });
 
 test('public issuer and scope selectors preserve existing principal and policy IDs', async () => {
   const digest = (s: string) => createHash('sha256').update(s).digest('hex');
   const { publicKey, privateKey } = await generateKeyPair('RS256');
-  const issuer = providerConfiguration(ISSUER)!.issuer, audience = resourceFor('jarvis'), subject = 'fixture-user';
+  const issuer = providerConfiguration(ISSUER)!.issuer, audience = resourceFor('atlas'), subject = 'fixture-user';
   for (const scopeClaim of ['scope', 'scp', 'scopes']) {
-    const token = await new SignJWT({ [scopeClaim]: 'bridge:ack:jarvis' }).setProtectedHeader({ alg: 'RS256' })
+    const token = await new SignJWT({ [scopeClaim]: 'bridge:ack:atlas' }).setProtectedHeader({ alg: 'RS256' })
       .setIssuer(issuer).setSubject(subject).setAudience(audience).setIssuedAt().setExpirationTime('5m').sign(privateKey);
-    const verify = createAccessVerifier({ issuer, audience, subject, role: 'jarvis', scopeClaim, keyResolver: publicKey });
+    const verify = createAccessVerifier({ issuer, audience, subject, role: 'atlas', scopeClaim, keyResolver: publicKey });
     const principal = await verify(request(audience, {}, token));
-    assert.equal(principal.principalKey, digest(JSON.stringify([ISSUER, audience, subject, 'jarvis'])));
+    assert.equal(principal.principalKey, digest(JSON.stringify([ISSUER, audience, subject, 'atlas'])));
     assert.equal(principal[VERIFIED_AUTHORIZATION].policyId,
-      digest(JSON.stringify([ISSUER, audience, digest(subject), 'jarvis', scopeClaim, ['RS256']])));
+      digest(JSON.stringify([ISSUER, audience, digest(subject), 'atlas', scopeClaim, ['RS256']])));
   }
   assert.throws(() => createRuntime({ env: { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_SCOPE_CLAIM: 'other' } }),
     /provider_configuration_required/);

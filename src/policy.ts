@@ -5,19 +5,11 @@ import { CONFIG, PEER_IDS } from './config.ts';
 import type { PeerScopes } from './config.ts';
 import type { JsonObject, Principal, ProbeEnvelope, ProbeKind, Role, VerifiedAuthorization, VerifiedPrincipal } from './types.ts';
 
+import { BridgeError } from './error.ts';
+export { BridgeError, type BridgeErrorDetails } from './error.ts';
+
 // Resource-server verification only. The OAuth provider owns PKCE, consent,
 // issuance and refresh. No authorization server, signing key or token issuer exists here.
-export type BridgeErrorDetails = Readonly<Record<string, unknown>>;
-export class BridgeError extends Error {
-  declare code: string;
-  declare status: number;
-  declare details: BridgeErrorDetails | undefined;
-  // Set only on the events callback verification error (JSON-RPC mapping).
-  declare rpcCode?: number;
-  declare reason?: string;
-  // details: optional fixed ID fields for conflicts that redirect the caller.
-  constructor(code: string, status: number, details: BridgeErrorDetails | undefined = undefined) { super(code); this.code = code; this.status = status; this.details = details; }
-}
 // Explicitly typed so a bare reject(...) statement narrows control flow.
 const reject: (code: string, status?: number) => never = (code, status = 400) => { throw new BridgeError(code, status); };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -26,9 +18,8 @@ export const parseEnvelopeTime = (value: unknown): number => typeof value === 's
 const ROLES = PEER_IDS;
 // Per peer: probe = bridge:send:<counterpart>, ack = bridge:ack:<self>.
 export const SCOPES = CONFIG.scopes;
-// Fixed wire markers of the synthetic probe envelope (kind probe/ack). They are
-// constants, not deployment identity, so stored probes stay verifiable.
-export const SYNTHETIC_TEST_ID = 'RN-JARVIS-FRIDAY-SYNTHETIC';
+// Preserve the configured test ID when completing a stored synthetic probe.
+export const SYNTHETIC_TEST_ID = CONFIG.probeId;
 export const SYNTHETIC_MARKER = 'RN-SYNTHETIC-NO-ACTIONS';
 export const VERIFIED_AUTHORIZATION = Symbol('verified bridge authorization');
 // Internal adapter evidence; JSON requests and HTTP bodies cannot supply it.

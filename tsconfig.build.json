@@ -10,6 +10,6 @@
     "src/**/*.ts",
     "api/**/*.ts",
     "scripts/**/*.ts",
-    "cloudflare/**/*.ts"
+    "adapters/**/*.ts"
   ]
 }

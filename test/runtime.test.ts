@@ -53,9 +53,9 @@ test('activation entrypoint assembles once on MCP requests with fixed purge-off 
     const origin = ${JSON.stringify(ORIGIN)};
     assert.equal(calls.length, 0);
     assert.equal((await handle(new Request(origin + '/health'))).status, 200);
-    assert.equal((await handle(new Request(origin + '/bridge/jarvis/mcp', { method: 'POST' }))).status, 401);
+    assert.equal((await handle(new Request(origin + '/bridge/atlas/mcp', { method: 'POST' }))).status, 401);
     assert.equal(calls.length, 0);
-    for (const role of ['jarvis', 'friday', 'jarvis']) {
+    for (const role of ['atlas', 'relay', 'atlas']) {
       const response = await handle(new Request(origin + '/bridge/' + role + '/mcp', {
         method: 'POST', headers: { authorization: 'Bearer OFFLINE_ROUTER_FIXTURE' }
       }));
@@ -67,7 +67,7 @@ test('activation entrypoint assembles once on MCP requests with fixed purge-off 
   `, stdio: ['pipe', 'pipe', 'pipe'] });
 });
 test('public discovery challenges both resources and describes only the real provider', async () => {
-  for (const role of ['friday', 'jarvis']) {
+  for (const role of ['relay', 'atlas']) {
     const r = await handle(request(`/bridge/${role}/mcp`));
     assert.equal(r.status, 401); assert.equal(r.headers.get('www-authenticate'), `Bearer resource_metadata="${metadataFor(role)}"`);
     const metadata = await (await handle(new Request(metadataFor(role)))).json() as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
@@ -77,36 +77,36 @@ test('public discovery challenges both resources and describes only the real pro
   }
 });
 test('configuration gaps cannot accept a bearer or enable delivery', async () => {
-  const r = await handle(request('/bridge/friday/mcp', { headers: { ...headers, authorization: 'Bearer fixture' } }));
+  const r = await handle(request('/bridge/relay/mcp', { headers: { ...headers, authorization: 'Bearer fixture' } }));
   assert.equal(r.status, 503); assert.deepEqual(await r.json(), { error: 'bridge_configuration_required' });
   const rt = createRuntime({ env: {}, queueClient: {} as RuntimeQueueClient });
-  assert.throws(() => rt.handler('friday'), /provider_contract_verification_required/);
+  assert.throws(() => rt.handler('relay'), /provider_contract_verification_required/);
 });
 test('contract observation verifies JWT policy but always503 and never emits tokens or private claims', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256'); const observations: Observed[] = [];
   const subject = 'fixture-private-subject';
-  const token = await new SignJWT({ scopes: ['bridge:send:jarvis', 'bridge:ack:friday', 'offline_access'], email: 'fixture-private@example.test' })
-    .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject(subject).setAudience(resourceFor('friday'))
+  const token = await new SignJWT({ scopes: ['bridge:send:atlas', 'bridge:ack:relay', 'offline_access'], email: 'fixture-private@example.test' })
+    .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject(subject).setAudience(resourceFor('relay'))
     .setIssuedAt().setExpirationTime('5m').sign(privateKey);
-  const observe = createContractObserver({ issuer: ISSUER, audience: resourceFor('friday'), role: 'friday',
+  const observe = createContractObserver({ issuer: ISSUER, audience: resourceFor('relay'), role: 'relay',
     keyResolver: publicKey, emit: facts => observations.push(facts) });
-  const req = request('/bridge/friday/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
+  const req = request('/bridge/relay/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
   assert.equal((await observe(req)).status, 503); assert.equal(observations[0]!.verified, true);
   assert.equal(observations[0]!.subjectDigest, createHash('sha256').update(subject).digest('hex'));
   assert.deepEqual((observations[0]!.claims as { name: string }[]).find(x => x.name === 'scopes'),
     { name: 'scopes', form: 'array', probeScope: true, ackScope: true, offlineScope: true });
   const output = JSON.stringify(observations);
   for (const privateValue of [token, subject, 'fixture-private@example.test']) assert.equal(output.includes(privateValue), false);
-  const wrongAudience = createContractObserver({ issuer: ISSUER, audience: resourceFor('jarvis'), role: 'jarvis',
+  const wrongAudience = createContractObserver({ issuer: ISSUER, audience: resourceFor('atlas'), role: 'atlas',
     keyResolver: publicKey, emit: facts => observations.push(facts) });
-  assert.equal((await wrongAudience(req)).status, 503); assert.deepEqual(observations.at(-1), { verified: false, role: 'jarvis', rejectedCheck: 'aud' });
+  assert.equal((await wrongAudience(req)).status, 503); assert.deepEqual(observations.at(-1), { verified: false, role: 'atlas', rejectedCheck: 'aud' });
 });
 test('subject digest pins exactly one identity and configurable verified scope claim without changing principal identity', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256'); const subject = 'fixture-subject';
-  const token = await new SignJWT({ scopes: ['bridge:send:jarvis', 'bridge:ack:friday'] }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject(subject).setAudience(resourceFor('friday')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
-  const options = { issuer: ISSUER, audience: resourceFor('friday'), role: 'friday', keyResolver: publicKey, scopeClaim: 'scopes' };
-  const req = request('/bridge/friday/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
+  const token = await new SignJWT({ scopes: ['bridge:send:atlas', 'bridge:ack:relay'] }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject(subject).setAudience(resourceFor('relay')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  const options = { issuer: ISSUER, audience: resourceFor('relay'), role: 'relay', keyResolver: publicKey, scopeClaim: 'scopes' };
+  const req = request('/bridge/relay/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
   const hashed = await createAccessVerifier({ ...options, subjectHash: createHash('sha256').update(subject).digest('hex') })(req);
   const literal = await createAccessVerifier({ ...options, subject })(req);
   assert.equal(hashed.principalKey, literal.principalKey); assert.deepEqual(hashed.scopes, literal.scopes);
@@ -115,23 +115,23 @@ test('subject digest pins exactly one identity and configurable verified scope c
   assert.throws(() => createAccessVerifier({ ...options, subject, scopeClaim: 'arbitrary_claim' }), /provider_configuration_required/);
 });
 test('cross-origin bridge request fails before handler or authorization discovery', async () => {
-  assert.equal((await handle(request('/bridge/friday/mcp', { headers: { ...headers, origin: 'https://other.example' } }))).status, 403);
+  assert.equal((await handle(request('/bridge/relay/mcp', { headers: { ...headers, origin: 'https://other.example' } }))).status, 403);
 });
 test('optional timing evidence exposes only verified timestamps and cannot change authorization', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const observations: TimingObservation[] = [], now = Math.floor(Date.now() / 1000);
-  const token = await new SignJWT({ scope: 'bridge:ack:friday', email: 'private@example.test', extra: 'private-claim' })
+  const token = await new SignJWT({ scope: 'bridge:ack:relay', email: 'private@example.test', extra: 'private-claim' })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject('private-subject')
-    .setAudience(resourceFor('friday')).setIssuedAt(now).setExpirationTime(now + 300).sign(privateKey);
-  const options = { issuer: ISSUER, audience: resourceFor('friday'), subject: 'private-subject',
-    role: 'friday', keyResolver: publicKey, observeTiming: (facts: TimingObservation) => observations.push(facts) };
-  const req = request('/bridge/friday/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
+    .setAudience(resourceFor('relay')).setIssuedAt(now).setExpirationTime(now + 300).sign(privateKey);
+  const options = { issuer: ISSUER, audience: resourceFor('relay'), subject: 'private-subject',
+    role: 'relay', keyResolver: publicKey, observeTiming: (facts: TimingObservation) => observations.push(facts) };
+  const req = request('/bridge/relay/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } });
   const principal = await createAccessVerifier(options)(req);
-  assert.deepEqual(observations, [{ role: 'friday', issuedAt: now, expiresAt: now + 300 }]);
+  assert.deepEqual(observations, [{ role: 'relay', issuedAt: now, expiresAt: now + 300 }]);
   assert.deepEqual(Object.keys(principal).sort(), ['principalKey', 'role', 'scopes']);
   for (const value of [token, 'private-subject', 'private@example.test', 'private-claim'])
     assert.equal(JSON.stringify(observations).includes(value), false);
-  await assert.rejects(createAccessVerifier({ ...options, audience: resourceFor('jarvis') })(req), /unauthorized/);
+  await assert.rejects(createAccessVerifier({ ...options, audience: resourceFor('atlas') })(req), /unauthorized/);
   await assert.rejects(createAccessVerifier({ ...options, subject: 'other' })(req), /forbidden_subject/);
   assert.equal(observations.length, 1);
   const throwing = await createAccessVerifier({ ...options, observeTiming() { throw Error('fixture'); } })(req);
@@ -141,16 +141,16 @@ test('catch-all routing excludes the actual queue function path', () => {
   const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url)) as unknown as string); // Buffer text
   const catchAll = new RegExp('^' + config.rewrites[0].source + '$');
   assert.equal(catchAll.test('/api/queue'), false);
-  for (const path of ['/health', '/mcp', '/bridge/friday/mcp', '/bridge/jarvis/mcp', '/oauth-diag/public/mcp']) {
+  for (const path of ['/health', '/mcp', '/bridge/relay/mcp', '/bridge/atlas/mcp', '/oauth-diag/public/mcp']) {
     assert.equal(catchAll.test(path), true);
   }
   assert.equal(config.functions['api/queue.ts'].experimentalTriggers[0].topic, TOPIC);
   assert.equal(config.functions['api/queue.ts'].experimentalTriggers[0].maxDeliveries, 20);
 });
 test('v1 health is clean and all legacy probe/diagnostic/token routes are absent', async () => {
-  const base = new URL(resourceFor('jarvis')).origin;
+  const base = new URL(resourceFor('atlas')).origin;
   const health = await (await handle(new Request(base + '/health'))).json() as Record<string, unknown>;
-  assert.equal(health.service, 'Jarvis Friday Bridge'); assert.equal(health.version, '1.0.0');
+  assert.equal(health.service, 'Atlas Relay Bridge'); assert.equal(health.version, '1.0.0');
   assert.equal(health.authenticationRequired, true); assert.equal('messageDelivery' in health, false);
   for (const path of ['/mcp', '/oauth-diag/public/mcp', '/oauth-diag/dcr/token', '/.well-known/oauth-authorization-server'])
     assert.equal((await handle(request(path))).status, 404);
@@ -162,11 +162,11 @@ test('runtime requires real subject/claim contract, verifies audience, and block
   const rt = createRuntime({ env: { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_ALLOWED_SUBJECT: 'fixture-subject',
     DATABASE_URL: 'postgresql://fixture:fixture@fixture.neon.tech/neondb?sslmode=require' }, Pool: FakePool as unknown as RuntimePoolConstructor,
     keyResolver: publicKey, queueClient: {} as RuntimeQueueClient });
-  const token = await new SignJWT({ scope: 'bridge:send:jarvis bridge:ack:friday' }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject('fixture-subject').setAudience(resourceFor('friday')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
-  const handler = rt.handler('friday');
+  const token = await new SignJWT({ scope: 'bridge:send:atlas bridge:ack:relay' }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject('fixture-subject').setAudience(resourceFor('relay')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  const handler = rt.handler('relay');
   assert.equal(poolOptions, undefined); // Discovery/health never initialize storage.
-  const call = (method: string, params?: object) => handler(request('/bridge/friday/mcp', { headers: { ...headers, authorization: `Bearer ${token}` },
+  const call = (method: string, params?: object) => handler(request('/bridge/relay/mcp', { headers: { ...headers, authorization: `Bearer ${token}` },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }));
   assert.equal((await (await call('tools/list')).json() as RpcResponse<{ tools: ListedTool[] }>).result.tools.length, 6);
   const response = await call('tools/call', { name: 'bridge_message_send', arguments: {} });
@@ -178,10 +178,10 @@ test('runtime requires real subject/claim contract, verifies audience, and block
   const unavailable = (await lookup.json() as RpcResponse<ToolCallResult>).result;
   assert.equal(unavailable.isError, true); assert.deepEqual(unavailable.structuredContent, { error: 'storage_unavailable' });
   assert.equal(new URL(poolOptions!.connectionString).searchParams.get('sslmode'), 'verify-full');
-  const wrong = await rt.handler('jarvis')(request('/bridge/jarvis/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } }));
+  const wrong = await rt.handler('atlas')(request('/bridge/atlas/mcp', { headers: { ...headers, authorization: `Bearer ${token}` } }));
   assert.equal(wrong.status, 401);
 });
-test('runtime bounds Jarvis subscription by verified expiry and durable denial while sends and queue remain disabled', async () => {
+test('runtime bounds Atlas subscription by verified expiry and durable denial while sends and queue remain disabled', async () => {
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   let document: BridgeState = emptyState(), challenges = 0, queueSends = 0;
   class FakePool {
@@ -201,19 +201,19 @@ test('runtime bounds Jarvis subscription by verified expiry and durable denial w
       challenges++; const body = JSON.parse(req.body); assert.equal(body.type, 'verification');
       return { status: 200, body: JSON.stringify({ challenge: body.challenge }) };
     } });
-  const token = await new SignJWT({ scope: 'bridge:ack:jarvis bridge:send:friday' }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject('fixture-subject').setAudience(resourceFor('jarvis')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
-  const handler = rt.handler('jarvis');
-  const rpc = (method: string, params?: object) => handler(request('/bridge/jarvis/mcp', { headers: { ...headers, authorization: `Bearer ${token}` },
+  const token = await new SignJWT({ scope: 'bridge:ack:atlas bridge:send:relay' }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject('fixture-subject').setAudience(resourceFor('atlas')).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+  const handler = rt.handler('atlas');
+  const rpc = (method: string, params?: object) => handler(request('/bridge/atlas/mcp', { headers: { ...headers, authorization: `Bearer ${token}` },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }));
-  const subscribed = await (await rpc('events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' },
+  const subscribed = await (await rpc('events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' },
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') }, ttlMs: null })).json() as RpcResponse<{ refreshBefore: string }>;
   assert.ok(Date.parse(subscribed.result.refreshBefore) <= Date.now() + 300000); assert.equal(challenges, 1);
   assert.equal(Object.keys(document.subscriptions).length, 1);
   assert.equal(Object.values(document.subscriptions)[0]!.active, true);
   // A minimal durable denial record: only its presence is checked.
   document.resourceDenials = { [Object.values(document.subscriptions)[0]!.owner]: { status: 'denied' } as ResourceDenial };
-  const denied = await rpc('events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' },
+  const denied = await rpc('events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' },
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') }, ttlMs: null });
   assert.equal(denied.status, 403); assert.equal((await denied.json() as RpcResponse).error.message, 'access_revoked');
   assert.equal(challenges, 1); assert.equal(Object.keys(document.subscriptions).length, 1);

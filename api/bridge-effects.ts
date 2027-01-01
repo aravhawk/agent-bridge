@@ -1,5 +1,5 @@
-import { createEffectHandler, createHandoverHandler } from '../cloudflare/effects.ts';
-import { createVercelQueueClient } from '../cloudflare/vercel.ts';
+import { createEffectHandler, createHandoverHandler } from '../adapters/effects.ts';
+import { createVercelQueueClient } from '../adapters/vercel.ts';
 
 export function bridgeEffects(env: NodeJS.ProcessEnv, queue: Parameters<typeof createEffectHandler>[0]['queue']) {
   let handler: ReturnType<typeof createEffectHandler> | undefined;

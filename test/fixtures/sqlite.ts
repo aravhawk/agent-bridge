@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { SQLiteStore } from '../../cloudflare/sqlite-store.ts';
-import type { TransactionStorage } from '../../cloudflare/sqlite-store.ts';
+import { SQLiteStore } from '../../adapters/sqlite-store.ts';
+import type { TransactionStorage } from '../../adapters/sqlite-store.ts';
 
 export function sqlite(file = ':memory:', identity = 'test:postgres') {
   const db = new DatabaseSync(file);

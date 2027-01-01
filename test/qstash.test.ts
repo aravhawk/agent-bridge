@@ -182,9 +182,9 @@ async function fixture(changes: Record<string, string | undefined> = {}) {
   const env: Record<string, string | undefined> = { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_DELIVERY_ENABLED: 'true',
     BRIDGE_SUBSCRIPTIONS_ENABLED: 'true', BRIDGE_SUBSCRIPTION_STORAGE_KEY: randomBytes(32).toString('base64'),
     DATABASE_URL: 'postgresql://fixture.neon.tech/neondb?sslmode=require', BRIDGE_RECEIVER_POLICY: 'inbox-v1',
-    FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true', FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox',
-    FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/event', FRIDAY_WEBHOOK_KEY: 'FIXTURE_ONLY',
-    BRIDGE_WAKE_SYNC_RECIPIENTS: 'friday', ...QSTASH, ...changes };
+    RELAY_WEBHOOK_CONTRACT_VERIFIED: 'true', RELAY_RECEIVER_ID: 'atlas-relay-bridge-inbox',
+    RELAY_WEBHOOK_URL: 'https://receiver.example.test/event', RELAY_WEBHOOK_KEY: 'FIXTURE_ONLY',
+    BRIDGE_WAKE_SYNC_RECIPIENTS: 'relay', ...QSTASH, ...changes };
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   const rt = createRuntime({ env, Pool: Pool as unknown as RuntimePoolConstructor, keyResolver: publicKey, clock: () => now,
     queueClient: { async send(...args: SendArgs) { if (faults.send?.(args)) throw Error('FIXTURE_QUEUE_FAULT'); sends.push(args); },
@@ -192,14 +192,14 @@ async function fixture(changes: Record<string, string | undefined> = {}) {
     transportFactory: () => async (_url: string, req: TransportRequest): Promise<TransportResponse> => { const body = JSON.parse(req.body); posts.push(body);
       return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }; } });
   const tokens: Record<string, string> = {};
-  for (const role of ['jarvis', 'friday']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
+  for (const role of ['atlas', 'relay']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime('30d').sign(privateKey);
   const rpc = async (role: string, method: string, params: object): Promise<RpcResponse<ToolCallResult<Record<string, unknown>>>> => (await (await rt.handler(role)(new Request(resourceFor(role), { method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens[role] },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }))).json() as RpcResponse<ToolCallResult<Record<string, unknown>>>);
   const call = async <T = Record<string, unknown>>(role: string, name: string, args?: object): Promise<T> =>
     (await rpc(role, 'tools/call', { name, arguments: args })).result.structuredContent as T;
-  await rpc('jarvis', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await rpc('atlas', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   // A QStash-style delivery: the request URL is whatever the platform says;
   // only the configured destination is trusted.
@@ -209,7 +209,7 @@ async function fixture(changes: Record<string, string | undefined> = {}) {
       headers: { 'upstash-signature': signature ?? await sign({ at: now }), 'content-type': 'application/json',
         'upstash-message-id': 'msg_unsigned', 'upstash-retried': '0', ...headers },
       ...(method === 'GET' || method === 'HEAD' ? {} : { body, duplex: 'half' }) } as RequestInit));
-  const sync = (extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(now),
+  const sync = (extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'status', sentAt: iso(now),
     expiresAt: iso(now + 6 * HOUR), threadId: randomUUID(), route: 'inbox', text: 'Fixture runtime status', class: 'sync', ...extra });
   return { rt, env, call, deliver, sends, posts, faults, document: () => document, connects: () => connects, sync,
     set: (ms: number) => { now = ms; }, now: () => now,
@@ -219,7 +219,7 @@ const dispatched = (f: { sends: SendArgs[] }) => f.sends.map(a => a[1]).filter(p
 
 test('qstash route: a verified tick runs the flush; bad requests fail closed before storage with non-retryable 489', async () => {
   const f = await fixture();
-  for (const subject of ['A', 'B']) assert.equal((await f.call<SendResult>('jarvis', 'bridge_message_send', f.sync({ subject }))).delivery, 'batched');
+  for (const subject of ['A', 'B']) assert.equal((await f.call<SendResult>('atlas', 'bridge_message_send', f.sync({ subject }))).delivery, 'batched');
   f.set(noon + 5 * MINUTE); f.sends.length = 0;
   const before = f.connects();
   for (const [name, request, status, code] of [
@@ -274,7 +274,7 @@ test('qstash route: unconfigured keys, destination or a key withdrawn during the
 
 test('qstash route: a replayed delivery is a no-op; overlapping ticks wake once', async () => {
   const f = await fixture();
-  await f.call<SendResult>('jarvis', 'bridge_message_send', f.sync({ subject: 'A' }));
+  await f.call<SendResult>('atlas', 'bridge_message_send', f.sync({ subject: 'A' }));
   f.set(noon + 5 * MINUTE); f.sends.length = 0;
   const signature = await sign({ at: noon + 5 * MINUTE });
   const [a, b] = await Promise.all([f.deliver({ signature: await sign({ at: noon + 5 * MINUTE }) }), f.deliver({ signature })]);
@@ -293,11 +293,11 @@ test('qstash route: a replayed delivery is a no-op; overlapping ticks wake once'
 test('qstash route: after a long outage one tick catches up every pending item and overdue outbox job; caps unchanged', async () => {
   const f = await fixture();
   const ids: string[] = [];
-  for (let i = 0; i < 6; i++) { const m = f.sync({ subject: `s${i}` }); ids.push(m.id); await f.call<SendResult>('jarvis', 'bridge_message_send', m); f.set(f.now() + 7 * MINUTE); }
-  // A direct WAKE (Friday -> Jarvis) whose immediate dispatch was lost: its job stays pending in the outbox.
-  const wake = { ...f.sync({ from: 'friday', to: 'jarvis', subject: 'urgent' }), expiresAt: iso(f.now() + HOUR) };
+  for (let i = 0; i < 6; i++) { const m = f.sync({ subject: `s${i}` }); ids.push(m.id); await f.call<SendResult>('atlas', 'bridge_message_send', m); f.set(f.now() + 7 * MINUTE); }
+  // A direct WAKE (Relay -> Atlas) whose immediate dispatch was lost: its job stays pending in the outbox.
+  const wake = { ...f.sync({ from: 'relay', to: 'atlas', subject: 'urgent' }), expiresAt: iso(f.now() + HOUR) };
   delete wake.class;
-  const sent = await f.call<SendResult>('friday', 'bridge_message_send', wake);
+  const sent = await f.call<SendResult>('relay', 'bridge_message_send', wake);
   const jobId = f.document().messages[sent.messageId]!.jobIds[0];
   assert.equal(f.document().jobs[jobId!]!.state, 'pending');
   f.sends.length = 0;
@@ -311,18 +311,18 @@ test('qstash route: after a long outage one tick catches up every pending item a
   assert.deepEqual([...batch.itemIds].sort(), [...ids].sort(), 'every queued item in one batch, none collapsed or dropped');
   assert.ok((out.outboxRescheduled as number) >= 1, 'the stranded WAKE job is re-offered');
   assert.ok(f.sends.some(args => args[1].jobId === jobId));
-  assert.equal(f.document().syncQueues!.friday!.flushCount, 1, 'one daily-cap slot used');
+  assert.equal(f.document().syncQueues!.relay!.flushCount, 1, 'one daily-cap slot used');
   assert.ok(OUTBOX_RECONCILE_GRACE_MS >= 5 * MINUTE);
 });
 
 test('qstash readiness: one boolean; no key, destination or token is ever reported', async () => {
   const f = await fixture();
-  const health = await f.call<HealthView>('friday', 'bridge_health', {});
+  const health = await f.call<HealthView>('relay', 'bridge_health', {});
   assert.equal(health.readiness.wakeSync.flushScheduleConfigured, true);
   const text = JSON.stringify(health);
   for (const secret of [CURRENT, NEXT, DEST]) assert.equal(text.includes(secret), false);
   const g = await fixture({ QSTASH_NEXT_SIGNING_KEY: undefined });
-  assert.equal((await g.call<HealthView>('friday', 'bridge_health', {})).readiness.wakeSync.flushScheduleConfigured, false);
+  assert.equal((await g.call<HealthView>('relay', 'bridge_health', {})).readiness.wakeSync.flushScheduleConfigured, false);
 });
 
 test('qstash replay cache: every accepted jti is representable, including reserved object keys', async () => {
@@ -422,13 +422,13 @@ test('qstash body read: bounded in total time; a stalled or slow-drip body is ca
 
 test('qstash route: a failing outbox job is isolated (the ACK behind it is still offered) and the run is a 503', async () => {
   const f = await fixture();
-  // A Jarvis -> Friday WAKE and a Friday -> Jarvis ACK, both with lost dispatch, long overdue.
+  // A Atlas -> Relay WAKE and a Relay -> Atlas ACK, both with lost dispatch, long overdue.
   const w = { ...f.sync({ subject: 'w' }), expiresAt: iso(f.now() + HOUR) }; delete w.class;
-  const sent = await f.call<SendResult>('jarvis', 'bridge_message_send', w);
-  const read = await f.call<ReadResult>('friday', 'bridge_read', { messageId: sent.messageId });
+  const sent = await f.call<SendResult>('atlas', 'bridge_message_send', w);
+  const read = await f.call<ReadResult>('relay', 'bridge_read', { messageId: sent.messageId });
   assert.ok(read.envelope);
-  const claim = await f.call<ClaimResult>('friday', 'bridge_receipt_claim', { messageId: sent.messageId });
-  const done = await f.call<CompleteResult>('friday', 'bridge_receipt_complete', { messageId: sent.messageId, claimId: claim.claimId,
+  const claim = await f.call<ClaimResult>('relay', 'bridge_receipt_claim', { messageId: sent.messageId });
+  const done = await f.call<CompleteResult>('relay', 'bridge_receipt_complete', { messageId: sent.messageId, claimId: claim.claimId,
     hostedEventId: null, hostedTurnId: null });
   const wakeJob = f.document().messages[sent.messageId]!.jobIds[0]!, ackJob = f.document().messages[done.ackMessageId!]!.jobIds[0]!;
   f.set(f.now() + 20 * MINUTE); f.sends.length = 0;

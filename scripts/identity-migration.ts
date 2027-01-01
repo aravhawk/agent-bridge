@@ -1,6 +1,6 @@
 // Operator library only. No environment, database connection or runtime registration.
 import { createHash } from 'node:crypto';
-import { expandOutbox } from '../src/completion-capacity.ts';
+import { expandOutbox } from '../src/expand-outbox.ts';
 import type { BridgeState, Store, Task } from '../src/types.ts';
 
 export interface Mapping { oldOwner: string; newOwner: string }

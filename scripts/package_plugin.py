@@ -12,10 +12,10 @@ PEER = re.compile(r'[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?')
 parser = argparse.ArgumentParser()
 parser.add_argument('--origin', default=os.environ.get('BRIDGE_PUBLIC_ORIGIN'),
                     help='Deployed public origin (default: $BRIDGE_PUBLIC_ORIGIN)')
-parser.add_argument('--peer', default='jarvis', help='Peer ID this plugin connects as (default: jarvis)')
-parser.add_argument('--counterpart', default='friday', help='The other peer ID (default: friday)')
+parser.add_argument('--peer', required=True, help='Peer ID this plugin connects as')
+parser.add_argument('--counterpart', required=True, help='The other peer ID')
 parser.add_argument('--issuer', required=True, help='Actual approved OAuth issuer origin')
-parser.add_argument('--client-id', '--jarvis-client-id', dest='client_id', required=True,
+parser.add_argument('--client-id', dest='client_id', required=True,
                     help='Verified public OAuth client ID for this peer')
 parser.add_argument('--require-issuer-under-origin', action='store_true',
                     help='Reject an issuer that is not a subdomain of the origin')

@@ -6,7 +6,9 @@ import type { AttachmentRequest, ConsumerOptions, ConsumerResult, DownloadGrant,
 // Fixed managed connector only. No caller-controlled command, flags, server,
 // tool or URL. Existing Codex authentication stays inside Codex; capabilities
 // stay in private pipes / this process, never terminal output or model history.
-const SERVER = 'codex_apps', TOOL = 'jarvis_friday_bridge.bridge_attachment_download';
+const connector = process.env.BRIDGE_CODEX_CONNECTOR ?? 'agent_bridge';
+if (!/^[a-z][a-z0-9_]{0,63}$/.test(connector)) throw new AttachmentClientError('invalid_connector');
+const SERVER = 'codex_apps', TOOL = connector + '.bridge_attachment_download';
 const MAX_PROTOCOL_BYTES = 8 * 1024 * 1024, MAX_STDERR_BYTES = 64 * 1024;
 const fail: (code: string) => never = code => { throw new AttachmentClientError(code); };
 const record = (value: unknown): Record<string, unknown> => {

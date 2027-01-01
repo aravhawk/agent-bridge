@@ -1,31 +1,12 @@
 // Deployment identity, resolved once from the process environment at startup.
 // Request values never reach this module. Secrets and readiness flags are read
-// per runtime (src/runtime.mjs); only public identity and naming live here.
-//
-// Compatibility mode: when BRIDGE_PUBLIC_ORIGIN is unset, every default below
-// reproduces the original two-assistant deployment exactly (origin, peer IDs,
-// OAuth scope strings, protocol ID, tool/readiness/error names, queue topic,
-// issuer and database host constraints). New deployments set
-// BRIDGE_PUBLIC_ORIGIN and BRIDGE_PEERS and get the generic defaults instead.
-// Any individual setting may still be overridden explicitly in either mode.
+// per runtime (src/runtime.ts); only public identity and naming live here.
 
 export const GENERIC_PROTOCOL = 'agent-inbox/1';
-export const LEGACY_PROTOCOL = 'jarvis-friday/1';
-export const PROTOCOLS = Object.freeze([GENERIC_PROTOCOL, LEGACY_PROTOCOL]);
 export const DELIVERY_MODES = Object.freeze(['events', 'webhook']);
 export const WEBHOOK_AUTH_MODES = Object.freeze(['standard-webhooks', 'bearer']);
 
-const COMPAT = Object.freeze({
-  origin: 'https://jarvis-friday-bridge.aravhawk.com',
-  peers: 'jarvis:events,friday:webhook',
-  serviceName: 'Jarvis Friday Bridge',
-  serverName: 'jarvis-friday-bridge',
-  protocol: LEGACY_PROTOCOL,
-  receiverId: 'jarvis-friday-bridge-inbox',
-  requireIssuerUnderOrigin: true,
-  databaseHostSuffix: '.neon.tech',
-});
-const GENERIC = Object.freeze({
+const defaults = Object.freeze({
   serviceName: 'Agent Bridge',
   serverName: 'agent-inbox-bridge',
   protocol: GENERIC_PROTOCOL,
@@ -33,31 +14,32 @@ const GENERIC = Object.freeze({
   requireIssuerUnderOrigin: false,
   databaseHostSuffix: '',
 });
-// Shared by both modes: these must match vercel.json, which cannot read env.
-const DEFAULT_QUEUE_TOPIC = 'jarvis-friday-bridge-v1';
+// Keep the default aligned with the static trigger in vercel.json.
+const DEFAULT_QUEUE_TOPIC = 'agent-inbox-v1';
 const DEFAULT_QUEUE_REGION = 'iad1';
 
-// Externally visible names that mention the webhook peer. Compatibility mode
-// keeps the original identifiers so existing clients, stored state and
-// operator tooling observe no change; generic mode uses neutral equivalents.
-const LEGACY_NAMES = Object.freeze({ prefix: 'friday', diagnosticTool: 'bridge_friday_webhook_diagnostic',
-  senderConfigured: 'fridaySenderConfigured', contractVerified: 'fridayContractVerified',
-  diagnosticArmed: 'fridayWebhookDiagnosticArmed', diagnosticState: 'fridayWebhookDiagnostic', canaryState: 'fridayCanary' });
+// Existing integrations may opt into a namespaced wire and storage contract.
+function webhookNames(prefix: string): NameSet {
+  return Object.freeze({ prefix, diagnosticTool: `bridge_${prefix}_webhook_diagnostic`,
+    senderConfigured: prefix + 'SenderConfigured', contractVerified: prefix + 'ContractVerified',
+    diagnosticArmed: prefix + 'WebhookDiagnosticArmed', diagnosticState: prefix + 'WebhookDiagnostic',
+    canaryState: prefix + 'Canary' });
+}
 const GENERIC_NAMES = Object.freeze({ prefix: 'webhook', diagnosticTool: 'bridge_webhook_diagnostic',
   senderConfigured: 'webhookSenderConfigured', contractVerified: 'webhookContractVerified',
   diagnosticArmed: 'webhookDiagnosticArmed', diagnosticState: 'webhookDiagnostic', canaryState: 'webhookCanary' });
 
 // Per-peer webhook settings and the original variable each one falls back to.
 const WEBHOOK_SETTINGS = Object.freeze({
-  url: ['WEBHOOK_URL', 'FRIDAY_WEBHOOK_URL'],
-  receiverId: ['RECEIVER_ID', 'FRIDAY_RECEIVER_ID'],
-  contractVerified: ['WEBHOOK_CONTRACT_VERIFIED', 'FRIDAY_WEBHOOK_CONTRACT_VERIFIED'],
-  diagnosticFrom: ['DIAGNOSTIC_FROM', 'FRIDAY_WEBHOOK_DIAGNOSTIC_FROM'],
-  diagnosticUntil: ['DIAGNOSTIC_UNTIL', 'FRIDAY_WEBHOOK_DIAGNOSTIC_UNTIL'],
-  canaryMessageId: ['CANARY_MESSAGE_ID', 'FRIDAY_CANARY_MESSAGE_ID'],
-  canaryReturnSubscriptionId: ['CANARY_RETURN_SUBSCRIPTION_ID', 'FRIDAY_CANARY_RETURN_SUBSCRIPTION_ID'],
-  canaryFrom: ['CANARY_FROM', 'FRIDAY_CANARY_FROM'],
-  canaryUntil: ['CANARY_UNTIL', 'FRIDAY_CANARY_UNTIL'],
+  url: ['WEBHOOK_URL', 'WEBHOOK_URL'],
+  receiverId: ['RECEIVER_ID', 'RECEIVER_ID'],
+  contractVerified: ['WEBHOOK_CONTRACT_VERIFIED', 'WEBHOOK_CONTRACT_VERIFIED'],
+  diagnosticFrom: ['DIAGNOSTIC_FROM', 'WEBHOOK_DIAGNOSTIC_FROM'],
+  diagnosticUntil: ['DIAGNOSTIC_UNTIL', 'WEBHOOK_DIAGNOSTIC_UNTIL'],
+  canaryMessageId: ['CANARY_MESSAGE_ID', 'CANARY_MESSAGE_ID'],
+  canaryReturnSubscriptionId: ['CANARY_RETURN_SUBSCRIPTION_ID', 'CANARY_RETURN_SUBSCRIPTION_ID'],
+  canaryFrom: ['CANARY_FROM', 'CANARY_FROM'],
+  canaryUntil: ['CANARY_UNTIL', 'CANARY_UNTIL'],
 } as const);
 
 export type DeliveryMode = 'events' | 'webhook';
@@ -121,41 +103,41 @@ export interface NameSet {
 // A type alias (not an interface) so Object.values() yields string[].
 export type PeerScopes = { readonly probe: string; readonly ack: string };
 export interface BridgeConfig {
-  readonly compat: boolean; readonly origin: string; readonly peerIds: readonly string[];
+  readonly webhookAlias: string | undefined; readonly origin: string; readonly peerIds: readonly string[];
   readonly eventsPeer: string; readonly webhookPeer: string; readonly scopes: Readonly<Record<string, PeerScopes>>;
   readonly webhookEnvPrefix: string; readonly serviceName: string; readonly serverName: string;
-  readonly protocol: string; readonly acceptedProtocols: readonly string[]; readonly receiverId: string;
+  readonly probeId: string; readonly protocol: string; readonly acceptedProtocols: readonly string[]; readonly receiverId: string;
   readonly queueTopic: string; readonly queueRegion: string; readonly requireIssuerUnderOrigin: boolean;
   readonly databaseHostSuffix: string; readonly names: NameSet;
 }
 export function loadConfig(env: Env = process.env): BridgeConfig {
-  const compat = env.BRIDGE_PUBLIC_ORIGIN === undefined;
-  if (!compat && env.BRIDGE_PEERS === undefined) invalid('BRIDGE_PEERS is required when BRIDGE_PUBLIC_ORIGIN is set');
-  const defaults = compat ? COMPAT : GENERIC;
-  // Not compat mode means BRIDGE_PUBLIC_ORIGIN is set.
-  const origin = compat ? COMPAT.origin : publicOrigin(env.BRIDGE_PUBLIC_ORIGIN as string);
-  const [eventsPeer, webhookPeer] = parsePeers(env.BRIDGE_PEERS ?? COMPAT.peers).map(p => p.id) as [string, string]; // two peers, by parsePeers
+  const origin = publicOrigin(env.BRIDGE_PUBLIC_ORIGIN ?? '');
+  const [eventsPeer, webhookPeer] = parsePeers(env.BRIDGE_PEERS).map(p => p.id) as [string, string];
   const peerIds = Object.freeze([eventsPeer, webhookPeer]);
   const counterpart = (id: string) => id === eventsPeer ? webhookPeer : id === webhookPeer ? eventsPeer : undefined;
   // Directional scopes: send names the recipient, ack names the holder.
   const scopes = Object.freeze(Object.fromEntries(peerIds.map(id => [id,
     Object.freeze({ probe: `bridge:send:${counterpart(id)}`, ack: `bridge:ack:${id}` })])));
-  const protocol = choice(env, 'BRIDGE_MESSAGE_PROTOCOL', defaults.protocol, v => PROTOCOLS.includes(v as typeof PROTOCOLS[number]),
-    `must be one of ${PROTOCOLS.join(', ')}`);
   const text = (name: string, fallback: string, pattern: RegExp, message: string) => choice(env, name, fallback, v => pattern.test(v), message);
+  const protocolId = /^[a-z][a-z0-9._-]{0,62}\/[1-9][0-9]{0,5}$/;
+  const protocol = text('BRIDGE_MESSAGE_PROTOCOL', defaults.protocol, protocolId, 'must be a versioned protocol ID');
+  const alias = text('BRIDGE_PROTOCOL_ALIAS', GENERIC_PROTOCOL, protocolId, 'must be a versioned protocol ID');
+  const namespace = text('BRIDGE_WEBHOOK_NAMESPACE', '', /^[a-z][a-z0-9]{0,31}$/, 'must be a lowercase namespace');
   return Object.freeze({
-    compat, origin, peerIds, eventsPeer, webhookPeer, scopes,
+    webhookAlias: namespace ? envKey(namespace) + '_' : undefined,
+    origin, peerIds, eventsPeer, webhookPeer, scopes,
     webhookEnvPrefix: `BRIDGE_PEER_${envKey(webhookPeer)}_`,
     serviceName: text('BRIDGE_SERVICE_NAME', defaults.serviceName, /^[\x20-\x7e]{1,64}$/, 'must be 1-64 printable ASCII characters'),
-    serverName: defaults.serverName,
-    protocol, acceptedProtocols: Object.freeze([protocol, ...PROTOCOLS.filter(p => p !== protocol)]),
+    serverName: text('BRIDGE_SERVER_NAME', defaults.serverName, /^[a-z0-9][a-z0-9._-]{0,63}$/, 'must be a lowercase identifier'),
+    probeId: text('BRIDGE_PROBE_ID', 'AGENT-BRIDGE-SYNTHETIC', /^[A-Za-z0-9_-]{1,64}$/, 'must be a probe identifier'),
+    protocol, acceptedProtocols: Object.freeze([...new Set([protocol, GENERIC_PROTOCOL, alias])]),
     receiverId: text('BRIDGE_RECEIVER_ID', defaults.receiverId, /^[a-z0-9][a-z0-9._-]{0,63}$/, 'must be a lowercase identifier'),
     queueTopic: text('BRIDGE_QUEUE_TOPIC', DEFAULT_QUEUE_TOPIC, /^[A-Za-z0-9_-]{1,128}$/, 'must be a queue topic name'),
     queueRegion: text('BRIDGE_QUEUE_REGION', DEFAULT_QUEUE_REGION, /^[a-z]{3}[0-9]$/, 'must be a Vercel region ID such as iad1'),
     requireIssuerUnderOrigin: flag(env, 'BRIDGE_REQUIRE_ISSUER_UNDER_ORIGIN', defaults.requireIssuerUnderOrigin),
     databaseHostSuffix: text('BRIDGE_DATABASE_HOST_SUFFIX', defaults.databaseHostSuffix,
       /^(?:\.[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$/, 'must be empty or a hostname suffix starting with "."'),
-    names: compat ? LEGACY_NAMES : GENERIC_NAMES,
+    names: namespace ? webhookNames(namespace) : GENERIC_NAMES,
   });
 }
 
@@ -163,18 +145,17 @@ export const CONFIG = loadConfig();
 export const { eventsPeer: EVENTS_PEER, webhookPeer: WEBHOOK_PEER, peerIds: PEER_IDS, names: NAMES } = CONFIG;
 export const counterpart = (id: string | undefined): string | undefined =>
   id === EVENTS_PEER ? WEBHOOK_PEER : id === WEBHOOK_PEER ? EVENTS_PEER : undefined;
-// Error codes that concern the webhook peer, e.g. friday_* or webhook_*.
+// Error codes that concern the webhook peer, using the configured namespace.
 export const peerCode = (suffix: string) => `${NAMES.prefix}_${suffix}`;
 
-// Webhook peer settings from the runtime environment. BRIDGE_PEER_<ID>_* wins;
-// the original FRIDAY_* variables remain accepted. Bearer authentication is
-// the legacy default only when the secret comes from FRIDAY_WEBHOOK_KEY.
+// Only an explicitly configured namespace enables unprefixed legacy settings.
 export type WebhookPeerSettings = Readonly<Record<keyof typeof WEBHOOK_SETTINGS | 'secret' | 'auth', string | undefined>>;
 export function webhookPeerSettings(env: Env, prefix = CONFIG.webhookEnvPrefix): WebhookPeerSettings {
+  const fallback = (suffix: string) => CONFIG.webhookAlias ? env[CONFIG.webhookAlias + suffix] : undefined;
   const settings: Record<string, string | undefined> = Object.fromEntries(Object.entries(WEBHOOK_SETTINGS).map(([field, [suffix, legacy]]) =>
-    [field, env[prefix + suffix] !== undefined ? env[prefix + suffix] : env[legacy]]));
+    [field, env[prefix + suffix] !== undefined ? env[prefix + suffix] : fallback(legacy)]));
   const signed = env[prefix + 'WEBHOOK_SECRET'] !== undefined;
-  settings.secret = signed ? env[prefix + 'WEBHOOK_SECRET'] : env.FRIDAY_WEBHOOK_KEY;
+  settings.secret = signed ? env[prefix + 'WEBHOOK_SECRET'] : fallback('WEBHOOK_KEY');
   settings.auth = env[prefix + 'WEBHOOK_AUTH'] ?? (signed ? 'standard-webhooks' : 'bearer');
   // Exactly the WEBHOOK_SETTINGS fields plus secret and auth.
   return Object.freeze(settings) as WebhookPeerSettings;

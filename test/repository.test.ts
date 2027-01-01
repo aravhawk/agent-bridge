@@ -39,7 +39,7 @@ test('packaging fixture stays temporary and preserves any prepared release artif
   const before = fingerprint();
   const temporary = tempDir('agent-inbox-package-test-');
   const output = join(temporary, 'fixture.zip');
-  const run = (args: string[]) => spawnSync('python3', ['scripts/package_plugin.py', '--output', output, ...args],
+  const run = (args: string[]) => spawnSync('python3', ['scripts/package_plugin.py', '--output', output, '--peer', 'atlas', '--counterpart', 'relay', ...args],
     { cwd, env: { ...process.env, BRIDGE_PUBLIC_ORIGIN: ORIGIN } });
   const client = ['--client-id', 'FIXTURE_PUBLIC_CLIENT'];
   try {
@@ -49,7 +49,7 @@ test('packaging fixture stays temporary and preserves any prepared release artif
     for (const issuer of ['https://127.0.0.1', 'https://auth.localhost', 'https://idp.internal', 'https://login.local'])
       assert.equal(run(['--issuer', issuer, ...client]).status, 2, issuer);
     assert.notEqual(run(['--issuer', 'https://old.clerk.accounts.dev', '--require-issuer-under-origin', ...client]).status, 0);
-    assert.notEqual(run(['--issuer', ISSUER, '--peer', 'jarvis', '--counterpart', 'jarvis', ...client]).status, 0);
+    assert.notEqual(run(['--issuer', ISSUER, '--peer', 'atlas', '--counterpart', 'atlas', ...client]).status, 0);
     assert.equal(existsSync(output), false);
     const result = run(['--issuer', ISSUER, '--require-issuer-under-origin', ...client]);
     assert.equal(result.status, 0, result.stderr.toString());
@@ -59,9 +59,9 @@ test('packaging fixture stays temporary and preserves any prepared release artif
     const packagedLicense = execFileSync('python3', ['-c',
       'import sys,zipfile;sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("agent-inbox-bridge/LICENSE"))', output]);
     const server = rendered.mcpServers['agent-inbox-bridge'], auth = server.extensions['com.openai'].auth;
-    assert.equal(server.url, resourceFor('jarvis')); assert.equal(auth.resource, resourceFor('jarvis'));
+    assert.equal(server.url, resourceFor('atlas')); assert.equal(auth.resource, resourceFor('atlas'));
     assert.equal(auth.authorizationServerBase, ISSUER); assert.equal(auth.client.clientId, 'FIXTURE_PUBLIC_CLIENT');
-    assert.deepEqual(auth.baseScopes, [SCOPES.jarvis!.ack, SCOPES.jarvis!.probe, 'offline_access']);
+    assert.deepEqual(auth.baseScopes, [SCOPES.atlas!.ack, SCOPES.atlas!.probe, 'offline_access']);
     assert.deepEqual(packagedLicense, readFileSync(new URL('../LICENSE', import.meta.url)));
   } finally {
     rmSync(temporary, { recursive: true, force: true });
@@ -73,7 +73,7 @@ test('packaging fixture stays temporary and preserves any prepared release artif
 test('a failed plugin rebuild preserves the complete previous ZIP', () => {
   const cwd = tempDir('agent-inbox-rebuild-'), output = join(cwd, 'release.zip');
   const root = new URL('..', import.meta.url), script = 'scripts/package_plugin.py';
-  const args = [script, '--origin', ORIGIN, '--issuer', ISSUER, '--client-id', 'FIXTURE_PUBLIC_CLIENT', '--output', output];
+  const args = [script, '--peer', 'atlas', '--counterpart', 'relay', '--origin', ORIGIN, '--issuer', ISSUER, '--client-id', 'FIXTURE_PUBLIC_CLIENT', '--output', output];
   execFileSync('python3', args, { cwd: root });
   const before = readFileSync(output);
   // An incomplete source tree fails on the last archive member.

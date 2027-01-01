@@ -12,7 +12,7 @@ import type { QueueClient } from '../src/queue.ts';
 import type { BridgeState, Principal, VerifiedPrincipal } from '../src/types.ts';
 
 const messageId = '00000000-0000-4000-8000-000000000001';
-const eventId = 'evt_' + digest(JSON.stringify([messageId, 'friday']));
+const eventId = 'evt_' + digest(JSON.stringify([messageId, 'relay']));
 const jobId = 'job_' + eventId.slice(4);
 const policyId = 'c'.repeat(64);
 const config = { enabled: true, endpoint: 'https://receiver.example.test/hook',
@@ -20,10 +20,10 @@ const config = { enabled: true, endpoint: 'https://receiver.example.test/hook',
 function fixture(transport: SenderTransport, options: WebhookSenderOptions = {}, snapshot?: BridgeState) {
   let time = 100000;
   const store = new MemoryStore(snapshot);
-  const sender = Object.defineProperty<Principal>({ role: 'jarvis', principalKey: 'a'.repeat(64), scopes: ['bridge:send:friday'] },
+  const sender = Object.defineProperty<Principal>({ role: 'atlas', principalKey: 'a'.repeat(64), scopes: ['bridge:send:relay'] },
     VERIFIED_AUTHORIZATION, { value: { policyId, expiresAt: time + 3600000 } }) as VerifiedPrincipal;
   const seed = () => new Bridge({ store, clock: () => time }).send(sender, { id: messageId,
-    testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'jarvis', to: 'friday', kind: 'probe',
+    testId: 'AGENT-BRIDGE-SYNTHETIC', from: 'atlas', to: 'relay', kind: 'probe',
     sentAt: new Date(time).toISOString(), marker: 'RN-SYNTHETIC-NO-ACTIONS' });
   const makeWorker = (accessAllowed = async () => true) => new DeliveryWorker({ store, clock: () => time,
     enabled: true, policyId, accessAllowed, webhookSender: createWebhookSender({ ...config, ...options, transport }) });
@@ -34,7 +34,7 @@ function fixture(transport: SenderTransport, options: WebhookSenderOptions = {},
 test('one-shot 2xx/4xx/503/timeout outcomes remain terminal and immutable across queue callbacks and restart', async () => {
   for (const scenario of [{ status: 202, error: null }, { status: 400, error: 'permanent_http' },
     { status: 503, error: 'transient_http' }, { status: null, error: 'callback_timeout' },
-    { status: null, error: 'friday_transport_failed', throwsRaw: true }]) {
+    { status: null, error: 'relay_transport_failed', throwsRaw: true }]) {
     let calls = 0;
     const transport = async () => { calls++;
       if (scenario.status === null) {

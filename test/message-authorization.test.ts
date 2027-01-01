@@ -12,18 +12,18 @@ import type { BridgeState, Principal, ResourceDenial, Store, StoredMessage, Tran
 
 type Fixture = ReturnType<typeof fixture>;
 
-const policyIds: Record<string, string> & { jarvis: string; friday: string } = { jarvis: 'c'.repeat(64), friday: 'd'.repeat(64) };
+const policyIds: Record<string, string> & { atlas: string; relay: string } = { atlas: 'c'.repeat(64), relay: 'd'.repeat(64) };
 const error = (code: string) => (e: BridgeError) => e.code === code;
 function fixture() {
   let time = 100000, calls = 0;
   const clock = () => time, store = new MemoryStore();
   const principal = (role: string, expiry = time + 1000) => Object.defineProperty<Principal>({ role,
-    principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64),
-    scopes: role === 'jarvis' ? ['bridge:send:friday', 'bridge:ack:jarvis'] : ['bridge:send:jarvis', 'bridge:ack:friday'] },
+    principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64),
+    scopes: role === 'atlas' ? ['bridge:send:relay', 'bridge:ack:atlas'] : ['bridge:send:atlas', 'bridge:ack:relay'] },
   VERIFIED_AUTHORIZATION, { value: { policyId: policyIds[role], expiresAt: expiry } }) as VerifiedPrincipal;
   const makeBridge = (options: object = {}) => new Bridge({ store, clock, messagePolicyIds: policyIds, ...options });
-  const bridge = makeBridge(), sender = principal('jarvis'), receiver = principal('friday');
-  const input = { id: randomUUID(), testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'jarvis', to: 'friday',
+  const bridge = makeBridge(), sender = principal('atlas'), receiver = principal('relay');
+  const input = { id: randomUUID(), testId: 'AGENT-BRIDGE-SYNTHETIC', from: 'atlas', to: 'relay',
     kind: 'probe', sentAt: new Date(time).toISOString(), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
   const deny = () => store.transaction(s => { s.resourceDenials = { [sender.principalKey]: { status: 'denied' } as ResourceDenial }; });
   const worker = ({ duringTransport, ...options }: { duringTransport?: () => unknown } & Partial<DeliveryWorkerOptions> = {}) => new DeliveryWorker({ store, clock, enabled: true,
@@ -37,26 +37,26 @@ function fixture() {
 
 test('missing or caller-shaped authorization cannot create a message, admission or delivery job', async () => {
   const f = fixture();
-  for (const who of [{ ...f.sender }, { ...f.sender, VERIFIED_AUTHORIZATION: { policyId: policyIds.jarvis, expiresAt: 999999 } },
-    Object.defineProperty({ ...f.sender }, Symbol('VERIFIED_AUTHORIZATION'), { value: { policyId: policyIds.jarvis, expiresAt: 999999 } })]) {
+  for (const who of [{ ...f.sender }, { ...f.sender, VERIFIED_AUTHORIZATION: { policyId: policyIds.atlas, expiresAt: 999999 } },
+    Object.defineProperty({ ...f.sender }, Symbol('VERIFIED_AUTHORIZATION'), { value: { policyId: policyIds.atlas, expiresAt: 999999 } })]) {
     await assert.rejects(f.bridge.send(who, f.input), error('message_authorization_required'));
     assert.deepEqual(f.store.snapshot().messages, {}); assert.deepEqual(f.store.snapshot().jobs, {});
     assert.equal(f.store.snapshot().probeAdmissions, undefined);
   }
 });
 
-test('expired, denied, legacy or mismatched source authority stops queued Friday work despite an allow-true adapter', async () => {
+test('expired, denied, legacy or mismatched source authority stops queued Relay work despite an allow-true adapter', async () => {
   for (const mutate of [
     // Deliberately malformed or withdrawn durable authority.
     (s: BridgeState, f: Fixture) => f.advance(1001), (s: BridgeState, f: Fixture) => { s.resourceDenials = { [f.sender.principalKey]: {} as ResourceDenial }; },
     (s: BridgeState) => { delete (Object.values(s.messages)[0] as Partial<StoredMessage>).authorization; },
     (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.owner = 'invalid'; },
-    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.role = 'friday'; },
+    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.role = 'relay'; },
     (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.resource = 'https://unrelated.example.test'; },
-    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.scope = 'bridge:send:jarvis'; },
-    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.policyId = policyIds.friday; },
+    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.scope = 'bridge:send:atlas'; },
+    (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.policyId = policyIds.relay; },
     (s: BridgeState) => { Object.values(s.messages)[0]!.authorization.expiresAt = 999999; },
-    (s: BridgeState) => { Object.values(s.jobs)[0]!.recipient = 'jarvis'; },
+    (s: BridgeState) => { Object.values(s.jobs)[0]!.recipient = 'atlas'; },
     (s: BridgeState) => { Object.values(s.messages)[0]!.jobIds = []; },
   ]) {
     const f = fixture(), q = await f.bridge.send(f.sender, f.input);
@@ -97,7 +97,7 @@ test('delivery pin is fenced before claim, after async access and after transpor
     const f = fixture(), q = await f.bridge.send(f.sender, f.input);
     const changePin = () => f.store.transaction(s => { s.messages[f.input.id]!.envelope.id = randomUUID(); });
     if (phase === 'claim') await changePin();
-    const result = await f.worker({ probeMessageId: f.input.id, probeSender: 'jarvis',
+    const result = await f.worker({ probeMessageId: f.input.id, probeSender: 'atlas',
       accessAllowed: async () => { if (phase === 'access') await changePin(); return true; },
       duringTransport: async () => { if (phase === 'transport') await changePin(); },
     }).run(q.jobIds[0]!);
@@ -116,7 +116,7 @@ test('the original operator window caps source authority and duplicate fresh tok
   assert.equal(authorization.expiresAt, f.clock() + 100); assert.equal(authorization.tokenExpiresAt, f.clock() + 1000);
   f.advance(101);
   const later = f.makeBridge({ deliveryUntil: f.clock() + 10000 });
-  assert.equal((await later.send(f.principal('jarvis', f.clock() + 10000), f.input)).duplicate, true);
+  assert.equal((await later.send(f.principal('atlas', f.clock() + 10000), f.input)).duplicate, true);
   assert.deepEqual(f.store.snapshot().messages[f.input.id]!.authorization, authorization);
   assert.equal((await f.worker({ deliveryUntil: f.clock() + 10000 }).run(q.jobIds[0]!)).attempted, false);
   assert.equal(f.calls(), 0);
@@ -128,7 +128,7 @@ test('source expiry blocks receipt claim and completion without emitting a new A
     const claim = phase === 'complete' ? await f.bridge.claim(f.receiver, { messageId: f.input.id }) : null;
     f.advance(1001);
     await assert.rejects(phase === 'claim' ? f.bridge.claim(f.receiver, { messageId: f.input.id })
-      : f.bridge.complete(f.principal('friday'), { messageId: f.input.id, claimId: claim!.claimId,
+      : f.bridge.complete(f.principal('relay'), { messageId: f.input.id, claimId: claim!.claimId,
         hostedEventId: null, hostedTurnId: null }), error('message_authorization_inactive'));
     assert.equal(Object.keys(f.store.snapshot().messages).length, 1);
     assert.notEqual(f.store.snapshot().receipts[f.input.id]?.state, 'complete');
@@ -160,7 +160,7 @@ function waitingTransaction(store: Store) {
 test('claim and completion recheck source expiry after a transaction-acquisition wait and never emit a late ACK', async () => {
   for (const operation of ['claim', 'complete']) {
     const f = fixture(); await f.bridge.send(f.sender, f.input);
-    const receiver = f.principal('friday', f.clock() + 120000);
+    const receiver = f.principal('relay', f.clock() + 120000);
     const claim = operation === 'complete' ? await f.bridge.claim(receiver, { messageId: f.input.id }) : null;
     const waiting = waitingTransaction(f.store);
     const bridge = f.makeBridge({ store: waiting });
@@ -175,8 +175,8 @@ test('claim and completion recheck source expiry after a transaction-acquisition
 });
 
 test('receipt lease expiry is checked after acquiring the completion transaction', async () => {
-  const f = fixture(), who = f.principal('friday', f.clock() + 120000);
-  await f.bridge.send(f.principal('jarvis', f.clock() + 120000), f.input);
+  const f = fixture(), who = f.principal('relay', f.clock() + 120000);
+  await f.bridge.send(f.principal('atlas', f.clock() + 120000), f.input);
   const claim = await f.bridge.claim(who, { messageId: f.input.id });
   const waiting = waitingTransaction(f.store), bridge = f.makeBridge({ store: waiting });
   const rejected = assert.rejects(bridge.complete(who, { messageId: f.input.id, claimId: claim!.claimId,

@@ -8,22 +8,22 @@ import type { TransportRequest } from '../src/webhook.ts';
 
 // Nonsecret offline fixtures. No native endpoint, credential or request is used.
 const messageId = '00000000-0000-4000-8000-000000000001';
-const eventId = 'evt_' + digest(JSON.stringify([messageId, 'friday']));
+const eventId = 'evt_' + digest(JSON.stringify([messageId, 'relay']));
 const body = { event: 'bridge.message.received', data: { messageId } };
-const job = { id: 'job_' + eventId.slice(4), eventId, messageId, recipient: 'friday', attempts: 1,
+const job = { id: 'job_' + eventId.slice(4), eventId, messageId, recipient: 'relay', attempts: 1,
   body: JSON.stringify(body) };
 const config = { enabled: true, endpoint: 'https://receiver.example.test/hook?opaque=fixture',
   secret: 'FIXTURE_NOT_A_REAL_KEY', contractVerified: true };
 const code = (name: string) => (e: unknown) => e instanceof BridgeError && e.code === name;
 
-test('Friday sender stays closed without activation and independently verified contract or exact probe ID', () => {
+test('Relay sender stays closed without activation and independently verified contract or exact probe ID', () => {
   assert.throws(() => createWebhookSender(), code('delivery_not_enabled'));
-  assert.throws(() => createWebhookSender({ ...config, contractVerified: false }), code('friday_native_contract_unverified'));
+  assert.throws(() => createWebhookSender({ ...config, contractVerified: false }), code('relay_native_contract_unverified'));
   // A string is not the boolean opt-in.
-  assert.throws(() => createWebhookSender({ ...config, contractVerified: 'true' } as unknown as WebhookSenderOptions), code('friday_native_contract_unverified'));
+  assert.throws(() => createWebhookSender({ ...config, contractVerified: 'true' } as unknown as WebhookSenderOptions), code('relay_native_contract_unverified'));
   for (const probeMessageId of ['', 'caller-selected', messageId.toUpperCase() + 'x']) {
     assert.throws(() => createWebhookSender({ ...config, contractVerified: false, probeMessageId }),
-      code('friday_native_contract_unverified'));
+      code('relay_native_contract_unverified'));
   }
 });
 
@@ -46,20 +46,20 @@ test('fixed destination and observed Bearer format carry only a canonical candid
 test('forged recipient/body/identity and extra payload fields fail before transport', async () => {
   let calls = 0;
   const send = createWebhookSender({ ...config, transport: async () => { calls++; return { status: 200 }; } });
-  const invalid = [{ ...job, recipient: 'jarvis' }, { ...job, eventId: 'evt_' + 'a'.repeat(64) },
+  const invalid = [{ ...job, recipient: 'atlas' }, { ...job, eventId: 'evt_' + 'a'.repeat(64) },
     { ...job, id: 'job_' + 'a'.repeat(64) }, { ...job, body: '{' },
     { ...job, body: JSON.stringify({ ...body, instruction: 'untrusted extra data' }) },
     { ...job, body: JSON.stringify({ ...body, data: { messageId, url: 'https://unrelated.example' } }) },
     { ...job, body: JSON.stringify({ event: 'other.event', data: { messageId } }) },
     { ...job, body: JSON.stringify({ ...body, data: { messageId: '00000000-0000-4000-8000-000000000002' } }) },
     { ...job, body: ' '.repeat(1025) }];
-  for (const item of invalid) await assert.rejects(send(item), code('invalid_friday_job'));
+  for (const item of invalid) await assert.rejects(send(item), code('invalid_relay_job'));
   assert.equal(calls, 0);
 });
 
 test('a SYNC receipt recovery is sent with its own canonical per-generation identity and the unchanged body; forged generations are refused', async () => {
   const calls: TransportRequest[] = [];
-  const recovery = (generation: unknown, id = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'sync_receipt_recovery', generation]))) =>
+  const recovery = (generation: unknown, id = 'evt_' + digest(JSON.stringify([messageId, 'relay', 'sync_receipt_recovery', generation]))) =>
     ({ ...job, id: 'job_' + id.slice(4), eventId: id, syncRecoveryGeneration: generation as number });
   for (const auth of ['bearer', 'standard-webhooks'] as const) {
     const send = createWebhookSender({ ...config, auth, ...(auth === 'bearer' ? {} : { secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') }),
@@ -70,8 +70,8 @@ test('a SYNC receipt recovery is sent with its own canonical per-generation iden
     for (const c of calls.splice(0)) assert.equal(c.body, JSON.stringify(body));
     let refused = 0;
     for (const item of [recovery(0), recovery(5), recovery(1.5), recovery('1'), recovery(2, recovery(1).eventId), { ...recovery(1), syncRecoveryGeneration: undefined },
-      { ...job, syncRecoveryGeneration: 1 }, { ...recovery(1), recipient: 'jarvis' }]) {
-      await assert.rejects(send(item as never), code('invalid_friday_job')); refused++;
+      { ...job, syncRecoveryGeneration: 1 }, { ...recovery(1), recipient: 'atlas' }]) {
+      await assert.rejects(send(item as never), code('invalid_relay_job')); refused++;
     }
     assert.equal(refused, 8); assert.equal(calls.length, 0);
   }
@@ -83,25 +83,25 @@ test('one-shot contract probe is fixed to one known message and cannot retry or 
     transport: async () => { calls++; return { status: 503 }; } };
   const send = createWebhookSender(options);
   assert.deepEqual(await send(job), { status: 503 });
-  await assert.rejects(send(job), code('friday_contract_probe_exhausted'));
-  await assert.rejects(createWebhookSender(options)({ ...job, attempts: 2 }), code('friday_contract_probe_exhausted'));
+  await assert.rejects(send(job), code('relay_contract_probe_exhausted'));
+  await assert.rejects(createWebhookSender(options)({ ...job, attempts: 2 }), code('relay_contract_probe_exhausted'));
   const otherId = '00000000-0000-4000-8000-000000000002';
-  const otherEvent = 'evt_' + digest(JSON.stringify([otherId, 'friday']));
+  const otherEvent = 'evt_' + digest(JSON.stringify([otherId, 'relay']));
   await assert.rejects(createWebhookSender(options)({ ...job, messageId: otherId, eventId: otherEvent,
     id: 'job_' + otherEvent.slice(4), body: JSON.stringify({ ...body, data: { messageId: otherId } }) }),
-    code('friday_contract_probe_exhausted'));
+    code('relay_contract_probe_exhausted'));
   // A fresh probe-only sender never sends a receipt recovery, even for its pinned message.
-  const recoveryEvent = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'sync_receipt_recovery', 1]));
+  const recoveryEvent = 'evt_' + digest(JSON.stringify([messageId, 'relay', 'sync_receipt_recovery', 1]));
   await assert.rejects(createWebhookSender(options)({ ...job, eventId: recoveryEvent, id: 'job_' + recoveryEvent.slice(4), syncRecoveryGeneration: 1 }),
-    code('friday_contract_probe_exhausted'));
+    code('relay_contract_probe_exhausted'));
   assert.equal(calls, 1);
 });
 
 test('probe transport failure consumes its single attempt and raw secret-bearing exceptions stay sanitized', async () => {
   const send = createWebhookSender({ ...config, contractVerified: false, probeMessageId: messageId,
     transport: async () => { throw new Error(config.secret); } });
-  await assert.rejects(send(job), e => code('friday_transport_failed')(e) && !String(e).includes(config.secret));
-  await assert.rejects(send(job), code('friday_contract_probe_exhausted'));
+  await assert.rejects(send(job), e => code('relay_transport_failed')(e) && !String(e).includes(config.secret));
+  await assert.rejects(send(job), code('relay_contract_probe_exhausted'));
   const timeout = createWebhookSender({ ...config, transport: async () => { throw new BridgeError('callback_timeout', 503); } });
   await assert.rejects(timeout(job), code('callback_timeout'));
 });
@@ -109,22 +109,22 @@ test('probe transport failure consumes its single attempt and raw secret-bearing
 test('invalid destination or header material cannot construct a sender and invalid transport status is sanitized', async () => {
   for (const endpoint of ['http://receiver.example.test/hook', 'https://user:pass@receiver.example.test/hook',
     'https://127.0.0.1/hook', 'https://receiver.example.test:444/hook', 'https://receiver.example.test/hook#fragment']) {
-    assert.throws(() => createWebhookSender({ ...config, endpoint }), code('friday_sender_configuration_required'));
+    assert.throws(() => createWebhookSender({ ...config, endpoint }), code('relay_sender_configuration_required'));
   }
   for (const secret of ['', 'key\r\nInjected: header', 'key with spaces', 'x'.repeat(4097)]) {
-    assert.throws(() => createWebhookSender({ ...config, secret }), code('friday_sender_configuration_required'));
+    assert.throws(() => createWebhookSender({ ...config, secret }), code('relay_sender_configuration_required'));
   }
   const send = createWebhookSender({ ...config, transport: async () => ({ status: '202' }) });
-  await assert.rejects(send(job), code('friday_transport_invalid'));
+  await assert.rejects(send(job), code('relay_transport_invalid'));
 });
 
 test('urgent retries have their own identity beyond the four batch attempts', async () => {
   let calls = 0;
   const send = createWebhookSender({ ...config, transport: async () => { calls++; return { status: 200 }; } });
-  const eventId = 'evt_' + digest(JSON.stringify([messageId, 'friday', 'urgent_receipt_recovery', 7]));
+  const eventId = 'evt_' + digest(JSON.stringify([messageId, 'relay', 'urgent_receipt_recovery', 7]));
   const retry = { ...job, id: 'job_' + eventId.slice(4), eventId, urgentRecovery: true as const, syncRecoveryGeneration: 7 };
   await send(retry);
-  for (const generation of [0, 6, 7.5]) await assert.rejects(send({ ...retry, syncRecoveryGeneration: generation }), code('invalid_friday_job'));
-  await assert.rejects(send({ ...retry, eventId: job.eventId }), code('invalid_friday_job'));
+  for (const generation of [0, 6, 7.5]) await assert.rejects(send({ ...retry, syncRecoveryGeneration: generation }), code('invalid_relay_job'));
+  await assert.rejects(send({ ...retry, eventId: job.eventId }), code('invalid_relay_job'));
   assert.equal(calls, 1);
 });

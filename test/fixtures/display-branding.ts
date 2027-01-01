@@ -13,20 +13,20 @@ import type { RpcResponse } from '../types.ts';
 const expectedName = process.env.EXPECTED_SERVICE_NAME;
 const compat = process.env.EXPECTED_MODE === 'compat';
 const peer = CONFIG.eventsPeer;
-const expectedServerName = compat ? 'jarvis-friday-bridge' : 'agent-inbox-bridge';
-const expectedProtocol = compat ? 'jarvis-friday/1' : 'agent-inbox/1';
-const expectedReceiverId = compat ? 'jarvis-friday-bridge-inbox' : 'agent-inbox-bridge';
-const expectedPeers = compat ? ['jarvis', 'friday'] : ['alice', 'bob'];
-const expectedOrigin = compat ? 'https://jarvis-friday-bridge.aravhawk.com' : 'https://bridge.example.com';
+const expectedServerName = compat ? 'atlas-relay-bridge' : 'agent-inbox-bridge';
+const expectedProtocol = compat ? 'atlas-relay/1' : 'agent-inbox/1';
+const expectedReceiverId = compat ? 'atlas-relay-bridge-inbox' : 'agent-inbox-bridge';
+const expectedPeers = compat ? ['atlas', 'relay'] : ['alice', 'bob'];
+const expectedOrigin = compat ? 'https://bridge.example.test' : 'https://bridge.example.com';
 const expectedScopes: Record<string, { probe: string; ack: string }> = compat ? {
-  jarvis: { probe: 'bridge:send:friday', ack: 'bridge:ack:jarvis' },
-  friday: { probe: 'bridge:send:jarvis', ack: 'bridge:ack:friday' },
+  atlas: { probe: 'bridge:send:relay', ack: 'bridge:ack:atlas' },
+  relay: { probe: 'bridge:send:atlas', ack: 'bridge:ack:relay' },
 } : {
   alice: { probe: 'bridge:send:bob', ack: 'bridge:ack:alice' },
   bob: { probe: 'bridge:send:alice', ack: 'bridge:ack:bob' },
 };
 
-assert.equal(CONFIG.compat, compat);
+assert.equal(!!CONFIG.webhookAlias, compat);
 assert.equal(CONFIG.serviceName, expectedName);
 assert.equal(CONFIG.serverName, expectedServerName);
 assert.equal(CONFIG.protocol, expectedProtocol);

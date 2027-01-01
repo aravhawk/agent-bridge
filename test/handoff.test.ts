@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handoff, type MigrationControl } from '../cloudflare/handoff.ts';
+import { handoff, type MigrationControl } from '../adapters/handoff.ts';
 import { emptyState } from '../src/store.ts';
 import { sqlite } from './fixtures/sqlite.ts';
 

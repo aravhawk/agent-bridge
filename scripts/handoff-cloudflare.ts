@@ -2,15 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import pg from 'pg';
 import { isDeepStrictEqual } from 'node:util';
-import { bindingDigest, handoff } from '../cloudflare/handoff.ts';
-import { FencedPostgresStore, writerFenceCheck } from '../cloudflare/postgres-migration.ts';
-import { bounded, MAX_TRANSFER_BYTES } from '../cloudflare/protocol.ts';
-import { checkTransfer, keyIdentity, serialize } from '../cloudflare/sqlite-store.ts';
+import { bindingDigest, handoff } from '../adapters/handoff.ts';
+import { FencedPostgresStore, writerFenceCheck } from '../adapters/postgres-migration.ts';
+import { bounded, MAX_TRANSFER_BYTES } from '../adapters/protocol.ts';
+import { checkTransfer, keyIdentity, serialize } from '../adapters/sqlite-store.ts';
 import { BridgeError } from '../src/policy.ts';
 import { PUBLIC_ORIGIN, STATE_TABLE } from '../src/release.ts';
 import { decodeStorageKey } from '../src/webhook.ts';
-import type { AuthorityStatus, MigrationControl } from '../cloudflare/handoff.ts';
-import type { Transfer } from '../cloudflare/sqlite-store.ts';
+import type { AuthorityStatus, MigrationControl } from '../adapters/handoff.ts';
+import type { Transfer } from '../adapters/sqlite-store.ts';
 import type { BridgeState } from '../src/types.ts';
 
 const fields = ['databaseUrl', 'postgresIdentity', 'cloudflareOrigin', 'cloudflareIdentity',
@@ -103,7 +103,7 @@ async function run() {
       const store=new FencedPostgresStore(pool,config.postgresIdentity,cloudState.keyId);
       await store.baseline({document:prior.document,revision:Number(prior.revision)},cloud.identity,
         await readFile(new URL('../schema.sql',import.meta.url),'utf8'),
-        await readFile(new URL('../cloudflare/authority-schema.sql',import.meta.url),'utf8'));
+        await readFile(new URL('../adapters/authority-schema.sql',import.meta.url),'utf8'));
       const status=await store.status();
       if (status.mode!=='exported'||status.revision!==Number(prior.revision)) code('migration_baseline_unconfirmed');
       console.log(JSON.stringify({mode:status.mode,revision:status.revision}));
@@ -156,7 +156,7 @@ async function run() {
         const locked = (await client.query<{revision: string}>(
           `SELECT revision FROM ${STATE_TABLE} WHERE id=1 FOR UPDATE`)).rows[0];
         if (Number(locked?.revision) !== revision) code('migration_revision_conflict');
-        await client.query(await readFile(new URL('../cloudflare/authority-schema.sql', import.meta.url), 'utf8'));
+        await client.query(await readFile(new URL('../adapters/authority-schema.sql', import.meta.url), 'utf8'));
         await client.query("INSERT INTO bridge_authority (id, identity, mode, epoch, key_id) VALUES (1,$1,'active',$2,$3)",
           [config.postgresIdentity, randomUUID(), fingerprint]);
         if (!(await client.query(writerFenceCheck)).rows[0]?.installed) code('postgres_fence_required');

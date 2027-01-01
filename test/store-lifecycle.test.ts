@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyState, MemoryStore, PostgresStore } from '../src/store.ts';
 import type { StorePool } from '../src/store.ts';
-import { FencedPostgresStore } from '../cloudflare/postgres-migration.ts';
+import { FencedPostgresStore } from '../adapters/postgres-migration.ts';
 import { sqlite } from './fixtures/sqlite.ts';
 
 const identity = 'test:postgres', keyId = 'a'.repeat(64);

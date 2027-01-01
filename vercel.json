@@ -6,7 +6,7 @@
   "functions": {
     "api/queue.ts": {
       "maxDuration": 60,
-      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "jarvis-friday-bridge-v1", "maxDeliveries": 20 }]
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "agent-inbox-v1", "maxDeliveries": 20 }]
     },
     "api/index.ts": { "maxDuration": 60 },
     "api/cron.ts": { "maxDuration": 60 }

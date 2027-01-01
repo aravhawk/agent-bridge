@@ -12,17 +12,14 @@ You need Node.js 26.15.1 or newer within major 26, pnpm 11.29.2 (see
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run typecheck             # strict TypeScript, tests and fixtures included
-pnpm run typecheck:cloudflare  # the Cloudflare Worker sources
-pnpm run build:cloudflare      # bundle the Worker locally (deploys nothing)
 pnpm run compile:check         # clean emit to dist/ and load the emitted entry points
 pnpm test                      # offline: no network, credentials or database
 pnpm audit --audit-level moderate
 python3 scripts/audit_repo.py  # secret/identifier audit of the index and Git history
 ```
 
-These are the checks CI runs. CI also runs a Worker rollback qualification
-against earlier commits (see `.github/workflows/ci.yml`); those tests are
-skipped locally unless the baseline directories are set.
+CI also runs `scripts/qualify-postgres.sh /path/to/postgresql-17/bin` to check
+writer fencing, SQLite transfers and the embedded entry against a temporary database.
 
 - The source is TypeScript that Node 26 runs directly by stripping types, so
   use only erasable syntax: no enums, namespaces or parameter properties.
@@ -43,9 +40,7 @@ skipped locally unless the baseline directories are set.
 - Preserve fail-closed behavior: new configuration must reject invalid input
   rather than guess a default, and no request value may select an issuer,
   destination, secret, peer or permission.
-- **Compatibility mode** (`BRIDGE_PUBLIC_ORIGIN` unset) must keep producing the
-  original deployment's exact wire contract; `test/compat-contract.test.ts`
-  pins it. Generic deployments are exercised by
+- Keep the explicit deployment contract covered by `test/compat-contract.test.ts`. Generic deployments are exercised by
   `test/generic-deployment.test.ts` in a child process, because deployment
   identity is read once at startup.
 - Keep dependencies minimal and pinned to exact versions.

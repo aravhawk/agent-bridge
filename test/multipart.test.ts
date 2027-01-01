@@ -39,16 +39,16 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const PART = 16 * MIB, SIZE = 2 * PART + 4321; // three parts
 const SHARED = randomBytes(SIZE);
 function who(role: string, until = start + 7 * 24 * HOUR) {
-  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
     VERIFIED_AUTHORIZATION, { value: { policyId: policy, expiresAt: until } }) as VerifiedPrincipal;
 }
-const jarvis = who('jarvis'), friday = who('friday');
+const atlas = who('atlas'), relay = who('relay');
 const rejects = (promise: Promise<unknown>, code: string) => assert.rejects(promise, (e: BridgeError) => e.code === code || assert.fail(`expected ${code}, got ${e.code} ${e.stack}`));
 
 async function fixture({ env = { ...FAKE }, lean = false, blobOptions = {} }:
   { env?: Record<string, string | undefined>; lean?: boolean; blobOptions?: Partial<FakeBlobOptions> } = {}) {
   let now = start;
-  const clock = () => now, store = new MemoryStore(), policyIds = { jarvis: policy, friday: policy };
+  const clock = () => now, store = new MemoryStore(), policyIds = { atlas: policy, relay: policy };
   const blob = createFakeBlob({ storeId: env.BLOB_STORE_ID!, clock, lean, ...blobOptions });
   const config = () => attachmentConfig(env), hooks: { head?: (() => unknown) | null } = {};
   const providerFor = (c: AttachmentConfig) => {
@@ -66,10 +66,10 @@ async function fixture({ env = { ...FAKE }, lean = false, blobOptions = {} }:
   const { createProtector } = await import('../src/webhook.ts');
   const events = new NativeEvents({ store, protector: createProtector(randomBytes(32)), clock, policyId: policy, enabled: true,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  await events.subscribe(jarvis, { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await events.subscribe(atlas, { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   const dir = tempDir('bridge-blob-multipart-');
-  const prepare = async ({ bytes = SHARED, as = jarvis }: { bytes?: Buffer; as?: VerifiedPrincipal } = {}) => {
+  const prepare = async ({ bytes = SHARED, as = atlas }: { bytes?: Buffer; as?: VerifiedPrincipal } = {}) => {
     const src = path.join(dir, `src-${randomUUID()}.bin`); writeFileSync(src, bytes);
     const plan = await planMultipart(src, { partSize: PART });
     const body = { name: 'big.bin', size: plan.size, sha256: plan.sha256, mode: 'multipart' };
@@ -81,11 +81,11 @@ async function fixture({ env = { ...FAKE }, lean = false, blobOptions = {} }:
   const run = (u: { cp: string; begun: Begun }, begun: UploadBegun | null | undefined = u.begun, options: MultipartOptions = {}) => uploadMultipart(u.cp, begun, { fetchImpl: blob.fetch, now: clock, ...options });
   const record = (id: string) => store.snapshot().attachments!.records[id]!;
   const ops = (op: string) => blob.calls.filter(c => c.op === op).length;
-  const message = (extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'message',
+  const message = (extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'message',
     sentAt: iso(now), expiresAt: iso(now + HOUR), threadId: randomUUID(), route: 'inbox', text: 'See attached.', ...extra });
   const receive = async (id: string, name = 'copy.bin') => {
-    const m = message({ attachmentIds: [id] }); await bridge.sendMessage(jarvis, m);
-    const dl = await att().download(friday, { messageId: m.id, attachmentId: id });
+    const m = message({ attachmentIds: [id] }); await bridge.sendMessage(atlas, m);
+    const dl = await att().download(relay, { messageId: m.id, attachmentId: id });
     return downloadFile(dl, path.join(dir, name), { fetchImpl: blob.fetch, now: clock });
   };
   return { store, clock, blob, env, hooks, policyIds, att, bridge, dir, prepare, run, record, ops, receive, message,
@@ -100,7 +100,7 @@ test('multipart end to end: native create/upload/complete with a private capabil
   assert.equal(out.complete, true);
   assert.equal(out.etag, f.blob.objects.get('att/' + u.id)!.etag);
   assert.deepEqual([f.ops('create'), f.ops('upload'), f.ops('complete')], [1, 3, 1]);
-  const done = await f.att().finalize(jarvis, { id: u.id, etag: out.etag });
+  const done = await f.att().finalize(atlas, { id: u.id, etag: out.etag });
   assert.deepEqual([done.state, f.record(u.id).etag], ['available', out.etag]);
   const got = await f.receive(u.id);
   assert.deepEqual([got.complete, got.sha256], [true, u.plan.sha256]);
@@ -129,7 +129,7 @@ test('resume across wakes: a fresh capability per wake continues the same sessio
   assert.deepEqual((await multipartProgress(u.cp)).sent, [1]);
   // Wake 2, two hours later: a new process, a new token, begin again with the same body.
   f.set(start + 2 * HOUR);
-  const later = who('jarvis', start + 2 * HOUR + 30 * MINUTE);
+  const later = who('atlas', start + 2 * HOUR + 30 * MINUTE);
   const renewed = await f.att().begin(later, u.body);
   assert.notEqual(renewed.upload!.url, u.begun.upload!.url, 'a fresh capability');
   assert.ok(Date.parse(renewed.upload!.expiresAt) <= start + 2 * HOUR + 15 * MINUTE);
@@ -141,10 +141,10 @@ test('resume across wakes: a fresh capability per wake continues the same sessio
   assert.equal((await f.att().finalize(later, { id: u.id })).state, 'available');
   // Capabilities stop at the fixed expiry, and their number is bounded.
   const g = await fixture(), w = await g.prepare();
-  for (let i = 1; i < MAX_MULTIPART_UPLOAD_GRANTS; i++) await g.att().begin(jarvis, w.body).catch(e => { if (e.code !== 'attachment_rate_limited') throw e; g.advance(MINUTE); return g.att().begin(jarvis, w.body); });
-  await rejects(g.att().begin(jarvis, w.body), 'attachment_issue_budget_exhausted');
+  for (let i = 1; i < MAX_MULTIPART_UPLOAD_GRANTS; i++) await g.att().begin(atlas, w.body).catch(e => { if (e.code !== 'attachment_rate_limited') throw e; g.advance(MINUTE); return g.att().begin(atlas, w.body); });
+  await rejects(g.att().begin(atlas, w.body), 'attachment_issue_budget_exhausted');
   g.set(start + ATTACHMENT_TTL_MS);
-  await rejects(g.att().begin(jarvis, w.body), 'attachment_expired');
+  await rejects(g.att().begin(atlas, w.body), 'attachment_expired');
   assert.deepEqual(times(g.record(w.id)), [start, start + ATTACHMENT_TTL_MS, start + ATTACHMENT_TTL_MS]);
 });
 
@@ -244,7 +244,7 @@ test('parts: a lost part response is re-sent (same bytes); completion uses the l
   assert.equal(out.complete, true);
   assert.equal(f.ops('upload'), 4, 'one part sent twice');
   assert.ok(peak <= MAX_PART_CONCURRENCY);
-  assert.equal((await f.att().finalize(jarvis, { id: u.id, etag: out.etag })).state, 'available');
+  assert.equal((await f.att().finalize(atlas, { id: u.id, etag: out.etag })).state, 'available');
   assert.equal((await f.receive(u.id)).sha256, u.plan.sha256);
 });
 
@@ -257,9 +257,9 @@ test('completion (repro): a lost complete response that succeeded is reconciled 
   await rejects(f.run(u), 'session_gone_check_finalize');
   assert.equal(f.ops('complete'), 2);
   // Wrong completion evidence changes nothing; finalize without evidence uses HEAD (exact size, opaque ETag).
-  await rejects(f.att().finalize(jarvis, { id: u.id, etag: '"not-the-etag"' }), 'attachment_upload_mismatch');
+  await rejects(f.att().finalize(atlas, { id: u.id, etag: '"not-the-etag"' }), 'attachment_upload_mismatch');
   assert.equal(f.record(u.id).state, 'reserved');
-  assert.equal((await f.att().finalize(jarvis, { id: u.id })).state, 'available');
+  assert.equal((await f.att().finalize(atlas, { id: u.id })).state, 'available');
   // HEAD is not content proof: the recipient's SHA-256 decides.
   assert.equal((await f.receive(u.id)).sha256, u.plan.sha256);
   // Retries of an unknown completion are bounded.
@@ -279,12 +279,12 @@ test('finalize: late HEAD results after a lease takeover never undo newer state;
   let releaseA;
   const heldA = new Promise(resolve => { releaseA = resolve; });
   f.hooks.head = () => heldA;
-  const a = f.att().finalize(jarvis, { id: u.id });
+  const a = f.att().finalize(atlas, { id: u.id });
   await new Promise(r => setTimeout(r, 10));
   f.hooks.head = null;
   f.advance(FINALIZE_LEASE_MS + 1);
   f.blob.objects.set('att/' + u.id, object!);
-  assert.equal((await f.att().finalize(jarvis, { id: u.id })).state, 'available', 'B');
+  assert.equal((await f.att().finalize(atlas, { id: u.id })).state, 'available', 'B');
   releaseA!();
   assert.equal((await a).state, 'available', 'A, late, reports the newer state and does not undo it');
   // A stale caller may observe the newer state, but must not receive success
@@ -294,11 +294,11 @@ test('finalize: late HEAD results after a lease takeover never undo newer state;
   let releaseExpired;
   const heldExpired = new Promise(resolve => { releaseExpired = resolve; });
   expired.hooks.head = () => heldExpired;
-  const stale = expired.att().finalize(who('jarvis', start + FINALIZE_LEASE_MS), { id: z.id });
+  const stale = expired.att().finalize(who('atlas', start + FINALIZE_LEASE_MS), { id: z.id });
   await new Promise(r => setTimeout(r, 10));
   expired.hooks.head = null;
   expired.advance(FINALIZE_LEASE_MS + 1);
-  assert.equal((await expired.att().finalize(who('jarvis', start + HOUR), { id: z.id })).state, 'available');
+  assert.equal((await expired.att().finalize(who('atlas', start + HOUR), { id: z.id })).state, 'available');
   releaseExpired!();
   await rejects(stale, 'attachment_authorization_inactive');
   // An exact HEAD seen by a superseded finalize is still accepted (an uncertain completion landed late).
@@ -307,12 +307,12 @@ test('finalize: late HEAD results after a lease takeover never undo newer state;
   let releaseC;
   const heldC = new Promise(resolve => { releaseC = resolve; });
   g.hooks.head = () => heldC;
-  const c = g.att().finalize(jarvis, { id: w.id });
+  const c = g.att().finalize(atlas, { id: w.id });
   await new Promise(r => setTimeout(r, 10));
   g.hooks.head = null;
   g.advance(FINALIZE_LEASE_MS + 1);
   g.blob.faults.head = () => new Error('unavailable');
-  await rejects(g.att().finalize(jarvis, { id: w.id }), 'attachment_provider_unavailable');
+  await rejects(g.att().finalize(atlas, { id: w.id }), 'attachment_provider_unavailable');
   g.blob.faults.head = null;
   releaseC!();
   assert.equal((await c).state, 'available');
@@ -322,17 +322,17 @@ test('finalize: late HEAD results after a lease takeover never undo newer state;
   let attempts = 0;
   for (; attempts < MAX_HEAD_CALLS; attempts++) {
     h.advance(MINUTE);
-    await rejects(h.att().finalize(jarvis, { id: x.id }), 'attachment_provider_unavailable');
+    await rejects(h.att().finalize(atlas, { id: x.id }), 'attachment_provider_unavailable');
     assert.equal(h.blob.calls.filter(k => k.op === 'head').length, h.record(x.id).issued.head);
   }
-  await rejects(h.att().finalize(jarvis, { id: x.id }), 'attachment_issue_budget_exhausted');
+  await rejects(h.att().finalize(atlas, { id: x.id }), 'attachment_issue_budget_exhausted');
   assert.equal(h.blob.calls.filter(k => k.op === 'head').length, MAX_HEAD_CALLS);
 });
 
 test('integrity: a wrong-size object is rejected (store stays valid); same-size corrupted bytes pass HEAD but fail the recipient SHA-256', async () => {
   const f = await fixture(), u = await f.prepare();
   f.blob.objects.set('att/' + u.id, { body: Buffer.alloc(10), size: 10, etag: '"short"' });
-  await rejects(f.att().finalize(jarvis, { id: u.id }), 'attachment_verification_failed');
+  await rejects(f.att().finalize(atlas, { id: u.id }), 'attachment_verification_failed');
   assert.equal(f.record(u.id).state, 'rejected');
   const other = await f.prepare();
   assert.equal(other.begun.state, 'reserved', 'other reservations still work');
@@ -340,7 +340,7 @@ test('integrity: a wrong-size object is rejected (store stays valid); same-size 
   await f.run(other);
   const object = f.blob.objects.get('att/' + other.id);
   object!.body = Buffer.from(object!.body!); object!.body[PART + 7]! ^= 1;
-  assert.equal((await f.att().finalize(jarvis, { id: other.id })).state, 'available');
+  assert.equal((await f.att().finalize(atlas, { id: other.id })).state, 'available');
   await assert.rejects(f.receive(other.id, 'corrupt.bin'), /sha256_mismatch/);
   assert.equal(readdirSync(f.dir).includes('corrupt.bin'), false);
 });
@@ -374,13 +374,13 @@ test('client: a changed source fails closed (source_changed) and records nothing
 test('downloads: if storage ignores Range or If-Match, nothing unverified is appended; a whole download still verifies SHA-256', async () => {
   for (const blobOptions of [{ rangeSupport: false }, { ifMatchSupport: false, etagHeader: false }]) {
     const f = await fixture({ blobOptions }), u = await f.prepare();
-    await f.run(u); await f.att().finalize(jarvis, { id: u.id });
-    const m = f.message({ attachmentIds: [u.id] }); await f.bridge.sendMessage(jarvis, m);
+    await f.run(u); await f.att().finalize(atlas, { id: u.id });
+    const m = f.message({ attachmentIds: [u.id] }); await f.bridge.sendMessage(atlas, m);
     const dest = path.join(f.dir, 'out.bin');
-    const ranged = await f.att().download(friday, { messageId: m.id, attachmentId: u.id, rangeStart: 0, rangeEnd: PART - 1 });
+    const ranged = await f.att().download(relay, { messageId: m.id, attachmentId: u.id, rangeStart: 0, rangeEnd: PART - 1 });
     await assert.rejects(downloadFile(ranged, dest, { fetchImpl: f.blob.fetch, now: f.clock }), /range_not_honored|object_changed/);
     assert.equal(existsSync(dest), false);
-    const whole = await f.att().download(friday, { messageId: m.id, attachmentId: u.id });
+    const whole = await f.att().download(relay, { messageId: m.id, attachmentId: u.id });
     const out = await downloadFile(whole, path.join(f.dir, 'whole.bin'), { fetchImpl: f.blob.fetch, now: f.clock });
     assert.equal(out.sha256, u.plan.sha256);
   }
@@ -403,17 +403,17 @@ test('SDK boundary: URLs signed by the real @vercel/blob 2.8.2 presignUrl satisf
 
 test('limits: decimal 500 MB default and 1 GB hard cap for multipart; part counts bounded by the helper', async () => {
   const f = await fixture();
-  await rejects(f.att().begin(jarvis, { name: 'x', size: 500000001, sha256: 'a'.repeat(64), mode: 'multipart' }), 'attachment_too_large');
+  await rejects(f.att().begin(atlas, { name: 'x', size: 500000001, sha256: 'a'.repeat(64), mode: 'multipart' }), 'attachment_too_large');
   const g = await fixture({ env: { ...FAKE, BRIDGE_ATTACHMENT_MAX_BYTES: '1000000000' } });
-  assert.equal((await g.att().begin(jarvis, { name: 'x', size: MAX_ATTACHMENT_BYTES, sha256: 'a'.repeat(64), mode: 'multipart' })).mode, 'multipart');
-  await rejects(g.att().begin(jarvis, { name: 'x', size: MAX_ATTACHMENT_BYTES + 1, sha256: 'a'.repeat(64), mode: 'multipart' }), 'attachment_too_large');
+  assert.equal((await g.att().begin(atlas, { name: 'x', size: MAX_ATTACHMENT_BYTES, sha256: 'a'.repeat(64), mode: 'multipart' })).mode, 'multipart');
+  await rejects(g.att().begin(atlas, { name: 'x', size: MAX_ATTACHMENT_BYTES + 1, sha256: 'a'.repeat(64), mode: 'multipart' }), 'attachment_too_large');
   const small = path.join(f.dir, 'small.bin'); writeFileSync(small, randomBytes(1000));
   await assert.rejects(planMultipart(small), /multipart_part_count_invalid/);
   await assert.rejects(planMultipart(small, { partSize: 5 * MIB }), /invalid_part_size/);
   // Single and multipart reservations are distinct identities.
   const d = await describeFile(small);
-  const single = await f.att().begin(jarvis, { name: 's', ...d });
-  await rejects(f.att().begin(jarvis, { name: 's', ...d, id: single.attachmentId, mode: 'multipart' }), 'attachment_id_conflict');
+  const single = await f.att().begin(atlas, { name: 's', ...d });
+  await rejects(f.att().begin(atlas, { name: 's', ...d, id: single.attachmentId, mode: 'multipart' }), 'attachment_id_conflict');
   assert.equal(single.upload!.multipartUrl, undefined, 'a single reservation gets no multipart URL');
   await uploadFile(small, single, d, { fetchImpl: f.blob.fetch, now: f.clock });
 });
@@ -426,13 +426,13 @@ test('streaming at the 1 GB cap: 15 native parts of 64 MiB uploaded and complete
   try {
     const plan = await planMultipart(src);
     assert.deepEqual([plan.parts.length, plan.parts.at(-1)!.size], [15, MAX_ATTACHMENT_BYTES - 14 * 64 * MIB]);
-    const begun = await f.att().begin(jarvis, { name: 'zeros.bin', size: plan.size, sha256: plan.sha256, mode: 'multipart' });
+    const begun = await f.att().begin(atlas, { name: 'zeros.bin', size: plan.size, sha256: plan.sha256, mode: 'multipart' });
     const cp = path.join(f.dir, 'zeros.checkpoint.json');
     await createCheckpoint(cp, { attachmentId: begun.attachmentId, plan });
     const out = await uploadMultipart(cp, begun, { fetchImpl: f.blob.fetch, now: f.clock });
     assert.equal(out.complete, true);
     assert.equal(f.blob.objects.get('att/' + begun.attachmentId)!.size, MAX_ATTACHMENT_BYTES);
-    assert.equal((await f.att().finalize(jarvis, { id: begun.attachmentId, etag: out.etag })).state, 'available');
+    assert.equal((await f.att().finalize(atlas, { id: begun.attachmentId, etag: out.etag })).state, 'available');
   } finally { clearInterval(sample); }
   assert.ok(peak - baseline < 400 * 1024 * 1024, `RSS grew ${(peak - baseline) / 1e6} MB`);
   rmSync(f.dir, { recursive: true, force: true });
@@ -452,7 +452,7 @@ test('a pre-aborted multipart run spends no session and can resume without aband
 async function smallUpload() {
   const f = await fixture(), source = path.join(f.dir, 'small.bin');
   writeFileSync(source, 'small');
-  const digest = await describeFile(source), begun = await f.att().begin(jarvis, { name: 'small', ...digest });
+  const digest = await describeFile(source), begun = await f.att().begin(atlas, { name: 'small', ...digest });
   return { f, source, digest, begun };
 }
 
@@ -460,11 +460,11 @@ test('retrying a verified download spends no second grant', async () => {
   const { f, source, digest, begun } = await smallUpload();
   const options = { now: f.clock, fetchImpl: f.blob.fetch }, attachmentId = begun.attachmentId;
   const { etag } = await uploadFile(source, begun, digest, options);
-  await f.att().finalize(jarvis, { id: attachmentId, etag });
+  await f.att().finalize(atlas, { id: attachmentId, etag });
   const message = f.message({ attachmentIds: [attachmentId] });
-  await f.bridge.sendMessage(jarvis, message);
+  await f.bridge.sendMessage(atlas, message);
   const consume = () => consumeAttachment({ attachmentId, messageId: message.id, ...digest }, path.join(f.dir, 'copy'),
-    args => f.att().download(friday, args), options);
+    args => f.att().download(relay, args), options);
   assert.equal((await consume()).disposition, 'verified');
   await rejects(consume(), 'destination_exists');
   assert.equal(f.record(attachmentId).issued.get, 1);

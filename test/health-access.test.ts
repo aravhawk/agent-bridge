@@ -10,10 +10,10 @@ import type { RuntimePoolConstructor } from '../src/runtime.ts';
 import type { ListedTool, RpcResponse, ToolCallResult, ToolResponse } from './types.ts';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-const subject = 'fixture-jarvis-subject';
-const owner = digest(JSON.stringify([ISSUER, resourceFor('jarvis'), subject, 'jarvis']));
+const subject = 'fixture-atlas-subject';
+const owner = digest(JSON.stringify([ISSUER, resourceFor('atlas'), subject, 'atlas']));
 const headers = { 'content-type': 'application/json' };
-const rpc = (token: string, name = 'bridge_health', args: object = {}) => new Request(resourceFor('jarvis'), {
+const rpc = (token: string, name = 'bridge_health', args: object = {}) => new Request(resourceFor('atlas'), {
   method: 'POST', headers: { ...headers, authorization: 'Bearer ' + token },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
 });
@@ -24,11 +24,11 @@ async function fixture(extra: Record<string, string> = {}) {
     Pool: class { constructor() { assert.fail('health must not create a pool'); } } as unknown as RuntimePoolConstructor, // Never constructed.
     queueClient: { send() { assert.fail('health must not enqueue'); } },
     transportFactory() { assert.fail('health must not create an outbound transport'); } });
-  const sign = (claims: Record<string, unknown> = {}, overrides: { issuer?: string; subject?: string; audience?: string; expiration?: string } = {}) => new SignJWT({ scope: 'bridge:ack:jarvis', ...claims })
+  const sign = (claims: Record<string, unknown> = {}, overrides: { issuer?: string; subject?: string; audience?: string; expiration?: string } = {}) => new SignJWT({ scope: 'bridge:ack:atlas', ...claims })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(overrides.issuer || ISSUER)
-    .setSubject(overrides.subject || subject).setAudience(overrides.audience || resourceFor('jarvis'))
+    .setSubject(overrides.subject || subject).setAudience(overrides.audience || resourceFor('atlas'))
     .setIssuedAt().setExpirationTime(overrides.expiration || '5m').sign(privateKey);
-  return { handler: rt.handler('jarvis'), sign, env };
+  return { handler: rt.handler('atlas'), sign, env };
 }
 test('authenticated health succeeds with no storage, network transport, queue or secret output', async () => {
   const { handler, sign } = await fixture();
@@ -39,13 +39,13 @@ test('authenticated health succeeds with no storage, network transport, queue or
   assert.notEqual(result.isError, true);
   assert.deepEqual(JSON.parse(result.content[0]!.text), { status: 'ok', authenticated: true, serverVersion: '1.0.0',
     readiness: { storageConfigured: false, callbackProtectorConfigured: false, currentAccessCheckConfigured: true,
-      fridaySenderConfigured: false, receiverPolicyVerified: false, fridayContractVerified: false,
-      fridayWebhookDiagnosticArmed: false, canaryArmed: false, subscriptionSetupEnabled: false, deliveryEnabled: false },
-    caller: { role: 'jarvis', sendScope: false, ackScope: true, tools: ['bridge_health', 'bridge_read',
+      relaySenderConfigured: false, receiverPolicyVerified: false, relayContractVerified: false,
+      relayWebhookDiagnosticArmed: false, canaryArmed: false, subscriptionSetupEnabled: false, deliveryEnabled: false },
+    caller: { role: 'atlas', sendScope: false, ackScope: true, tools: ['bridge_health', 'bridge_read',
       'bridge_receipt_claim', 'bridge_receipt_complete', 'bridge_status', 'bridge_subscription_status'] } });
   const output = JSON.stringify(result);
   for (const value of [token, subject, owner, 'private-health@example.test', 'private-claim']) assert.equal(output.includes(value), false);
-  const discovery = await handler(new Request(resourceFor('jarvis'), { method: 'POST',
+  const discovery = await handler(new Request(resourceFor('atlas'), { method: 'POST',
     headers: { ...headers, authorization: 'Bearer ' + token },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) }));
   const tool = (await discovery.json() as RpcResponse<{ tools: ListedTool[] }>).result.tools.find(t => t.name === 'bridge_health')!;
@@ -54,7 +54,7 @@ test('authenticated health succeeds with no storage, network transport, queue or
 });
 test('health rejects wrong issuer, audience, subject, expired token, unrelated scopes and arguments', async () => {
   const { handler, sign } = await fixture();
-  for (const overrides of [{ issuer: 'https://other.example.test' }, { audience: resourceFor('friday') },
+  for (const overrides of [{ issuer: 'https://other.example.test' }, { audience: resourceFor('relay') },
     { subject: 'other-subject' }, { expiration: '-1m' }]) {
     assert.ok((await handler(rpc(await sign({}, overrides)))).status >= 400);
   }
@@ -112,7 +112,7 @@ test('gate flags alone cannot report subscription or delivery ready', async () =
   assert.equal(out.readiness.currentAccessCheckConfigured, true);
   assert.equal(out.readiness.subscriptionSetupEnabled, false); assert.equal(out.readiness.deliveryEnabled, false);
   const token = await sign();
-  const denied = await handler(new Request(resourceFor('jarvis'), { method: 'POST',
+  const denied = await handler(new Request(resourceFor('atlas'), { method: 'POST',
     headers: { ...headers, authorization: 'Bearer ' + token },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'events/subscribe', params: {} }) }));
   assert.equal(denied.status, 503); assert.equal((await denied.json() as RpcResponse).error.message, 'events_not_enabled');
@@ -137,7 +137,7 @@ test('outer secret-entry whitespace normalizes consistently without accepting ma
 test('pinning cannot bypass expired receiver authorization or a wrong audience', async () => {
   const expectedInstanceId = '67c078e5-5be1-4949-964d-42b64fba8392';
   const { handler, sign } = await fixture({ BRIDGE_INSTANCE_ID: expectedInstanceId });
-  for (const overrides of [{ expiration: '-1m' }, { audience: resourceFor('friday') }]) {
+  for (const overrides of [{ expiration: '-1m' }, { audience: resourceFor('relay') }]) {
     const token = await sign({}, overrides);
     for (const tool of ['bridge_read', 'bridge_receipt_claim', 'bridge_receipt_complete']) {
       const response = await handler(rpc(token, tool, { expectedInstanceId, messageId: '84e850bb-3688-4ba5-b3b0-2df14260088e' }));

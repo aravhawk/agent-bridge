@@ -57,9 +57,9 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
     BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_SUBSCRIPTIONS_ENABLED: 'true', BRIDGE_DELIVERY_ENABLED: 'true',
     BRIDGE_SUBSCRIPTION_STORAGE_KEY: randomBytes(32).toString('base64'),
     DATABASE_URL: 'postgresql://fixture.neon.tech/neondb?sslmode=require',
-    BRIDGE_RECEIVER_POLICY: 'inbox-v1', FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
-    FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox', FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/runtime-tasks',
-    FRIDAY_WEBHOOK_KEY: 'OFFLINE_FIXTURE_ONLY', ...overrides };
+    BRIDGE_RECEIVER_POLICY: 'inbox-v1', RELAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
+    RELAY_RECEIVER_ID: 'atlas-relay-bridge-inbox', RELAY_WEBHOOK_URL: 'https://receiver.example.test/runtime-tasks',
+    RELAY_WEBHOOK_KEY: 'OFFLINE_FIXTURE_ONLY', ...overrides };
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const options: RuntimeOptions = { env, Pool: Pool as unknown as RuntimePoolConstructor, taskData: taskData as TaskRuntimeOptions | undefined, clock, keyResolver: publicKey,
     queueClient: { async send(topic: string, payload: JsonObject, options: QueueSendOptions) {
@@ -70,7 +70,7 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
     transportFactory: () => async (url: string, request: TransportRequest): Promise<TransportResponse> => {
       const body = JSON.parse(request.body);
       if (body.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: body.challenge }) };
-      posts.push({ recipient: url === env.FRIDAY_WEBHOOK_URL ? 'friday' : 'jarvis', body });
+      posts.push({ recipient: url === env.RELAY_WEBHOOK_URL ? 'relay' : 'atlas', body });
       return { status: 202 } as TransportResponse;
     } };
   let rt = createRuntime(options);
@@ -98,7 +98,7 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
   const sign = (role: string, scopes = Object.values(SCOPES[role]!)) => new SignJWT({ [env.BRIDGE_OAUTH_SCOPE_CLAIM || 'scope']: scopes.join(' ') })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject(owner).setAudience(resourceFor(role))
     .setIssuedAt(Math.floor(now / 1000)).setExpirationTime(Math.floor(now / 1000) + 96 * 3600).sign(privateKey);
-  const tokens: Record<string, string> = { jarvis: await sign('jarvis'), friday: await sign('friday') };
+  const tokens: Record<string, string> = { atlas: await sign('atlas'), relay: await sign('relay') };
   const rpc = async (role: string, method: string, params?: object, token = tokens[role]!,
     handler?: (request: Request) => Response | Promise<Response>): Promise<Reply> => {
     handler ||= apiHandle || rt.handler(role);
@@ -112,7 +112,7 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
     restart: () => { rt = createRuntime(options); },
     advance: (ms: number) => { now += ms; },
     list: async (role: string) => (await rpc(role, 'tools/list', {})).result!.tools,
-    subscribe: () => rpc('jarvis', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' },
+    subscribe: () => rpc('atlas', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' },
       ttlMs: null, delivery: { mode: 'webhook', url: 'https://callback.example.test/runtime-tasks',
         secret: 'whsec_' + randomBytes(32).toString('base64') } }),
     create: (assignee: string) => ({ operation: 'create', taskId: randomUUID(), commandId: randomUUID(), sequence: 1,
@@ -130,11 +130,11 @@ async function fixture({ taskData, overrides = {}, stats = {}, apiAssembly = fal
 test('default/explicit-off runtime catalogs remain exactly v1 for both directions; env/request flags cannot enable tasks', async () => {
   const normal = await fixture(), off = await fixture({ taskData: { enabled: false }, overrides: {
     BRIDGE_TASK_DATA_ENABLED: 'true', BRIDGE_TASK_PURGE_ENABLED: 'true' } });
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     const a = await normal.list(role), b = await off.list(role);
     assert.deepEqual(a, b);
-    assert.deepEqual(a.map(t => t.name).sort(), [...ordinary, ...(role === 'jarvis' ?
-      ['bridge_subscription_status', 'bridge_friday_webhook_diagnostic'] : [])].sort());
+    assert.deepEqual(a.map(t => t.name).sort(), [...ordinary, ...(role === 'atlas' ?
+      ['bridge_subscription_status', 'bridge_relay_webhook_diagnostic'] : [])].sort());
     for (const name of names) assert.equal(errorCode(await off.tool(role, name, {})), 'tool_not_available');
     assert.equal(errorCode(await off.rpc(role, 'tools/list', { taskData: on })), 'invalid_params');
   }
@@ -144,25 +144,25 @@ test('default/explicit-off runtime catalogs remain exactly v1 for both direction
 
 test('real activation entrypoint enables tasks only with verified policy and preserves v1 on optional cold assembly failure', async () => {
   const active = await fixture({ apiAssembly: true }), base = await fixture();
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     assert.deepEqual((await active.list(role)).filter(t => !names.includes(t.name)), await base.list(role));
     assert.deepEqual((await active.list(role)).filter(t => names.includes(t.name)).map(t => t.name), names);
   }
   assert.equal(active.stats.assemblies, 1); assert.equal(active.stats.pools || 0, 0);
   active.env.BRIDGE_DELIVERY_ENABLED = 'false';
-  assert.equal((await active.list('jarvis')).some(t => names.includes(t.name)), false);
-  assert.equal(data(await active.tool('jarvis', 'bridge_health', {}))!.authenticated, true);
+  assert.equal((await active.list('atlas')).some(t => names.includes(t.name)), false);
+  assert.equal(data(await active.tool('atlas', 'bridge_health', {}))!.authenticated, true);
   for (const setting of [{ BRIDGE_DELIVERY_ENABLED: 'false' }, { BRIDGE_OAUTH_CONTRACT_VERIFIED: 'false' },
-    { FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }, { BRIDGE_RECEIVER_POLICY: '' }]) {
+    { RELAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }, { BRIDGE_RECEIVER_POLICY: '' }]) {
     const fallback = await fixture({ apiAssembly: true, overrides: setting });
-    for (const role of ['jarvis', 'friday']) {
+    for (const role of ['atlas', 'relay']) {
       assert.equal((await fallback.list(role)).some(t => names.includes(t.name)), false);
       assert.equal(data(await fallback.tool(role, 'bridge_health', {}))!.authenticated, true);
       assert.equal(errorCode(await fallback.tool(role, 'bridge_task_get', { taskId: randomUUID() })), 'tool_not_available');
     }
     // Existing withdrawal remains callable even with an unattested contract.
-    const unsub = await fallback.rpc('jarvis', 'events/unsubscribe', { name: 'bridge.message.received',
-      arguments: { recipient: 'jarvis' }, delivery: { mode: 'webhook', url: 'https://callback.example.test/runtime-tasks' } });
+    const unsub = await fallback.rpc('atlas', 'events/unsubscribe', { name: 'bridge.message.received',
+      arguments: { recipient: 'atlas' }, delivery: { mode: 'webhook', url: 'https://callback.example.test/runtime-tasks' } });
     assert.equal(unsub.status, 200); assert.ok(unsub.result);
     assert.equal(fallback.stats.assemblies, 1, 'failed optional assembly is cached as v1-only for this instance');
   }
@@ -170,8 +170,8 @@ test('real activation entrypoint enables tasks only with verified policy and pre
 
 test('both roles recover an uncertain command and finish an existing run after runtime restart using only public reads', async () => {
   const f = await fixture({ taskData: on }); await f.subscribe();
-  for (const coordinator of ['jarvis', 'friday']) {
-    const peer = coordinator === 'jarvis' ? 'friday' : 'jarvis', create = f.create(peer), firstNotice = f.notice();
+  for (const coordinator of ['atlas', 'relay']) {
+    const peer = coordinator === 'atlas' ? 'relay' : 'atlas', create = f.create(peer), firstNotice = f.notice();
     const send = (role: string, command: object, notice: object = f.notice()) => f.tool(role, 'bridge_task_command', { command, notice });
     await send(coordinator, create, firstNotice); f.restart();
     const own = data(await f.tool(coordinator, 'bridge_task_get', { taskId: create.taskId, commandId: create.commandId }));
@@ -207,7 +207,7 @@ test('both roles recover an uncertain command and finish an existing run after r
 test('explicit opt-in adds only three identical directional task catalogs and strict argument schemas without storage access', async () => {
   const active = await fixture({ taskData: on }), base = await fixture();
   const directional: ListedTool[][] = [];
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     const catalog = await active.list(role), tasks = catalog.filter(t => names.includes(t.name));
     assert.deepEqual(catalog.filter(t => !names.includes(t.name)), await base.list(role));
     assert.deepEqual(tasks.map(t => t.name), names); directional.push(tasks);
@@ -236,8 +236,8 @@ test('explicit opt-in adds only three identical directional task catalogs and st
 
 test('opt-in actual runtime assembles both task directions through prearm, event ID, fresh read and claim/checkpoint/result', async () => {
   const f = await fixture({ taskData: on }); assert.ok((await f.subscribe()).result!.id);
-  for (const role of ['jarvis', 'friday']) {
-    const peer = role === 'jarvis' ? 'friday' : 'jarvis', command = f.create(peer), notice = f.notice();
+  for (const role of ['atlas', 'relay']) {
+    const peer = role === 'atlas' ? 'relay' : 'atlas', command = f.create(peer), notice = f.notice();
     const send = async (actor: string, request: object, n: object = f.notice()) => f.tool(actor, 'bridge_task_command', { command: request, notice: n });
     assert.equal(data(await send(role, command, notice))!.phase, 'queued');
     const envelope = f.state().messages[notice.messageId]!.envelope;
@@ -277,7 +277,7 @@ test('opt-in actual runtime assembles both task directions through prearm, event
 test('opt-in rejects absent or unverified policy before constructing storage or exposing a catalog', async () => {
   for (const overrides of [{ BRIDGE_OAUTH_ISSUER: undefined }, { BRIDGE_ALLOWED_SUBJECT_SHA256: undefined },
     { BRIDGE_OAUTH_CONTRACT_VERIFIED: 'false' }, { BRIDGE_RECEIVER_POLICY: '' },
-    { FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }, { BRIDGE_DELIVERY_ENABLED: 'false' }]) {
+    { RELAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }, { BRIDGE_DELIVERY_ENABLED: 'false' }]) {
     const stats: Stats = {};
     await assert.rejects(fixture({ taskData: on, overrides, stats }), code('task_runtime_policy_required'));
     assert.equal(stats.pools || 0, 0);
@@ -305,19 +305,19 @@ test('every accepted option bound is validated before advertising a catalog or c
     assert.equal(stats.pools || 0, 0);
   }
   const valid = await fixture({ taskData: { ...on, limits: { tasks: 2, replay: 2 }, maxLinks: 4, maxLinksPerTask: 3 } });
-  assert.equal((await valid.list('friday')).filter(t => names.includes(t.name)).length, 3);
+  assert.equal((await valid.list('relay')).filter(t => names.includes(t.name)).length, 3);
   assert.equal(valid.stats.pools || 0, 0);
 });
 
 test('opt-in runtime rejects catalog-incompatible arguments in both directions without queue publication or task mutation', async () => {
   const f = await fixture({ taskData: on });
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     for (const [name, args, expected] of [
       ['bridge_task_get', { taskId: 'not-a-uuid' }, 'invalid_task_command'],
       ['bridge_task_get', { taskId: randomUUID(), ownerKey: 'a'.repeat(64) }, 'invalid_params'],
       ['bridge_task_from_notice', { messageId: 'not-a-uuid' }, 'invalid_task_notice'],
-      ['bridge_task_command', { command: { ...f.create('friday'), operation: 'unknown' }, notice: f.notice() }, 'invalid_task_command'],
-      ['bridge_task_command', { command: f.create('friday'), notice: { ...f.notice(), from: role } }, 'invalid_params'],
+      ['bridge_task_command', { command: { ...f.create('relay'), operation: 'unknown' }, notice: f.notice() }, 'invalid_task_command'],
+      ['bridge_task_command', { command: f.create('relay'), notice: { ...f.notice(), from: role } }, 'invalid_params'],
     ] as [string, object, string][]) assert.equal(errorCode(await f.tool(role, name, args)), expected);
   }
   assert.deepEqual(f.state(), emptyState()); assert.equal(f.sends.length, 0); assert.equal(f.posts.length, 0);
@@ -325,8 +325,8 @@ test('opt-in runtime rejects catalog-incompatible arguments in both directions w
 
 test('task text incompatible with PostgreSQL jsonb is rejected before notice publication', async () => {
   const f = await fixture({ taskData: on }); await f.subscribe();
-  const command = f.create('friday'), notice = f.notice();
-  const send = (description: string) => f.tool('jarvis', 'bridge_task_command', { command: { ...command, description }, notice });
+  const command = f.create('relay'), notice = f.notice();
+  const send = (description: string) => f.tool('atlas', 'bridge_task_command', { command: { ...command, description }, notice });
   for (const text of ['a\0b', 'a\ud800b', 'a\udc00b']) {
     assert.equal(errorCode(await send(text)), 'invalid_task_command');
   }
@@ -337,12 +337,12 @@ test('task text incompatible with PostgreSQL jsonb is rejected before notice pub
 });
 
 test('an existing opt-in handler closes task discovery/calls if verified runtime policy is withdrawn', async () => {
-  const f = await fixture({ taskData: on }), handler = f.rt.handler('jarvis');
-  const list = () => f.rpc('jarvis', 'tools/list', {}, undefined, handler);
+  const f = await fixture({ taskData: on }), handler = f.rt.handler('atlas');
+  const list = () => f.rpc('atlas', 'tools/list', {}, undefined, handler);
   assert.equal((await list()).result!.tools.filter(t => names.includes(t.name)).length, 3);
-  f.env.FRIDAY_WEBHOOK_CONTRACT_VERIFIED = 'false';
+  f.env.RELAY_WEBHOOK_CONTRACT_VERIFIED = 'false';
   assert.equal((await list()).result!.tools.some(t => names.includes(t.name)), false);
-  assert.equal(errorCode(await f.rpc('jarvis', 'tools/call', { name: 'bridge_task_get', arguments: { taskId: randomUUID() } },
+  assert.equal(errorCode(await f.rpc('atlas', 'tools/call', { name: 'bridge_task_get', arguments: { taskId: randomUUID() } },
     undefined, handler)), 'tool_not_available');
   assert.equal(f.stats.pools || 0, 0); assert.deepEqual(f.state(), emptyState());
 });

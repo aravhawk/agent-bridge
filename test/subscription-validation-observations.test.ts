@@ -19,10 +19,10 @@ interface FakeDatabase { document: BridgeState; writes: number; rollbacks: numbe
 async function fixture() {
   let now = Date.parse('2026-10-22T00:00:00Z');
   const policyId = 'd'.repeat(64), store = new MemoryStore(), calls: TransportRequest[] = [];
-  const principal = (owner = 'a'.repeat(64), scope: string[] = [SCOPES.jarvis!.ack], expiresAt = now + 2 * OBSERVATION_TTL_MS) =>
-    Object.defineProperty<Principal>({ role: 'jarvis', principalKey: owner, scopes: scope }, VERIFIED_AUTHORIZATION,
+  const principal = (owner = 'a'.repeat(64), scope: string[] = [SCOPES.atlas!.ack], expiresAt = now + 2 * OBSERVATION_TTL_MS) =>
+    Object.defineProperty<Principal>({ role: 'atlas', principalKey: owner, scopes: scope }, VERIFIED_AUTHORIZATION,
       { value: { policyId, expiresAt } }) as VerifiedPrincipal;
-  const who = principal(), params = { name: EVENT_NAME, arguments: { recipient: 'jarvis' },
+  const who = principal(), params = { name: EVENT_NAME, arguments: { recipient: 'atlas' },
     delivery: { mode: 'webhook', url: 'https://callback.example.test/PRIVATE_CALLBACK',
       secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') }, cursor: null };
   const events = new NativeEvents({ store, policyId, clock: () => now, enabled: true,
@@ -93,12 +93,12 @@ test('unknown callback/owner binding rolls back without UPDATE or new subscripti
 test('wrong scope, expired authority, malformed callback and unknown filters never reach the observation store', async () => {
   const f = await fixture(), db = database(f.store.snapshot()); f.events.store = new PostgresStore(db.pool);
   await assert.rejects(f.events.subscribe(f.principal(undefined, []), malformed(f.params)), (error: BridgeError) => error.code === 'insufficient_scope');
-  const wrongRole = { ...f.who, role: 'friday', scopes: [SCOPES.friday!.ack] };
+  const wrongRole = { ...f.who, role: 'relay', scopes: [SCOPES.relay!.ack] };
   await assert.rejects(f.events.subscribe(wrongRole, malformed(f.params)), (error: BridgeError) => error.code === 'insufficient_scope');
   await assert.rejects(f.events.subscribe(f.principal(undefined, undefined, f.clock()), malformed(f.params)), invalid);
   for (const params of [malformed({ ...f.params, delivery: { ...f.params.delivery, url: 'http://private.invalid/path' } }),
-    malformed({ ...f.params, arguments: { recipient: 'jarvis', unknownFilter: true } }),
-    malformed({ ...f.params, arguments: { recipient: 'friday' } }), malformed({ ...f.params, name: 'unknown.event' })])
+    malformed({ ...f.params, arguments: { recipient: 'atlas', unknownFilter: true } }),
+    malformed({ ...f.params, arguments: { recipient: 'relay' } }), malformed({ ...f.params, name: 'unknown.event' })])
     await assert.rejects(f.events.subscribe(f.who, params), invalid);
   assert.deepEqual(db.queries, []); assert.equal(db.writes, 0);
 });
@@ -106,8 +106,8 @@ test('wrong scope, expired authority, malformed callback and unknown filters nev
 test('MCP pre-authentication failure produces no subscription-storage access', async () => {
   const f = await fixture(), db = database(f.store.snapshot()); f.events.store = new PostgresStore(db.pool);
   const handler = createMcpHandler({ enabled: true, verify: async () => { throw new BridgeError('unauthorized', 401); },
-    bridge: {} as McpBridge, events: f.events, scheduleJobs: async () => {}, resourceMetadataUrl: metadataFor('jarvis') });
-  const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST', headers: { 'content-type': 'application/json' },
+    bridge: {} as McpBridge, events: f.events, scheduleJobs: async () => {}, resourceMetadataUrl: metadataFor('atlas') });
+  const response = await handler(new Request(resourceFor('atlas'), { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/subscribe', params: malformed(f.params) }) }));
   assert.equal(response.status, 401); assert.equal(response.headers.has('www-authenticate'), true);
   assert.deepEqual(db.queries, []);
@@ -143,7 +143,7 @@ test('recording cannot reopen denied, unsubscribed or expired business state, or
       await f.events.unsubscribe(f.who, { name: EVENT_NAME, arguments: f.params.arguments, delivery });
     }
     if (mode === 'expired') await f.store.transaction(s => { s.subscriptions[f.sub.id]!.expiresAt = f.clock(); });
-    await f.store.transaction(s => { s.fridayWebhookDiagnostic = { messageId: '00000000-0000-4000-8000-000000000001', outcome: null }; });
+    await f.store.transaction(s => { s.relayWebhookDiagnostic = { messageId: '00000000-0000-4000-8000-000000000001', outcome: null }; });
     const before = businessState(f.store.snapshot());
     await assert.rejects(f.events.subscribe(f.who, malformed(f.params)), invalid);
     assert.deepEqual(businessState(f.store.snapshot()), before);

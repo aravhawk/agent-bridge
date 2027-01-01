@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { routeStateRequest } from '../cloudflare/vercel.ts';
-import { handoff } from '../cloudflare/handoff.ts';
+import { routeStateRequest } from '../adapters/vercel.ts';
+import { handoff } from '../adapters/handoff.ts';
 import pg from 'pg';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { bindingDigest } from '../cloudflare/handoff.ts';
-import { keyIdentity } from '../cloudflare/sqlite-store.ts';
-import { pausedBinding } from '../cloudflare/vercel.ts';
+import { bindingDigest } from '../adapters/handoff.ts';
+import { keyIdentity } from '../adapters/sqlite-store.ts';
+import { pausedBinding } from '../adapters/vercel.ts';
 import { bridgeEffects } from '../api/bridge-effects.ts';
 import { QUEUE_REGION, QUEUE_TOPIC } from '../src/release.ts';
 

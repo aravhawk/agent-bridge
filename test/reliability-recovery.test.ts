@@ -9,46 +9,46 @@ import { VERIFIED_AUTHORIZATION, SCOPES, BridgeError } from '../src/policy.ts';
 import { DeliveryWorker } from '../src/worker.ts';
 import { createWebhookSender } from '../src/webhook-sender.ts';
 import { createQueueAdapter, TOPIC } from '../src/queue.ts';
-import { createEffectHandler, remoteEffects } from '../cloudflare/effects.ts';
+import { createEffectHandler, remoteEffects } from '../adapters/effects.ts';
 import type { DeliveryWorkerOptions } from '../src/worker.ts';
 import type { QueueClient, QueueMetadata, QueuePayload } from '../src/queue.ts';
 import type { TransportRequest, TransportResponse } from '../src/webhook.ts';
 import type { JsonObject, Principal, ResourceDenial, Store, Transition, VerifiedPrincipal } from '../src/types.ts';
 
 const start = Date.UTC(2026, 9, 21), hour = 3600000;
-const policyIds: Record<string, string> & { jarvis: string; friday: string } = { jarvis: 'c'.repeat(64), friday: 'd'.repeat(64) };
+const policyIds: Record<string, string> & { atlas: string; relay: string } = { atlas: 'c'.repeat(64), relay: 'd'.repeat(64) };
 const error = (code: string) => (e: BridgeError) => e.code === code;
 function fixture() {
   let now = start, offline = false;
   const store = new MemoryStore(), protector = createProtector(randomBytes(32)), posts: JsonObject[] = [], published: Parameters<QueueClient['send']>[] = [];
   const clock = () => now;
   const who = (role: string, expiresAt = start + 2 * hour) => Object.defineProperty<Principal>({ role,
-    scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+    scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
   VERIFIED_AUTHORIZATION, { value: { policyId: policyIds[role], expiresAt } }) as VerifiedPrincipal;
-  const jarvis = who('jarvis'), friday = who('friday');
-  const events = new NativeEvents({ store, protector, clock, enabled: true, policyId: policyIds.jarvis,
+  const atlas = who('atlas'), relay = who('relay');
+  const events = new NativeEvents({ store, protector, clock, enabled: true, policyId: policyIds.atlas,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  const subscription = { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
+  const subscription = { name: 'bridge.message.received', arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/FIXTURE', secret: 'whsec_' + randomBytes(32).toString('base64') } };
   const subscribe = (expiresAt = start + 2 * hour, url = subscription.delivery.url) =>
-    events.subscribe(who('jarvis', expiresAt), { ...subscription, delivery: { ...subscription.delivery, url } });
+    events.subscribe(who('atlas', expiresAt), { ...subscription, delivery: { ...subscription.delivery, url } });
   const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: policyIds });
-  const message = () => ({ protocol: 'jarvis-friday/1', id: randomUUID(), threadId: randomUUID(),
-    from: 'jarvis', to: 'friday', kind: 'message', route: 'inbox', text: 'Local synthetic regression data.',
+  const message = () => ({ protocol: 'atlas-relay/1', id: randomUUID(), threadId: randomUUID(),
+    from: 'atlas', to: 'relay', kind: 'message', route: 'inbox', text: 'Local synthetic regression data.',
     sentAt: new Date(now).toISOString(), expiresAt: new Date(now + hour).toISOString() });
-  const complete = (id: string, claimId: string | undefined) => bridge.complete(friday, { messageId: id, claimId, hostedEventId: null, hostedTurnId: null });
+  const complete = (id: string, claimId: string | undefined) => bridge.complete(relay, { messageId: id, claimId, hostedEventId: null, hostedTurnId: null });
   const transport = async (_url: string, req: TransportRequest) => { posts.push(JSON.parse(req.body)); return { status: 200 }; };
   function queue(activeStore: Store = store, send: QueueClient['send'] = async (...args) => { published.push(args); }, enabled = true) {
     const faultingStore = { transaction: <T>(op: Transition<T>): Promise<T> => offline ? Promise.reject(Error('FIXTURE_DATABASE_OUTAGE')) : activeStore.transaction(op) };
     const worker = new DeliveryWorker({ store: faultingStore, clock, enabled: true, protector, transport,
-      policyId: policyIds.jarvis, messagePolicyIds: policyIds, accessAllowed: async () => true,
+      policyId: policyIds.atlas, messagePolicyIds: policyIds, accessAllowed: async () => true,
       webhookSender: createWebhookSender({ enabled: true, contractVerified: true,
         endpoint: 'https://receiver.example.test/FIXTURE', secret: 'FIXTURE_ONLY', transport }) });
     return createQueueAdapter({ store: faultingStore, worker, client: { send }, enabled, clock });
   }
   const metadata = (deliveryCount: number, extra: Partial<QueueMetadata> = {}): QueueMetadata => ({ topicName: TOPIC, region: 'iad1', deliveryCount,
     messageId: 'queue_FIXTURE_initial', createdAt: new Date(start), expiresAt: new Date(start + hour), ...extra });
-  return { store, protector, bridge, jarvis, friday, who, subscribe, message, complete, clock, queue, metadata, posts, published,
+  return { store, protector, bridge, atlas, relay, who, subscribe, message, complete, clock, queue, metadata, posts, published,
     advance: (ms: number) => { now += ms; }, offline: (value: boolean) => { offline = value; } };
 }
 
@@ -56,13 +56,13 @@ for (const mode of ['serial', 'concurrent', 'claim during preflight']) test(
   'initial event delivery per subscription and one shared execution claim: ' + mode, async () => {
     const f = fixture(), second = 'https://callback.example.test/SECOND';
     await f.subscribe(); await f.subscribe(undefined, second);
-    const m = { ...f.message(), from: 'friday', to: 'jarvis' };
-    const { jobIds } = await f.bridge.sendMessage(f.friday, m);
+    const m = { ...f.message(), from: 'relay', to: 'atlas' };
+    const { jobIds } = await f.bridge.sendMessage(f.relay, m);
     assert.equal(jobIds.length, 2);
     const calls: string[] = [];
-    const claim = () => f.bridge.claim(f.jarvis, { messageId: m.id });
+    const claim = () => f.bridge.claim(f.atlas, { messageId: m.id });
     const worker = new DeliveryWorker({ store: f.store, protector: f.protector, clock: f.clock, enabled: true,
-      policyId: policyIds.jarvis, messagePolicyIds: policyIds,
+      policyId: policyIds.atlas, messagePolicyIds: policyIds,
       accessAllowed: async () => {
         if (mode === 'claim during preflight' && calls.length) assert.ok((await claim()).claimId);
         return true;
@@ -80,22 +80,22 @@ for (const mode of ['serial', 'concurrent', 'claim during preflight']) test(
     for (const id of jobIds) assert.equal((await worker.run(id)).attempted, false);
     await assert.rejects(claim(), error('receipt_reconciliation_required'));
     assert.equal(calls.length, sent);
-    assert.equal((await f.bridge.status(f.friday, { messageId: m.id })).deliveryState, 'uncertain');
+    assert.equal((await f.bridge.status(f.relay, { messageId: m.id })).deliveryState, 'uncertain');
   });
 
-test('normal Jarvis callback records HTTP attempts separately from worker attempts and recipient completion', async () => {
+test('normal Atlas callback records HTTP attempts separately from worker attempts and recipient completion', async () => {
   const f = fixture(); await f.subscribe();
-  const m = { ...f.message(), from: 'friday', to: 'jarvis' };
-  const sent = await f.bridge.sendMessage(f.friday, m);
+  const m = { ...f.message(), from: 'relay', to: 'atlas' };
+  const sent = await f.bridge.sendMessage(f.relay, m);
   const calls: TransportRequest[] = [];
   const options: DeliveryWorkerOptions = { store: f.store, protector: f.protector, clock: f.clock, enabled: true,
-    policyId: policyIds.jarvis, messagePolicyIds: policyIds,
+    policyId: policyIds.atlas, messagePolicyIds: policyIds,
     accessAllowed: async () => true, transport: async (_url: string, request: TransportRequest) => {
       calls.push(request); return { status: calls.length === 1 ? 503 : 202 };
     } };
   const first = await new DeliveryWorker(options).run(sent.jobIds[0]!);
   assert.equal(first.transportAccepted, false);
-  let status = await f.bridge.status(f.jarvis, { messageId: m.id });
+  let status = await f.bridge.status(f.atlas, { messageId: m.id });
   assert.equal(status.deliveries![0]!.transportAttempts, 1);
   assert.deepEqual(status.deliveries![0]!.firstTransportOutcome, {
     at: start, workerAttempt: 1, status: 503, error: 'transient_http', terminal: false,
@@ -104,18 +104,18 @@ test('normal Jarvis callback records HTTP attempts separately from worker attemp
   assert.equal((await new DeliveryWorker(options).run(sent.jobIds[0]!)).attempted, false);
   f.advance(1000);
   assert.equal((await new DeliveryWorker(options).run(sent.jobIds[0]!)).attempted, false);
-  status = await f.bridge.status(f.friday, { messageId: m.id });
+  status = await f.bridge.status(f.relay, { messageId: m.id });
   assert.deepEqual([status.deliveryState, status.reconciliation, status.unacknowledged], ['uncertain', 'urgent', true]);
   assert.equal(calls.length, 1, '503 is not proof of non-execution');
 });
 
-test('Jarvis callback timeout evidence survives restart, while pre-transport storage failures are not HTTP attempts', async () => {
+test('Atlas callback timeout evidence survives restart, while pre-transport storage failures are not HTTP attempts', async () => {
   const f = fixture(); await f.subscribe();
-  const m = { ...f.message(), from: 'friday', to: 'jarvis' };
-  const sent = await f.bridge.sendMessage(f.friday, m);
+  const m = { ...f.message(), from: 'relay', to: 'atlas' };
+  const sent = await f.bridge.sendMessage(f.relay, m);
   let checks = 0, calls = 0;
   const options = { store: f.store, protector: f.protector, clock: f.clock, enabled: true,
-    policyId: policyIds.jarvis, messagePolicyIds: policyIds,
+    policyId: policyIds.atlas, messagePolicyIds: policyIds,
     accessAllowed: async () => {
       if (++checks === 1) throw new BridgeError('storage_unavailable', 503);
       return true;
@@ -145,11 +145,11 @@ test('Jarvis callback timeout evidence survives restart, while pre-transport sto
 test('remote callback failures retain retry semantics for ACKs and the execution fence for direct work', async () => {
   for (const code of ['callback_timeout', 'callback_transport_failed', 'callback_dns_failed', 'callback_response_too_large']) {
     const f = fixture(); await f.subscribe();
-    const m = f.message(); await f.bridge.sendMessage(f.jarvis, m);
-    const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+    const m = f.message(); await f.bridge.sendMessage(f.atlas, m);
+    const claim = await f.bridge.claim(f.relay, { messageId: m.id });
     const ack = await f.complete(m.id, claim.claimId);
     const id = f.store.snapshot().messages[ack.ackMessageId!]!.jobIds[0]!;
-    const direct = await f.bridge.sendMessage(f.friday, { ...f.message(), from: 'friday', to: 'jarvis' });
+    const direct = await f.bridge.sendMessage(f.relay, { ...f.message(), from: 'relay', to: 'atlas' });
     const key = '3'.repeat(64), ids: string[] = [];
     const handler = createEffectHandler({ key, env: {}, queue: { send: async () => {} },
       transport: async (_url, request) => {
@@ -159,7 +159,7 @@ test('remote callback failures retain retry semantics for ACKs and the execution
       } });
     const { transport } = remoteEffects('https://effects.example.test/api/bridge-effects', key, handler);
     const worker = new DeliveryWorker({ store: f.store, protector: f.protector, clock: f.clock, enabled: true,
-      policyId: policyIds.jarvis, messagePolicyIds: policyIds, transport });
+      policyId: policyIds.atlas, messagePolicyIds: policyIds, transport });
     const retry = code !== 'callback_response_too_large';
     assert.equal(!!(await worker.run(id)).retryAt, retry, code);
     assert.equal((await worker.run(direct.jobIds[0]!)).retryAt, null);
@@ -173,28 +173,28 @@ test('remote callback failures retain retry semantics for ACKs and the execution
 
 test('an accepted ACK can expire before hosted handling without retransmission or renewed receipt authority', async () => {
   const f = fixture(); await f.subscribe();
-  const m = f.message(); await f.bridge.sendMessage(f.jarvis, m);
+  const m = f.message(); await f.bridge.sendMessage(f.atlas, m);
   f.advance(44000);
-  const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+  const claim = await f.bridge.claim(f.relay, { messageId: m.id });
   const done = await f.complete(m.id, claim.claimId);
   const ackId = done.ackMessageId;
-  const read = await f.bridge.read(f.jarvis, { messageId: ackId });
+  const read = await f.bridge.read(f.atlas, { messageId: ackId });
   assert.equal(read.receivedAt, new Date(start + 44000).toISOString(), 'receivedAt is server storage time');
   assert.equal(read.envelope.expiresAt, m.expiresAt); assert.equal(read.expired, false);
   await f.queue().consume({ dispatchReceiptOf: m.id }, f.metadata(1));
-  let status = await f.bridge.status(f.jarvis, { messageId: ackId });
+  let status = await f.bridge.status(f.atlas, { messageId: ackId });
   assert.equal(status.deliveries![0]!.state, 'accepted');
   assert.equal(status.deliveries![0]!.transportAttempts, 1);
   assert.equal(status.receiptCompleted, false); assert.equal(status.wakeVerified, false);
   f.advance(hour + 1);
   const before = f.store.snapshot();
-  assert.equal((await f.bridge.read(f.jarvis, { messageId: ackId })).expired, true);
-  await assert.rejects(f.bridge.claim(f.jarvis, { messageId: ackId }), error('message_authorization_inactive'));
+  assert.equal((await f.bridge.read(f.atlas, { messageId: ackId })).expired, true);
+  await assert.rejects(f.bridge.claim(f.atlas, { messageId: ackId }), error('message_authorization_inactive'));
   await f.queue(new MemoryStore(before)).consume({ dispatchReceiptOf: m.id }, f.metadata(2));
   assert.equal(f.posts.length, 1);
   assert.equal(f.store.snapshot().receipts[ackId!], undefined);
   assert.equal(Object.keys(f.store.snapshot().messages).length, 2);
-  status = await f.bridge.status(f.jarvis, { messageId: m.id });
+  status = await f.bridge.status(f.atlas, { messageId: m.id });
   assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, ackId);
 });
 
@@ -216,7 +216,7 @@ test('missing, short, wrong-owner, stale-policy, revoked and expired return leas
     const bridge = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true, messagePolicyIds: policyIds,
       prepareMessage: async () => { publications++; } });
     const before = f.store.snapshot();
-    await assert.rejects(bridge.sendMessage(f.jarvis, f.message()), error('return_subscription_required'));
+    await assert.rejects(bridge.sendMessage(f.atlas, f.message()), error('return_subscription_required'));
     assert.equal(publications, 0, mode); assert.deepEqual(f.store.snapshot(), before, mode);
   }
 });
@@ -225,28 +225,28 @@ test('return path is rechecked after asynchronous queue preparation before sourc
   const f = fixture(), sub = await f.subscribe(), m = f.message();
   const bridge = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true, messagePolicyIds: policyIds,
     prepareMessage: async () => f.store.transaction(s => { s.subscriptions[sub.id]!.expiresAt = start; }) });
-  await assert.rejects(bridge.sendMessage(f.jarvis, m), error('return_subscription_required'));
+  await assert.rejects(bridge.sendMessage(f.atlas, m), error('return_subscription_required'));
   assert.deepEqual(f.store.snapshot().messages, {}); assert.deepEqual(f.store.snapshot().jobs, {});
 });
 
 test('return coverage follows immutable source authority rather than extending it to envelope expiry', async () => {
   const f = fixture(); await f.subscribe(start + 1000); const m = f.message();
-  await f.bridge.sendMessage(f.who('jarvis', start + 500), m);
+  await f.bridge.sendMessage(f.who('atlas', start + 500), m);
   assert.equal(f.store.snapshot().messages[m.id]!.authorization.expiresAt, start + 500);
   f.advance(500);
-  await assert.rejects(f.bridge.claim(f.friday, { messageId: m.id }), error('message_authorization_inactive'));
+  await assert.rejects(f.bridge.claim(f.relay, { messageId: m.id }), error('message_authorization_inactive'));
   assert.deepEqual(f.store.snapshot().receipts, {});
 });
 
 test('claim rechecks return authority; same-registration renewal restores processing and exactly one ACK', async () => {
   const f = fixture(), sub = await f.subscribe(), m = f.message();
-  await f.bridge.sendMessage(f.jarvis, m);
+  await f.bridge.sendMessage(f.atlas, m);
   await f.store.transaction(s => { s.subscriptions[sub.id]!.expiresAt = start; });
-  await assert.rejects(f.bridge.claim(f.friday, { messageId: m.id }), error('return_subscription_required'));
+  await assert.rejects(f.bridge.claim(f.relay, { messageId: m.id }), error('return_subscription_required'));
   assert.deepEqual(f.store.snapshot().receipts, {});
-  assert.equal((await f.bridge.sendMessage(f.jarvis, m)).duplicate, true, 'an exact committed replay does not create new work');
+  assert.equal((await f.bridge.sendMessage(f.atlas, m)).duplicate, true, 'an exact committed replay does not create new work');
   assert.equal((await f.subscribe(start + 3 * hour)).id, sub.id);
-  const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+  const claim = await f.bridge.claim(f.relay, { messageId: m.id });
   const first = await f.complete(m.id, claim.claimId), again = await f.complete(m.id, claim.claimId);
   assert.equal(again.ackMessageId, first.ackMessageId); assert.equal(again.duplicate, true);
   assert.equal(Object.keys(f.store.snapshot().messages).length, 2);
@@ -254,10 +254,10 @@ test('claim rechecks return authority; same-registration renewal restores proces
 
 test('revocation after claim still rolls completion back; renewal never bypasses denial', async () => {
   const f = fixture(), sub = await f.subscribe(), m = f.message();
-  await f.bridge.sendMessage(f.jarvis, m);
-  const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+  await f.bridge.sendMessage(f.atlas, m);
+  const claim = await f.bridge.claim(f.relay, { messageId: m.id });
   await f.store.transaction(s => { s.resourceDenials = { [s.subscriptions[sub.id]!.owner]: { status: 'denied' } as ResourceDenial }; });
-  // Immutable source authority also belongs to that Jarvis owner.
+  // Immutable source authority also belongs to that Atlas owner.
   await assert.rejects(f.complete(m.id, claim.claimId), error('message_authorization_inactive'));
   await assert.rejects(f.subscribe(start + 3 * hour), error('access_revoked'));
   assert.equal(f.store.snapshot().receipts[m.id]!.state, 'claimed');
@@ -267,7 +267,7 @@ test('revocation after claim still rolls completion back; renewal never bypasses
 test('inactive or still-active shortened lease cannot commit an ACK; valid renewal recovers the original claim', async () => {
   for (const expiresAt of [start, start + 1000]) {
     const f = fixture(), sub = await f.subscribe(), m = f.message();
-    await f.bridge.sendMessage(f.jarvis, m); const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+    await f.bridge.sendMessage(f.atlas, m); const claim = await f.bridge.claim(f.relay, { messageId: m.id });
     await f.store.transaction(s => { s.subscriptions[sub.id]!.expiresAt = expiresAt; });
     await assert.rejects(f.complete(m.id, claim.claimId), error('return_subscription_required'));
     assert.equal(f.store.snapshot().receipts[m.id]!.state, 'claimed');
@@ -280,10 +280,10 @@ test('inactive or still-active shortened lease cannot commit an ACK; valid renew
 
 test('completed-source claim and completion replays stay idempotent after return-lease loss', async () => {
   const f = fixture(), sub = await f.subscribe(), m = f.message();
-  await f.bridge.sendMessage(f.jarvis, m); const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+  await f.bridge.sendMessage(f.atlas, m); const claim = await f.bridge.claim(f.relay, { messageId: m.id });
   const first = await f.complete(m.id, claim.claimId);
   await f.store.transaction(s => { delete s.subscriptions[sub.id]; });
-  assert.deepEqual(await f.bridge.claim(f.friday, { messageId: m.id }), {
+  assert.deepEqual(await f.bridge.claim(f.relay, { messageId: m.id }), {
     duplicate: true, completed: true, ackMessageId: first.ackMessageId,
   });
   const replay = await f.complete(m.id, claim.claimId);
@@ -291,13 +291,13 @@ test('completed-source claim and completion replays stay idempotent after return
   assert.equal(Object.keys(f.store.snapshot().messages).length, 2);
 });
 
-test('terminal Jarvis-to-Friday ACK handling remains exempt after Jarvis subscription removal', async () => {
-  const f = fixture(), sub = await f.subscribe(), source = { ...f.message(), from: 'friday', to: 'jarvis' };
-  await f.bridge.sendMessage(f.friday, source);
-  const claim = await f.bridge.claim(f.jarvis, { messageId: source.id });
-  const ack = await f.bridge.complete(f.jarvis, { messageId: source.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+test('terminal Atlas-to-Relay ACK handling remains exempt after Atlas subscription removal', async () => {
+  const f = fixture(), sub = await f.subscribe(), source = { ...f.message(), from: 'relay', to: 'atlas' };
+  await f.bridge.sendMessage(f.relay, source);
+  const claim = await f.bridge.claim(f.atlas, { messageId: source.id });
+  const ack = await f.bridge.complete(f.atlas, { messageId: source.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   await f.store.transaction(s => { delete s.subscriptions[sub.id]; });
-  const terminal = await f.bridge.claim(f.friday, { messageId: ack.ackMessageId });
+  const terminal = await f.bridge.claim(f.relay, { messageId: ack.ackMessageId });
   const done = await f.complete(ack.ackMessageId!, terminal.claimId);
   assert.equal(done.completed, true); assert.equal(done.ackMessageId, null);
   assert.equal(Object.keys(f.store.snapshot().messages).length, 2);
@@ -306,11 +306,11 @@ test('terminal Jarvis-to-Friday ACK handling remains exempt after Jarvis subscri
 test('source authority and claim expiry during asynchronous receipt preparation still roll completion back', async () => {
   for (const phase of ['source', 'claim']) {
     const f = fixture(); await f.subscribe(); const m = f.message();
-    await f.bridge.sendMessage(phase === 'source' ? f.who('jarvis', start + 1000) : f.jarvis, m);
-    const claim = await f.bridge.claim(f.friday, { messageId: m.id });
+    await f.bridge.sendMessage(phase === 'source' ? f.who('atlas', start + 1000) : f.atlas, m);
+    const claim = await f.bridge.claim(f.relay, { messageId: m.id });
     const bridge = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true, messagePolicyIds: policyIds,
       prepareReceipt: async () => { f.advance(phase === 'source' ? 1000 : 60000); } });
-    await assert.rejects(bridge.complete(f.friday, { messageId: m.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }),
+    await assert.rejects(bridge.complete(f.relay, { messageId: m.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }),
       error(phase === 'source' ? 'message_authorization_inactive' : 'stale_receipt_claim'));
     assert.equal(f.store.snapshot().receipts[m.id]!.state, 'claimed');
     assert.equal(Object.keys(f.store.snapshot().messages).length, 1);
@@ -319,10 +319,10 @@ test('source authority and claim expiry during asynchronous receipt preparation 
 
 for (const kind of ['dispatchMessageId', 'dispatchReceiptOf', 'jobId']) {
   test(`${kind}: infrastructure exhaustion hands off automatically and survives restart without duplicate transport`, async () => {
-    const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.jarvis, m);
+    const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.atlas, m);
     let target: string = m.id, jobId = sent.jobIds[0]!;
     if (kind === 'dispatchReceiptOf') {
-      const claim = await f.bridge.claim(f.friday, { messageId: m.id }), ack = await f.complete(m.id, claim.claimId);
+      const claim = await f.bridge.claim(f.relay, { messageId: m.id }), ack = await f.complete(m.id, claim.claimId);
       jobId = ack.jobIds![0]!;
     }
     if (kind === 'jobId') target = jobId;
@@ -347,7 +347,7 @@ for (const kind of ['dispatchMessageId', 'dispatchReceiptOf', 'jobId']) {
 }
 
 test('ambiguous handoff publish and lost callback ACK reuse one idempotent continuation', async () => {
-  const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.jarvis, m);
+  const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.atlas, m);
   const accepted = new Map<string, JsonObject>(), attempts: string[] = []; let fail = true;
   const queue = f.queue(f.store, async (_topic, payload, options) => {
     attempts.push(options.idempotencyKey); accepted.set(options.idempotencyKey, payload);
@@ -365,7 +365,7 @@ test('ambiguous handoff publish and lost callback ACK reuse one idempotent conti
 });
 
 test('continuations cannot extend the original absolute deadline, including across restarts and newer SDK expiry', async () => {
-  const f = fixture(); await f.subscribe(); const sent = await f.bridge.sendMessage(f.jarvis, f.message());
+  const f = fixture(); await f.subscribe(); const sent = await f.bridge.sendMessage(f.atlas, f.message());
   let payload: QueuePayload = { jobId: sent.jobIds[0] }; f.offline(true);
   await f.queue().consume(payload, f.metadata(18));
   payload = f.published[0]![1]; f.advance(60000);
@@ -390,9 +390,9 @@ test('uncommitted sources/ACKs, malformed payloads and disabled delivery never s
 
 test('expired or revoked source is fenced by the real worker, without handoff or transport', async () => {
   for (const mode of ['expiry', 'denial']) {
-    const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.jarvis, m);
+    const f = fixture(); await f.subscribe(); const m = f.message(), sent = await f.bridge.sendMessage(f.atlas, m);
     if (mode === 'expiry') f.advance(hour);
-    else await f.store.transaction(s => { s.resourceDenials = { [f.jarvis.principalKey]: {} as ResourceDenial }; });
+    else await f.store.transaction(s => { s.resourceDenials = { [f.atlas.principalKey]: {} as ResourceDenial }; });
     await f.queue().consume({ jobId: sent.jobIds[0] }, f.metadata(18));
     assert.equal(f.store.snapshot().jobs[sent.jobIds[0]!]!.state, 'dead');
     assert.equal(f.posts.length, 0); assert.equal(f.published.length, 0);
@@ -400,7 +400,7 @@ test('expired or revoked source is fenced by the real worker, without handoff or
 });
 
 test('handoff requires SDK identity/deadline metadata and stops when too little recovery lifetime remains', async () => {
-  const f = fixture(); await f.subscribe(); const sent = await f.bridge.sendMessage(f.jarvis, f.message());
+  const f = fixture(); await f.subscribe(); const sent = await f.bridge.sendMessage(f.atlas, f.message());
   f.offline(true); const payload = { jobId: sent.jobIds[0] }, queue = f.queue();
   // Missing or malformed SDK metadata, deliberately.
   for (const extra of [{ createdAt: undefined }, { expiresAt: new Date(NaN) }, { messageId: '' }] as Partial<QueueMetadata>[])
@@ -437,13 +437,13 @@ for (const fault of ['reset', 'timeout', 'lost response', '200 then crash'] as c
     const ids: string[] = [];
     for (let i = 0; i < 10; i++) {
       const m = f.message(); ids.push(m.id);
-      const sent = await f.bridge.sendMessage(f.jarvis, m);
+      const sent = await f.bridge.sendMessage(f.atlas, m);
       const run = await new DeliveryWorker({ ...options, store: f.store }).run(sent.jobIds[0]!);
       assert.equal(run.transportAccepted, fault === '200 then crash');
     }
     const crash = async (messageId: string) => {
-      await f.bridge.read(f.friday, { messageId });
-      assert.ok((await f.bridge.claim(f.friday, { messageId })).claimId);
+      await f.bridge.read(f.relay, { messageId });
+      assert.ok((await f.bridge.claim(f.relay, { messageId })).claimId);
       effects.push(messageId);
       throw Error('crashed before ACK');
     };
@@ -457,7 +457,7 @@ for (const fault of ['reset', 'timeout', 'lost response', '200 then crash'] as c
       assert.deepEqual((await bridge.flushSync()).dispatch, []);
       for (const messageId of ids) {
         if (elapsed < hour) await queue.consume({ dispatchMessageId: messageId }, f.metadata(1));
-        const r = await bridge.status(f.jarvis, { messageId });
+        const r = await bridge.status(f.atlas, { messageId });
         assert.deepEqual([r.deliveryState, r.reconciliation, r.unacknowledged, r.needsAttention, r.nextRetryAt,
           r.receiptCompleted, r.ackMessageId], ['uncertain', 'urgent', true, true, undefined, false, null]);
       }
@@ -471,7 +471,7 @@ test('cutover accounts for a second legacy arrival after inventory and before cl
   const f = fixture(); await f.subscribe();
   const legacy = async () => {
     const m = f.message();
-    const sent = await f.bridge.sendMessage(f.jarvis, m);
+    const sent = await f.bridge.sendMessage(f.atlas, m);
     await f.store.transaction(s => {
       s.messages[m.id]!.retainUntil = s.senderOutbox![m.id]!.urgent!.retainUntil;
       delete s.senderOutbox![m.id]; // An intervening pre-outbox writer.
@@ -480,10 +480,10 @@ test('cutover accounts for a second legacy arrival after inventory and before cl
     return m;
   };
   const a = await legacy();
-  await f.bridge.status(f.jarvis, { messageId: a.id });
+  await f.bridge.status(f.atlas, { messageId: a.id });
   assert.deepEqual(Object.keys(f.store.snapshot().legacyUnresolved!), [a.id]);
   const done = await legacy();
-  const claim = await f.bridge.claim(f.friday, { messageId: done.id });
+  const claim = await f.bridge.claim(f.relay, { messageId: done.id });
   await f.complete(done.id, claim.claimId);
   const b = await legacy(); // No scan between this write and the cleanup transaction.
   f.advance(25 * hour);
@@ -501,7 +501,7 @@ test('cutover accounts for a second legacy arrival after inventory and before cl
 
 test('lease loss after dispatch fences a second consumer even without the HTTP result transaction', async () => {
   const f = fixture(); await f.subscribe();
-  const m = f.message(), sent = await f.bridge.sendMessage(f.jarvis, m);
+  const m = f.message(), sent = await f.bridge.sendMessage(f.atlas, m);
   let effects = 0;
   const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, leaseMs: 1000,
     messagePolicyIds: policyIds, accessAllowed: async () => true, webhookSender: async () => {
@@ -513,6 +513,6 @@ test('lease loss after dispatch fences a second consumer even without the HTTP r
     } });
   const result = await worker.run(sent.jobIds[0]!);
   assert.equal(result.committed, false);
-  const r = await f.bridge.status(f.jarvis, { messageId: m.id });
+  const r = await f.bridge.status(f.atlas, { messageId: m.id });
   assert.deepEqual([effects, r.deliveryState, r.reconciliation, r.ackMessageId], [1, 'uncertain', 'urgent', null]);
 });

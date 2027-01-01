@@ -1,6 +1,6 @@
 // Temporary directories for tests. Every directory is removed when the test
 // process exits, including after a failed assertion or an interrupt, so
-// repeated runs cannot fill the disk with workerd state and large fixtures.
+// repeated runs cannot fill the disk with large fixtures.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

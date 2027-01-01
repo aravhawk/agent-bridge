@@ -66,9 +66,9 @@ test('delegation preserves durable OAuth owner, revocation key and original SYNC
 });
 
 test('standalone principal key matches the pre-delegation storage format', async () => {
-  const verify = createAccessVerifier({ issuer, subject, audience: destination, role: 'jarvis', keyResolver: provider.publicKey });
+  const verify = createAccessVerifier({ issuer, subject, audience: destination, role: 'atlas', keyResolver: provider.publicKey });
   const token = await new SignJWT({ iss: issuer, sub: subject, aud: destination, iat: now, exp: grantExp, scope: 'fixture' })
     .setProtectedHeader({ alg: 'RS256' }).sign(provider.privateKey);
   const actor = await verify(request(token));
-  assert.equal(actor.principalKey, '6a2f903e5adaabdea24efd0df01ce695b648a8880b5f8a7f8fc939aba47282f4');
+  assert.equal(actor.principalKey, 'f79e152e4f649a89e74deaab3c635f7a52d948f6faba17ad6c76b741a0512d5b');
 });

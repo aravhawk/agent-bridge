@@ -20,7 +20,15 @@ walk(root);
 const specifier = /(?:from\s*|import\s*\()['"]\.{1,2}\/[^'"]*\.ts['"]/;
 const leftover = files.filter(file => specifier.test(readFileSync(file, 'utf8')));
 if (leftover.length) throw new Error('emitted JavaScript still imports .ts files: ' + leftover.join(', '));
-for (const entry of ['api/index.js', 'api/queue.js', 'api/cron.js', 'src/runtime.js', 'src/embed.js', 'src/attachment-client.js']) {
+// Offline utilities must remain usable without any server configuration.
+delete process.env.BRIDGE_PUBLIC_ORIGIN;
+delete process.env.BRIDGE_PEERS;
+for (const entry of ['src/attachment-client.js', 'src/codex-attachment-consumer.js', 'src/qstash.js', 'scripts/identity-migration.js']) {
+  await import(pathToFileURL(path.join(root, entry)).href);
+}
+process.env.BRIDGE_PUBLIC_ORIGIN = 'https://bridge.example.test';
+process.env.BRIDGE_PEERS = 'alpha:events,beta:webhook';
+for (const entry of ['api/index.js', 'api/queue.js', 'api/cron.js', 'src/runtime.js', 'src/embed.js', 'api/bridge-effects.js']) {
   const loaded: Record<string, unknown> = await import(pathToFileURL(path.join(root, entry)).href);
   if (!Object.keys(loaded).length) throw new Error('emitted entry point has no exports: ' + entry);
 }
