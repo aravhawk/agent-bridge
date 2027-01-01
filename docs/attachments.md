@@ -217,7 +217,9 @@ For a Node host with an already authenticated Codex CLI and the managed Bridge
 connector, `consumeCodexAttachment` in `src/codex-attachment-consumer.ts` supplies
 that binding. It launches a short-lived `codex app-server --stdio` child with
 an ephemeral thread and **no model turn**. It discovers and calls only the
-fixed `codex_apps` / `jarvis_friday_bridge.bridge_attachment_download` tool,
+configured `codex_apps` tool (default `agent_bridge.bridge_attachment_download`).
+Set `BRIDGE_CODEX_CONNECTOR` before import to select the installed connector prefix.
+The method stays fixed. The client
 keeps protocol pipes private, bounds startup/RPC/overall time and protocol
 bytes, and refuses interaction requests, unexpected model/item activity,
 missing tools or a persisted rollout. It never logs raw responses/errors,

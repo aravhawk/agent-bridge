@@ -54,15 +54,15 @@ interface Hooks {
 // Fake provider and fake credentials only: no network, no real bucket.
 const MINUTE = 60000, HOUR = 3600000, DAY = 86400000, policy = 'c'.repeat(64);
 const start = Date.UTC(2026, 9, 19, 15, 30);
-const policyIds: Record<string, string> = { jarvis: policy, friday: policy };
+const policyIds: Record<string, string> = { atlas: policy, relay: policy };
 // A fake store ID only (an identifier, not a credential); no token exists.
 const FAKE = { BRIDGE_ATTACHMENTS_ENABLED: 'true', BLOB_STORE_ID: 'store_FakeStore00000001' };
 const iso = (ms: number) => new Date(ms).toISOString();
 function who(role: string, until = start + 7 * DAY) {
-  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
     VERIFIED_AUTHORIZATION, { value: { policyId: policy, expiresAt: until } }) as VerifiedPrincipal;
 }
-const jarvis = who('jarvis'), friday = who('friday');
+const atlas = who('atlas'), relay = who('relay');
 const fakeR2 = (clock: () => number, options: Partial<FakeBlobOptions> = {}) => createFakeBlob({ storeId: FAKE.BLOB_STORE_ID, clock, ...options });
 const tmp = () => tempDir('bridge-attachment-test-');
 function file(bytes: string | Uint8Array) { const dir = tmp(), p = path.join(dir, 'input.bin'); writeFileSync(p, bytes); return p; }
@@ -96,12 +96,12 @@ async function fixture({ env = { ...FAKE }, retention }: { env?: Record<string, 
     } });
   const events = new NativeEvents({ store, protector: createProtector(randomBytes(32)), clock, policyId: policy, enabled: true,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  await events.subscribe(who('jarvis', start + 7 * DAY), { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await events.subscribe(who('atlas', start + 7 * DAY), { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
-  const message = (extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'message',
+  const message = (extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'message',
     sentAt: iso(now), expiresAt: iso(now + HOUR), threadId: randomUUID(), route: 'inbox', text: 'See attached.', ...extra });
   // Upload one file end to end; returns the finalized attachment and the file.
-  const uploaded = async (bytes: Buffer = randomBytes(64 * 1024), as = jarvis) => {
+  const uploaded = async (bytes: Buffer = randomBytes(64 * 1024), as = atlas) => {
     const p = file(bytes), d = await describeFile(p);
     const begun = await att().begin(as, { name: 'report.txt', ...d });
     await uploadFile(p, begun, d, { fetchImpl: r2.fetch, now: clock });
@@ -116,17 +116,17 @@ const visible = (dir: string) => readdirSync(dir).filter(n => !n.startsWith('.')
 const rejects = (promise: Promise<unknown>, code: string) => assert.rejects(promise, (e: BridgeError) => e.code === code || assert.fail(`expected ${code}, got ${e.code}`));
 
 test('package client matches the canonical attachment reservation ID', async () => {
-  const f = await fixture(), call = packageClient(jarvis, f.bridge, f.events, f.att());
+  const f = await fixture(), call = packageClient(atlas, f.bridge, f.events, f.att());
   const id = 'aBcDef01-2345-4678-9ABC-def012345678';
   const input = { name: 'report.txt', size: 1, sha256: 'a'.repeat(64), id };
   assert.equal((await call('bridge_attachment_begin', input)).attachmentId, id.toLowerCase());
 });
 
 test('package client recognizes the canonical ID after finalization commits', async () => {
-  const f = await fixture(), call = packageClient(jarvis, f.bridge, f.events, f.att());
+  const f = await fixture(), call = packageClient(atlas, f.bridge, f.events, f.att());
   const id = 'aBcDef01-2345-4678-9ABC-def012345678';
   const path = file('fixture'), digest = await describeFile(path);
-  const begun = await f.att().begin(jarvis, { id, name: 'report.txt', ...digest });
+  const begun = await f.att().begin(atlas, { id, name: 'report.txt', ...digest });
   await uploadFile(path, begun, digest, { fetchImpl: f.r2.fetch, now: f.clock });
   const result = await call('bridge_attachment_finalize', { id });
   assert.equal(result.attachmentId, id.toLowerCase());
@@ -134,10 +134,10 @@ test('package client recognizes the canonical ID after finalization commits', as
 });
 
 test('package client matches both canonical IDs on attachment downloads', async () => {
-  const f = await fixture(), call = packageClient(friday, f.bridge, f.events, f.att());
+  const f = await fixture(), call = packageClient(relay, f.bridge, f.events, f.att());
   const { attachmentId } = await f.uploaded();
   const messageId = 'abcdef01-2345-4678-9abc-def012345678';
-  await f.bridge.sendMessage(jarvis, f.message({ id: messageId, attachmentIds: [attachmentId] }));
+  await f.bridge.sendMessage(atlas, f.message({ id: messageId, attachmentIds: [attachmentId] }));
   const result = await call('bridge_attachment_download', {
     messageId: messageId.toUpperCase(), attachmentId: attachmentId.toUpperCase() });
   assert.equal(result.messageId, messageId);
@@ -229,15 +229,15 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}) 
   const env = { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_DELIVERY_ENABLED: 'true',
     BRIDGE_SUBSCRIPTIONS_ENABLED: 'true', BRIDGE_SUBSCRIPTION_STORAGE_KEY: randomBytes(32).toString('base64'),
     DATABASE_URL: 'postgresql://fixture.neon.tech/neondb?sslmode=require', BRIDGE_RECEIVER_POLICY: 'inbox-v1',
-    FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true', FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox',
-    FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/event', FRIDAY_WEBHOOK_KEY: 'FIXTURE_ONLY', CRON_SECRET: 'fixture-cron-secret-value', ...changes } as Record<string, string | undefined>;
+    RELAY_WEBHOOK_CONTRACT_VERIFIED: 'true', RELAY_RECEIVER_ID: 'atlas-relay-bridge-inbox',
+    RELAY_WEBHOOK_URL: 'https://receiver.example.test/event', RELAY_WEBHOOK_KEY: 'FIXTURE_ONLY', CRON_SECRET: 'fixture-cron-secret-value', ...changes } as Record<string, string | undefined>;
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   const rt = createRuntime({ env, Pool: Pool as unknown as RuntimePoolConstructor, keyResolver: publicKey, clock: () => now,
     queueClient: { async send(...args: Parameters<QueueClient['send']>) { sends.push(args); }, handleCallback(fn: unknown) { return fn; } } as unknown as RuntimeQueueClient,
     transportFactory: () => async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }),
     attachmentProviderFactory: config => { factoryCalls++; return createBlobProvider({ config, sdk: r2.sdk as unknown as BlobSdk, clock: () => now }); } });
   const tokens: Record<string, string> = {};
-  for (const role of ['jarvis', 'friday']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
+  for (const role of ['atlas', 'relay']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime('30d').sign(privateKey);
   const rpc = async (role: string, method: string, params: object): Promise<RtBody> => (await (await rt.handler(role)(new Request(resourceFor(role), { method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens[role] },
@@ -245,7 +245,7 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}) 
   const call = async (role: string, name: string, args: object) => (await rpc(role, 'tools/call', { name, arguments: args })).result;
   const cron = () => rt.cronHandler()(new Request('https://deployment.example.test/api/cron', { method: 'POST',
     headers: { authorization: 'Bearer fixture-cron-secret-value' } }));
-  await rpc('jarvis', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await rpc('atlas', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   return { rpc, call, cron, r2, env, document: () => document, factoryCalls: () => factoryCalls, set: (ms: number) => { now = ms; } };
 }
@@ -253,32 +253,32 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}) 
 test('default off: no tools, no schema field, no readiness key, no state, no provider; attachment sends are refused', async () => {
   const off = await runtimeFixture(), on = await runtimeFixture(FAKE);
   const names = async (f: { rpc: (role: string, method: string, params: object) => Promise<RtBody> }, role: string) => (await f.rpc(role, 'tools/list', {})).result.tools;
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     const tools = await names(off, role);
     assert.equal(tools.some(t => t.name.startsWith('bridge_attachment_')), false);
     assert.equal('attachmentIds' in tools.find(t => t.name === 'bridge_message_send')!.inputSchema.properties, false);
   }
-  assert.equal('attachments' in (await off.call('jarvis', 'bridge_health', {})).structuredContent.readiness, false);
-  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'message', sentAt: iso(start),
+  assert.equal('attachments' in (await off.call('atlas', 'bridge_health', {})).structuredContent.readiness, false);
+  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'message', sentAt: iso(start),
     expiresAt: iso(start + HOUR), threadId: randomUUID(), route: 'inbox', text: 'x', attachmentIds: [randomUUID()] };
-  assert.deepEqual((await off.call('jarvis', 'bridge_message_send', m)).structuredContent, { error: 'attachments_not_enabled' });
-  assert.equal((await off.rpc('jarvis', 'tools/call', { name: 'bridge_attachment_begin', arguments: {} })).error.message, 'tool_not_available');
+  assert.deepEqual((await off.call('atlas', 'bridge_message_send', m)).structuredContent, { error: 'attachments_not_enabled' });
+  assert.equal((await off.rpc('atlas', 'tools/call', { name: 'bridge_attachment_begin', arguments: {} })).error.message, 'tool_not_available');
   const offCron = await off.cron();
   assert.equal(offCron.status, 200); assert.equal('attachments' in (await offCron.json() as object), false);
   assert.equal(off.document().attachments, undefined); assert.equal(off.factoryCalls(), 0);
   assert.equal(Object.keys(off.document().messages).length, 0);
   // Enabled: tools for the right scopes, readiness booleans only (never secrets).
-  const jt = (await names(on, 'jarvis')).map(t => t.name);
+  const jt = (await names(on, 'atlas')).map(t => t.name);
   for (const n of ['bridge_attachment_begin', 'bridge_attachment_finalize', 'bridge_attachment_download']) assert.ok(jt.includes(n), n);
   assert.deepEqual(jt.filter(n => n.startsWith('bridge_attachment_')).sort(), ['bridge_attachment_begin', 'bridge_attachment_download', 'bridge_attachment_finalize']);
-  const tools = await names(on, 'jarvis'), beginTool = tools.find(t => t.name === 'bridge_attachment_begin')!;
+  const tools = await names(on, 'atlas'), beginTool = tools.find(t => t.name === 'bridge_attachment_begin')!;
   assert.deepEqual(beginTool.inputSchema.properties.mode, { enum: ['single', 'multipart'] });
   assert.equal('md5' in beginTool.inputSchema.properties, false);
   assert.deepEqual(beginTool.inputSchema.required, ['name', 'size', 'sha256']);
   assert.deepEqual(tools.find(t => t.name === 'bridge_attachment_finalize')!.inputSchema.required, ['id']);
-  const ready = (await on.call('friday', 'bridge_health', {})).structuredContent.readiness.attachments;
+  const ready = (await on.call('relay', 'bridge_health', {})).structuredContent.readiness.attachments;
   assert.deepEqual(ready, { enabled: true, configured: true });
-  assert.equal(JSON.stringify(await on.call('friday', 'bridge_health', {})).includes('fake-oidc-token-must-never-appear'), false);
+  assert.equal(JSON.stringify(await on.call('relay', 'bridge_health', {})).includes('fake-oidc-token-must-never-appear'), false);
   const onCron = await on.cron();
   assert.equal(onCron.status, 200);
   assert.deepEqual((await onCron.json() as CronReport).attachments, { retention: 'not_approved', deleted: 0, live: 0, accessExpired: 0,
@@ -301,10 +301,10 @@ test('end to end: reserve, upload directly, finalize, send IDs, recipient downlo
   const a = await f.uploaded(randomBytes(200 * 1024));
   assert.equal(a.state, 'available'); assert.equal(a.size, 200 * 1024);
   const m = f.message({ attachmentIds: [a.attachmentId] });
-  await f.bridge.sendMessage(jarvis, m);
-  const read = await f.bridge.read(friday, { messageId: m.id });
+  await f.bridge.sendMessage(atlas, m);
+  const read = await f.bridge.read(relay, { messageId: m.id });
   assert.deepEqual(read.envelope.attachmentIds, [a.attachmentId]);
-  const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+  const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
   assert.deepEqual(Object.keys(grant.download.headers), ['if-match']);
   const dir = tmp(), dest = path.join(dir, 'received.bin');
   await downloadFile(grant, dest, { fetchImpl: f.r2.fetch, now: f.clock });
@@ -314,30 +314,30 @@ test('end to end: reserve, upload directly, finalize, send IDs, recipient downlo
   assert.equal(state.includes(a.bytes.subarray(0, 32).toString('base64')), false);
   for (const secret of ['vercel-blob-signature', 'vercel-blob-delegation', 'vercel.com/api/blob', 'blob.vercel-storage.com']) assert.equal(state.includes(secret), false, 'no URL or capability is stored');
   // Batch views carry the IDs through the normal envelope.
-  assert.equal(validateMessage(m, jarvis, start).envelope.attachmentIds![0], a.attachmentId);
+  assert.equal(validateMessage(m, atlas, start).envelope.attachmentIds![0], a.attachmentId);
 });
 
 test('validation: size bounds, digests, names, kind and message ID lists', async () => {
   const f = await fixture();
   const ok = { name: 'a.txt', size: 1, sha256: 'a'.repeat(64) };
-  await rejects(f.att().begin(jarvis, { ...ok, name: 'a\ud800.txt' }), 'invalid_attachment');
+  await rejects(f.att().begin(atlas, { ...ok, name: 'a\ud800.txt' }), 'invalid_attachment');
   for (const bad of [{ size: 0 }, { size: 1.5 }, { sha256: 'z'.repeat(64) }, { md5: 'A'.repeat(22) + '==' }, { mode: 'resumable' },
     { name: '' }, { name: 'a\nb' }, { name: 'x'.repeat(201) }, { id: 'not-a-uuid' }, { extra: 1 }, { kind: 'archive' }, { kind: 'TEXT' }]) {
-    await assert.rejects(f.att().begin(jarvis, { ...ok, ...bad }), /invalid_attachment|invalid_params/, JSON.stringify(bad));
+    await assert.rejects(f.att().begin(atlas, { ...ok, ...bad }), /invalid_attachment|invalid_params/, JSON.stringify(bad));
   }
   // Decimal bytes: the default 500 MB maximum is exact.
   assert.equal(DEFAULT_MAX_ATTACHMENT_BYTES, 500000000); assert.equal(MAX_ATTACHMENT_BYTES, 1000000000);
-  assert.equal(new URL((await f.att().begin(jarvis, { ...ok, size: DEFAULT_MAX_ATTACHMENT_BYTES })).upload!.url).searchParams.get('vercel-blob-maximum-size-in-bytes'), '500000000');
+  assert.equal(new URL((await f.att().begin(atlas, { ...ok, size: DEFAULT_MAX_ATTACHMENT_BYTES })).upload!.url).searchParams.get('vercel-blob-maximum-size-in-bytes'), '500000000');
   for (const size of [DEFAULT_MAX_ATTACHMENT_BYTES + 1, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES + 1, 2 * 1024 ** 3]) {
-    await rejects(f.att().begin(jarvis, { ...ok, size }), 'attachment_too_large');
+    await rejects(f.att().begin(atlas, { ...ok, size }), 'attachment_too_large');
   }
-  assert.equal((await f.att().begin(jarvis, { ...ok, kind: 'code', name: 'big.mjs' })).kind, 'code');
+  assert.equal((await f.att().begin(atlas, { ...ok, kind: 'code', name: 'big.mjs' })).kind, 'code');
   const m = f.message();
   for (const ids of [[], Array.from({ length: 5 }, () => randomUUID()), ['x'], [m.id.replace(/^(.{14})./, '$11'), m.id]]) {
-    assert.throws(() => validateMessage({ ...m, attachmentIds: ids }, jarvis, start), /invalid_message/, JSON.stringify(ids));
+    assert.throws(() => validateMessage({ ...m, attachmentIds: ids }, atlas, start), /invalid_message/, JSON.stringify(ids));
   }
   const id = randomUUID();
-  assert.throws(() => validateMessage({ ...m, attachmentIds: [id, id.toUpperCase()] }, jarvis, start), /invalid_message/);
+  assert.throws(() => validateMessage({ ...m, attachmentIds: [id, id.toUpperCase()] }, atlas, start), /invalid_message/);
 });
 
 // --- Review findings ------------------------------------------------------------
@@ -345,48 +345,48 @@ test('review 1: a URL whose signing await outlasted its window is never returned
   const f = await fixture();
   const d = { name: 'x', size: 10, sha256: 'a'.repeat(64) };
   f.hooks.put = () => { f.advance(16 * MINUTE); }; // token still valid for days
-  await rejects(f.att().begin(jarvis, d), 'attachment_url_window_closed');
+  await rejects(f.att().begin(atlas, d), 'attachment_url_window_closed');
   f.hooks.put = null;
   const a = await f.uploaded();
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
   f.hooks.get = () => { f.advance(16 * MINUTE); };
-  await rejects(f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_url_window_closed');
+  await rejects(f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_url_window_closed');
   // Upload window bound: a URL is never valid past uploadUntil.
   f.hooks.get = null;
   const g = await fixture();
-  const begun = await g.att().begin(jarvis, d);
+  const begun = await g.att().begin(atlas, d);
   g.set(start + UPLOAD_WINDOW_MS - 30000);
-  const late = await g.att().begin(jarvis, { ...d, id: begun.attachmentId });
+  const late = await g.att().begin(atlas, { ...d, id: begun.attachmentId });
   assert.equal(Date.parse(late.upload!.expiresAt), start + UPLOAD_WINDOW_MS);
   g.set(start + UPLOAD_WINDOW_MS - 500);
-  await rejects(g.att().begin(jarvis, { ...d, id: begun.attachmentId }), 'attachment_url_window_closed');
+  await rejects(g.att().begin(atlas, { ...d, id: begun.attachmentId }), 'attachment_url_window_closed');
 });
 
 test('review 2: finalize never makes an attachment available across its fixed expiry', async () => {
   const f = await fixture();
   const p = file(randomBytes(1000)), d = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'x', ...d });
+  const begun = await f.att().begin(atlas, { name: 'x', ...d });
   await uploadFile(p, begun, d, { fetchImpl: f.r2.fetch, now: f.clock });
   f.hooks.head = () => { f.advance(ATTACHMENT_TTL_MS); };
-  await rejects(f.att().finalize(jarvis, { id: begun.attachmentId }), 'attachment_expired');
+  await rejects(f.att().finalize(atlas, { id: begun.attachmentId }), 'attachment_expired');
   assert.equal(f.snapshot().attachments!.records[begun.attachmentId]!.state, 'reserved');
   // The idempotent branch checks expiry too.
   const g = await fixture(), a = await g.uploaded();
   g.advance(ATTACHMENT_TTL_MS);
-  await rejects(g.att().finalize(jarvis, { id: a.attachmentId }), 'attachment_expired');
-  await rejects(g.att().begin(jarvis, { name: 'report.txt', ...a.d, id: a.attachmentId }), 'attachment_expired');
+  await rejects(g.att().finalize(atlas, { id: a.attachmentId }), 'attachment_expired');
+  await rejects(g.att().begin(atlas, { name: 'report.txt', ...a.d, id: a.attachmentId }), 'attachment_expired');
 });
 
 test('retention default (no approved policy): expiry or rejection never deletes or releases quota, across every clock advance and restart', async () => {
   const f = await fixture();
   const p = file(randomBytes(1000)), d = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'x', ...d });
+  const begun = await f.att().begin(atlas, { name: 'x', ...d });
   // Something other than the declared bytes appears under the key.
   f.r2.objects.set('att/' + begun.attachmentId, { body: Buffer.from('other'), etag: '"0123456789abcdef0123456789abcdef"' });
-  await rejects(f.att().finalize(jarvis, { id: begun.attachmentId }), 'attachment_verification_failed');
+  await rejects(f.att().finalize(atlas, { id: begun.attachmentId }), 'attachment_verification_failed');
   const rec = (id: string) => f.snapshot().attachments!.records[id];
   assert.equal(rec(begun.attachmentId)!.state, 'rejected');
-  await rejects(f.att().begin(jarvis, { name: 'x', ...d, id: begun.attachmentId }), 'attachment_closed');
+  await rejects(f.att().begin(atlas, { name: 'x', ...d, id: begun.attachmentId }), 'attachment_closed');
   f.advance(MINUTE);
   const good = await f.uploaded(randomBytes(2000));
   const deletes = () => f.r2.calls.filter(c => c.method === 'DELETE').length;
@@ -402,7 +402,7 @@ test('retention default (no approved policy): expiry or rejection never deletes 
   assert.deepEqual(await f.att().cleanup(), { retention: 'not_approved', deleted: 0, live: 2, accessExpired: 2, rejected: 1,
     reservedBytes: 3000, otherNamespace: 0 });
   // Access ended: reported, no new URL; the quota stays reserved.
-  const later = who('jarvis', f.clock() + DAY);
+  const later = who('atlas', f.clock() + DAY);
   assert.equal((await f.att().begin(later, { name: 'report.txt', ...good.d, id: good.attachmentId }).catch(e => e)).code, 'attachment_expired');
   const view = await f.att().finalize(later, { id: good.attachmentId }).catch(e => e);
   assert.equal(view.code, 'attachment_expired');
@@ -432,14 +432,14 @@ test('review 4: non-plain or array-shaped stored metadata fails closed with no U
     (s: BridgeState) => { s.attachments = [] as unknown as AttachmentStore; },
     (s: BridgeState) => { s.attachments = structuredClone(base)!; (s.attachments.records[a.attachmentId!] as unknown as JsonObject).issued = [0, 0, 0]; },
     (s: BridgeState) => { s.attachments = structuredClone(base)!; (s.attachments.records[a.attachmentId!] as unknown as JsonObject).cleanup = []; },
-    (s: BridgeState) => { s.attachments = structuredClone(base)!; (s.attachments.rate as unknown as JsonObject).jarvis = []; },
+    (s: BridgeState) => { s.attachments = structuredClone(base)!; (s.attachments.rate as unknown as JsonObject).atlas = []; },
     (s: BridgeState) => { s.attachments = structuredClone(base)!; s.attachments.records[a.attachmentId!]!.size = MAX_ATTACHMENT_BYTES + 1; },
   ];
   for (const shape of shapes) {
     const f = await fixture();
     await f.store.transaction(shape);
     const calls = f.r2.calls.length, before = JSON.stringify(f.snapshot());
-    await rejects(f.att().begin(jarvis, { name: 'x', size: 1, sha256: 'a'.repeat(64) }), 'attachment_storage_invalid');
+    await rejects(f.att().begin(atlas, { name: 'x', size: 1, sha256: 'a'.repeat(64) }), 'attachment_storage_invalid');
     await rejects(f.att().cleanup(), 'attachment_storage_invalid');
     assert.equal(JSON.stringify(f.snapshot()), before, 'no mutation'); assert.equal(f.r2.calls.length, calls);
   }
@@ -448,9 +448,9 @@ test('review 4: non-plain or array-shaped stored metadata fails closed with no U
 test('approved policy (scaffolding): a rejected object is not deleted before every upload URL has expired', async () => {
   const f = await fixture({ retention: APPROVED });
   const p = file(randomBytes(1000)), d = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'x', ...d });
+  const begun = await f.att().begin(atlas, { name: 'x', ...d });
   f.r2.objects.set('att/' + begun.attachmentId, { body: Buffer.from('other'), etag: '"0123456789abcdef0123456789abcdef"' });
-  await rejects(f.att().finalize(jarvis, { id: begun.attachmentId }), 'attachment_verification_failed');
+  await rejects(f.att().finalize(atlas, { id: begun.attachmentId }), 'attachment_verification_failed');
   const record = () => f.snapshot().attachments!.records[begun.attachmentId];
   assert.equal(record()!.state, 'rejected');
   f.advance(MINUTE);
@@ -494,105 +494,105 @@ test('approved policy (scaffolding): cleanup is bounded per run, concurrent and 
 test('revocation, policy change or disabling during an await returns no URL and changes nothing', async () => {
   const d = { name: 'x', size: 10, sha256: 'a'.repeat(64) };
   for (const [name, change] of [
-    ['sender denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; })],
+    ['sender denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; })],
     ['flag off', (f: Fx) => { f.env.BRIDGE_ATTACHMENTS_ENABLED = 'false'; }],
     ['bucket changed', (f: Fx) => { f.env.BLOB_STORE_ID = 'store_OtherStore000001'; }],
   ] as [string, (f: Fx) => unknown][]) {
     const f = await fixture();
     f.hooks.put = () => change!(f);
-    await assert.rejects(f.att().begin(jarvis, d), /attachment_authorization_inactive|attachments_not_enabled|attachment_namespace_mismatch/, name);
+    await assert.rejects(f.att().begin(atlas, d), /attachment_authorization_inactive|attachments_not_enabled|attachment_namespace_mismatch/, name);
   }
   for (const [, change, code] of [
-    ['recipient denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [friday.principalKey]: {} as ResourceDenial }; }), 'attachment_authorization_inactive'],
-    ['sender denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; }), 'message_authorization_inactive'],
+    ['recipient denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [relay.principalKey]: {} as ResourceDenial }; }), 'attachment_authorization_inactive'],
+    ['sender denied', (f: Fx) => f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; }), 'message_authorization_inactive'],
   ] as [string, (f: Fx) => unknown, string][]) {
     const f = await fixture(), a = await f.uploaded();
-    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
+    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
     f.hooks.get = () => change!(f);
-    await rejects(f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId }), code!);
+    await rejects(f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId }), code!);
   }
   const f = await fixture();
   const p = file(randomBytes(100)), dd = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'x', ...dd });
+  const begun = await f.att().begin(atlas, { name: 'x', ...dd });
   await uploadFile(p, begun, dd, { fetchImpl: f.r2.fetch, now: f.clock });
-  f.hooks.head = () => f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; });
-  await rejects(f.att().finalize(jarvis, { id: begun.attachmentId }), 'attachment_authorization_inactive');
+  f.hooks.head = () => f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; });
+  await rejects(f.att().finalize(atlas, { id: begun.attachmentId }), 'attachment_authorization_inactive');
   assert.equal(f.snapshot().attachments!.records[begun.attachmentId]!.state, 'reserved');
 });
 
 test('send admission: only the sender\'s own available attachments for this recipient, checked again at insertion', async () => {
   const f = await fixture(), a = await f.uploaded();
-  const reserved = await f.att().begin(jarvis, { name: 'x', size: 5, sha256: 'b'.repeat(64) });
+  const reserved = await f.att().begin(atlas, { name: 'x', size: 5, sha256: 'b'.repeat(64) });
   f.advance(10000);
-  const fromFriday = await f.uploaded(randomBytes(10), friday);
+  const fromRelay = await f.uploaded(randomBytes(10), relay);
   for (const ids of [[reserved.attachmentId], [randomUUID()]]) {
-    await rejects(f.bridge.sendMessage(jarvis, f.message({ attachmentIds: ids })), 'attachment_unavailable');
+    await rejects(f.bridge.sendMessage(atlas, f.message({ attachmentIds: ids })), 'attachment_unavailable');
   }
-  // Friday's attachment is addressed to Jarvis; Jarvis cannot forward it, Friday cannot send it back to itself.
-  await rejects(f.bridge.sendMessage(jarvis, f.message({ attachmentIds: [fromFriday.attachmentId] })), 'attachment_unavailable');
+  // Relay's attachment is addressed to Atlas; Atlas cannot forward it, Relay cannot send it back to itself.
+  await rejects(f.bridge.sendMessage(atlas, f.message({ attachmentIds: [fromRelay.attachmentId] })), 'attachment_unavailable');
   // Revoked between preparation and insertion: nothing is stored.
   const m = f.message({ attachmentIds: [a.attachmentId] });
-  await f.bridge.prepareMessageSend(jarvis, m);
+  await f.bridge.prepareMessageSend(atlas, m);
   await f.store.transaction(s => { s.attachments!.records[a.attachmentId]!.state = 'deleting'; });
-  await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, jarvis, m)), /attachment_unavailable/);
+  await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, atlas, m)), /attachment_unavailable/);
   assert.equal(f.snapshot().messages[m.id], undefined);
   // Sender durable denial blocks an attachment send (the existing return-path
   // check refuses first; admission itself also checks the caller).
   const g = await fixture(), b = await g.uploaded();
-  await g.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; });
-  await assert.rejects(g.bridge.sendMessage(jarvis, g.message({ attachmentIds: [b.attachmentId] })));
-  const envelope = validateMessage(g.message({ attachmentIds: [b.attachmentId] }), jarvis, start).envelope;
-  await assert.rejects(g.store.transaction(s => admitAttachments(s, envelope, jarvis, start, {
+  await g.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; });
+  await assert.rejects(g.bridge.sendMessage(atlas, g.message({ attachmentIds: [b.attachmentId] })));
+  const envelope = validateMessage(g.message({ attachmentIds: [b.attachmentId] }), atlas, start).envelope;
+  await assert.rejects(g.store.transaction(s => admitAttachments(s, envelope, atlas, start, {
     namespace: attachmentConfig(FAKE).namespace!, policyIds } as AdmissionOptions)), /attachment_authorization_inactive/); // Refused before the size check.
-  await assert.rejects(g.store.transaction(s => admitAttachments(s, envelope, who('jarvis', start - 1), start, {
+  await assert.rejects(g.store.transaction(s => admitAttachments(s, envelope, who('atlas', start - 1), start, {
     namespace: attachmentConfig(FAKE).namespace!, policyIds } as AdmissionOptions)), /attachment_authorization_inactive/); // Refused before the size check.
 });
 
 test('download is bound to the recipient, the referencing message and current authority; URLs are capped', async () => {
   const f = await fixture(), a = await f.uploaded();
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const plain = f.message(); await f.bridge.sendMessage(jarvis, plain);
-  await rejects(f.att().download(jarvis, { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_not_found');
-  await rejects(f.att().download(friday, { messageId: plain.id, attachmentId: a.attachmentId }), 'attachment_not_found');
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const plain = f.message(); await f.bridge.sendMessage(atlas, plain);
+  await rejects(f.att().download(atlas, { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_not_found');
+  await rejects(f.att().download(relay, { messageId: plain.id, attachmentId: a.attachmentId }), 'attachment_not_found');
   // Capped by the recipient token.
-  const short = await f.att().download(who('friday', start + 90000), { messageId: m.id, attachmentId: a.attachmentId });
+  const short = await f.att().download(who('relay', start + 90000), { messageId: m.id, attachmentId: a.attachmentId });
   assert.equal(Date.parse(short.download.expiresAt), start + 90000);
   // Under one second left: refused, never rounded up.
-  await rejects(f.att().download(who('friday', start + 500), { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_url_window_closed');
+  await rejects(f.att().download(who('relay', start + 500), { messageId: m.id, attachmentId: a.attachmentId }), 'attachment_url_window_closed');
   // Capped by the message's authority: after it lapses, no download.
   f.advance(HOUR);
-  await rejects(f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId }), 'message_authorization_inactive');
+  await rejects(f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId }), 'message_authorization_inactive');
 });
 
 test('quotas, issuance limits and idempotent retries are bounded and cannot move ownership or expiry', async () => {
   const f = await fixture();
   const d = (n: number) => ({ name: `f${n}`, size: 10, sha256: 'a'.repeat(64) });
-  for (let i = 0; i < MAX_LIVE_PER_SENDER; i++) { await f.att().begin(jarvis, d(i)); f.advance(6100); }
-  await rejects(f.att().begin(jarvis, d(99)), 'attachment_quota_exceeded');
+  for (let i = 0; i < MAX_LIVE_PER_SENDER; i++) { await f.att().begin(atlas, d(i)); f.advance(6100); }
+  await rejects(f.att().begin(atlas, d(99)), 'attachment_quota_exceeded');
   // Reserved bytes (configured 1 GB maximum): 15 + 5 one-GB files reach 20 GB; held quota is backpressure.
   const g = await fixture({ env: { ...FAKE, BRIDGE_ATTACHMENT_MAX_BYTES: '1000000000' } });
   assert.equal(MAX_RESERVED_BYTES, 20 * MAX_ATTACHMENT_BYTES);
-  for (let i = 0; i < 20; i++) { await g.att().begin(i < 15 ? jarvis : friday, { ...d(i), size: MAX_ATTACHMENT_BYTES }); g.advance(6100); }
-  await rejects(g.att().begin(friday, d(21)), 'attachment_quota_exceeded');
+  for (let i = 0; i < 20; i++) { await g.att().begin(i < 15 ? atlas : relay, { ...d(i), size: MAX_ATTACHMENT_BYTES }); g.advance(6100); }
+  await rejects(g.att().begin(relay, d(21)), 'attachment_quota_exceeded');
   // Expiry releases nothing without an approved policy.
   g.advance(ATTACHMENT_TTL_MS * 30);
   await g.att().cleanup();
-  await rejects(g.att().begin(who('friday', g.clock() + DAY), d(22)), 'attachment_quota_exceeded');
+  await rejects(g.att().begin(who('relay', g.clock() + DAY), d(22)), 'attachment_quota_exceeded');
   // Per-role rate: 10 per minute, no caller-chosen keys; per-attachment URL budget.
   const h = await fixture();
-  for (let i = 0; i < RATE_PER_MINUTE; i++) await h.att().begin(jarvis, d(i));
-  await rejects(h.att().begin(jarvis, d(50)), 'attachment_rate_limited');
-  await rejects(h.att().begin(friday, d(51)).then(() => { throw new BridgeError('separate_role_budget', 200); }), 'separate_role_budget');
-  const j = await fixture(), one = await j.att().begin(jarvis, d(0));
-  for (let i = 1; i < 5; i++) { j.advance(1000); await j.att().begin(jarvis, { ...d(0), id: one.attachmentId }); }
-  await rejects(j.att().begin(jarvis, { ...d(0), id: one.attachmentId }), 'attachment_issue_budget_exhausted');
+  for (let i = 0; i < RATE_PER_MINUTE; i++) await h.att().begin(atlas, d(i));
+  await rejects(h.att().begin(atlas, d(50)), 'attachment_rate_limited');
+  await rejects(h.att().begin(relay, d(51)).then(() => { throw new BridgeError('separate_role_budget', 200); }), 'separate_role_budget');
+  const j = await fixture(), one = await j.att().begin(atlas, d(0));
+  for (let i = 1; i < 5; i++) { j.advance(1000); await j.att().begin(atlas, { ...d(0), id: one.attachmentId }); }
+  await rejects(j.att().begin(atlas, { ...d(0), id: one.attachmentId }), 'attachment_issue_budget_exhausted');
   // Retries: same id and body -> same reservation; changed body or other owner -> refused.
-  const k = await fixture(), r = await k.att().begin(jarvis, d(0));
-  const again = await k.att().begin(jarvis, { ...d(0), id: r.attachmentId });
+  const k = await fixture(), r = await k.att().begin(atlas, d(0));
+  const again = await k.att().begin(atlas, { ...d(0), id: r.attachmentId });
   assert.deepEqual([again.attachmentId, again.expiresAt], [r.attachmentId, r.expiresAt]);
-  await rejects(k.att().begin(jarvis, { ...d(0), size: 11, id: r.attachmentId }), 'attachment_id_conflict');
-  await rejects(k.att().begin(friday, { ...d(0), id: r.attachmentId }), 'attachment_not_found');
-  await rejects(k.att().begin(who('jarvis', start + 2 * DAY), { ...d(0), id: r.attachmentId }).then(x => {
+  await rejects(k.att().begin(atlas, { ...d(0), size: 11, id: r.attachmentId }), 'attachment_id_conflict');
+  await rejects(k.att().begin(relay, { ...d(0), id: r.attachmentId }), 'attachment_not_found');
+  await rejects(k.att().begin(who('atlas', start + 2 * DAY), { ...d(0), id: r.attachmentId }).then(x => {
     assert.equal(x.expiresAt, r.expiresAt, 'a newer token never extends expiry'); throw new BridgeError('ok', 200);
   }), 'ok');
   assert.equal(Object.keys(k.snapshot().attachments!.records).length, 1);
@@ -602,7 +602,7 @@ test('namespace change fails closed: no HEAD, URL or DELETE against another buck
   const f = await fixture(), a = await f.uploaded();
   f.env.BLOB_STORE_ID = 'store_OtherStore000001';
   const calls = f.r2.calls.length;
-  await rejects(f.att().finalize(jarvis, { id: a.attachmentId }), 'attachment_namespace_mismatch');
+  await rejects(f.att().finalize(atlas, { id: a.attachmentId }), 'attachment_namespace_mismatch');
   f.advance(ATTACHMENT_TTL_MS);
   // The report shows the record under another namespace; nothing is touched.
   assert.deepEqual(await f.att().cleanup(), { retention: 'not_approved', deleted: 0, live: 1, accessExpired: 1, rejected: 0,
@@ -621,7 +621,7 @@ test('client helper: hashes, uploads with exact headers, refuses redirects and c
   const f = await fixture();
   const p = file(Buffer.from('hello attachment')), d = await describeFile(p);
   assert.equal(d.size, 16); assert.match(d.sha256, /^[a-f0-9]{64}$/); assert.deepEqual(Object.keys(d).sort(), ['sha256', 'size']);
-  const begun = await f.att().begin(jarvis, { name: 'h', ...d });
+  const begun = await f.att().begin(atlas, { name: 'h', ...d });
   const withUpload = (upload: object) => ({ ...begun, upload: { ...begun.upload, ...upload } } as UploadBegun);
   await assert.rejects(uploadFile(p, withUpload({ headers: { ...begun.upload!.headers, authorization: 'x' } }), d, { fetchImpl: f.r2.fetch, now: f.clock }), /invalid_grant/);
   await assert.rejects(uploadFile(p, withUpload({ url: begun.upload!.url.replace('https:', 'http:') }), d, { fetchImpl: f.r2.fetch, now: f.clock }), /invalid_grant/);
@@ -636,7 +636,7 @@ test('client helper: hashes, uploads with exact headers, refuses redirects and c
 test('client helper: single upload binds the grant digest and verifies the bytes actually sent', async () => {
   const f = await fixture();
   const p = file(Buffer.from('aaaa')), expected = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'h', ...expected });
+  const begun = await f.att().begin(atlas, { name: 'h', ...expected });
   let requests = 0;
   const drain = async (_url: string | URL, init: FetchInit) => {
     requests++;
@@ -653,8 +653,8 @@ test('client helper: single upload binds the grant digest and verifies the bytes
 
 test('client helper: download verifies length and SHA-256, never clobbers, never uses remote names, cleans up', async () => {
   const f = await fixture(), a = await f.uploaded(Buffer.from('trusted content'));
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
   const dir = tmp();
   const serve = (body: string) => async () => new Response(body, { status: 200 });
   await assert.rejects(downloadFile(grant, path.join(dir, 'a.bin'), { now: f.clock, fetchImpl: serve('tampered!!!!!!!') }), /sha256_mismatch/);
@@ -684,7 +684,7 @@ test('client helper: download verifies length and SHA-256, never clobbers, never
 test('client helper: grants must be complete and exact private Blob capabilities with sane expiry; metadata is bounded', async () => {
   const f = await fixture();
   const p = file(randomBytes(500)), d = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'h', ...d });
+  const begun = await f.att().begin(atlas, { name: 'h', ...d });
   // Deliberately altered grants and expectations.
   const up = (upload: object, expected = d, extra: object = {}) => uploadFile(p, { ...begun, ...extra, upload: { ...begun.upload, ...upload } } as UploadBegun, expected,
     { fetchImpl: f.r2.fetch, now: f.clock });
@@ -709,8 +709,8 @@ test('client helper: grants must be complete and exact private Blob capabilities
   await assert.rejects(up({}), /file_changed_while_reading/);
   // Download grants: a bounded opaque ETag (printable, no spaces or controls), bounded size.
   const g = await fixture(), a = await g.uploaded();
-  const m = g.message({ attachmentIds: [a.attachmentId] }); await g.bridge.sendMessage(jarvis, m);
-  const grant = await g.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+  const m = g.message({ attachmentIds: [a.attachmentId] }); await g.bridge.sendMessage(atlas, m);
+  const grant = await g.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
   const dir = tmp(), down = (x: DownloadGrant, n: string) => downloadFile(x, path.join(dir, n), { fetchImpl: g.r2.fetch, now: g.clock });
   await assert.rejects(down({ ...grant, download: { ...grant.download, headers: { 'if-match': 'bad etag\n' } } }, 'a'), /invalid_grant/);
   await assert.rejects(down({ ...grant, download: { ...grant.download, headers: {} } }, 'b'), /invalid_grant/);
@@ -727,8 +727,8 @@ test('client helper: grants must be complete and exact private Blob capabilities
 
 test('client helper: transfers are bounded in time; stalls and caller aborts fail cleanly', async () => {
   const f = await fixture(), a = await f.uploaded(Buffer.from('slow content'));
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
   const dir = tmp();
   const stalled = async () => new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), { status: 200 });
   await assert.rejects(downloadFile(grant, path.join(dir, 'x.bin'), { fetchImpl: stalled, now: f.clock, timeoutMs: 50 }), /transfer_timeout/);
@@ -742,7 +742,7 @@ test('client helper: transfers are bounded in time; stalls and caller aborts fai
   }
   // Upload: a hung server times out, and an early rejection leaves the file stream closed.
   const p = file(randomBytes(300)), d = await describeFile(p);
-  const begun = await f.att().begin(jarvis, { name: 'u', ...d });
+  const begun = await f.att().begin(atlas, { name: 'u', ...d });
   await assert.rejects(uploadFile(p, begun, d, { fetchImpl: hung, now: f.clock, timeoutMs: 50 }), /transfer_timeout/);
   let body: ReadableStream<Uint8Array> | undefined;
   await assert.rejects(uploadFile(p, begun, d, { now: f.clock, fetchImpl: async (_u: string | URL, init: FetchInit) => { body = init.body as ReadableStream<Uint8Array>; return new Response(null, { status: 403 }); } }), /upload_rejected/);
@@ -765,8 +765,8 @@ test('client helper: byte bounds, partial writes, destination races and opaque c
   // Compressed files are opaque bytes: stored and returned unchanged, never decoded.
   const f = await fixture(), gz = gzipSync(Buffer.from('compressed payload '.repeat(100)));
   const a = await f.uploaded(gz);
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
   const dir = tmp(), dest = path.join(dir, 'archive.gz');
   await downloadFile(grant, dest, { fetchImpl: f.r2.fetch, now: f.clock });
   assert.deepEqual(readFileSync(dest), gz);
@@ -790,30 +790,30 @@ test('time is read after the storage lock: authority and expiry are judged when 
   // begin: the token expires while waiting for the lock -> no reservation.
   const f = await fixture();
   f.hooks.lock = () => { f.advance(2 * MINUTE); };
-  await rejects(f.att().begin(who('jarvis', start + MINUTE), d), 'attachment_authorization_inactive');
+  await rejects(f.att().begin(who('atlas', start + MINUTE), d), 'attachment_authorization_inactive');
   assert.equal(f.snapshot().attachments, undefined);
   // finalize (reserved): token expires in the lock wait -> no HEAD is sent.
   const g = await fixture();
   const p = file(randomBytes(100)), dd = await describeFile(p);
-  const begun = await g.att().begin(who('jarvis', start + 10 * MINUTE), { name: 'x', ...dd });
+  const begun = await g.att().begin(who('atlas', start + 10 * MINUTE), { name: 'x', ...dd });
   await uploadFile(p, begun, dd, { fetchImpl: g.r2.fetch, now: g.clock });
   const heads = () => g.r2.calls.filter(c => c.method === 'HEAD').length, before = heads();
   g.hooks.lock = () => { g.advance(11 * MINUTE); };
-  await rejects(g.att().finalize(who('jarvis', start + 10 * MINUTE), { id: begun.attachmentId }), 'attachment_authorization_inactive');
+  await rejects(g.att().finalize(who('atlas', start + 10 * MINUTE), { id: begun.attachmentId }), 'attachment_authorization_inactive');
   assert.equal(heads(), before, 'no provider call after authority ended');
   // finalize (already available): the record expires in the lock wait -> no success.
   const h = await fixture(), a = await h.uploaded();
   h.hooks.lock = () => { h.advance(ATTACHMENT_TTL_MS); };
-  await rejects(h.att().finalize(jarvis, { id: a.attachmentId }), 'attachment_expired');
+  await rejects(h.att().finalize(atlas, { id: a.attachmentId }), 'attachment_expired');
   // download: the referencing message's authority lapses in the lock wait -> no URL.
   const k = await fixture(), b = await k.uploaded();
-  const m = k.message({ attachmentIds: [b.attachmentId] }); await k.bridge.sendMessage(jarvis, m);
+  const m = k.message({ attachmentIds: [b.attachmentId] }); await k.bridge.sendMessage(atlas, m);
   k.hooks.lock = () => { k.advance(HOUR); };
-  await rejects(k.att().download(friday, { messageId: m.id, attachmentId: b.attachmentId }), 'message_authorization_inactive');
+  await rejects(k.att().download(relay, { messageId: m.id, attachmentId: b.attachmentId }), 'message_authorization_inactive');
   // A URL issued after a lock wait is bounded from the time the transaction ran.
   const q = await fixture();
   q.hooks.lock = () => { q.advance(5 * MINUTE); };
-  const late = await q.att().begin(who('jarvis', start + 12 * MINUTE), d);
+  const late = await q.att().begin(who('atlas', start + 12 * MINUTE), d);
   assert.equal(Date.parse(late.upload!.expiresAt), start + 12 * MINUTE, 'capped by the token, measured after the wait');
 });
 
@@ -823,8 +823,8 @@ test('client helper: an aborted transfer never starts work and leaves no unhandl
   process.on('unhandledRejection', onUnhandled);
   try {
     const f = await fixture(), a = await f.uploaded(Buffer.from('abort me'));
-    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-    const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+    const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
     const dir = tmp();
     let fetches = 0;
     const rejecting = async (): Promise<Response> => { fetches++; throw Error('FAKE_FETCH_REJECTED'); };
@@ -832,7 +832,7 @@ test('client helper: an aborted transfer never starts work and leaves no unhandl
     // Pre-aborted: fetch, read and write are never invoked.
     await assert.rejects(downloadFile(grant, path.join(dir, 'a.bin'), { fetchImpl: rejecting, now: f.clock, signal: aborted }), /transfer_aborted/);
     const p = file(randomBytes(64)), d = await describeFile(p);
-    const begun = await f.att().begin(jarvis, { name: 'u', ...d });
+    const begun = await f.att().begin(atlas, { name: 'u', ...d });
     await assert.rejects(uploadFile(p, begun, d, { fetchImpl: rejecting, now: f.clock, signal: aborted }), /transfer_aborted/);
     await assert.rejects(describeFile(p, { signal: aborted }), /transfer_aborted/);
     let writes = 0;
@@ -857,8 +857,8 @@ test('client helper: an abort during transfer startup is never lost (late failur
   process.on('unhandledRejection', onUnhandled);
   try {
     const f = await fixture(), a = await f.uploaded(Buffer.from('startup abort'));
-    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-    const grant = await f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId });
+    const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+    const grant = await f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId });
     const dir = tmp();
     for (const [name, pending] of [
       ['late failure', () => new Promise((_, reject) => setTimeout(() => reject(Error('FAKE_LATE_AFTER_STARTUP_ABORT')), 25))],
@@ -872,7 +872,7 @@ test('client helper: an abort during transfer startup is never lost (late failur
         timeoutMs: 2000 }), /transfer_aborted/, name);
       assert.ok(Date.now() - started < 1000, `${name}: settled by the abort, not by the work or the 2 s timeout`);
       const p = file(randomBytes(32)), d = await describeFile(p);
-      const begun = await f.att().begin(jarvis, { name: 'u', ...d });
+      const begun = await f.att().begin(atlas, { name: 'u', ...d });
       const up = new AbortController();
       await assert.rejects(uploadFile(p, begun, d, { now: f.clock, signal: up.signal, timeoutMs: 2000,
         fetchImpl: () => { up.abort(); return pending!(); } }), /transfer_aborted/, `upload ${name}`);
@@ -892,8 +892,8 @@ const dropAfter = (body: Buffer, n: number) => { let sent = false; return new Re
   if (sent) c.error(Error('FAKE_CONNECTION_RESET')); else { sent = true; c.enqueue(body.subarray(0, n)); } } }); };
 async function sentAttachment(f: Fx, bytes: Buffer) {
   const a = await f.uploaded(bytes);
-  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  return { a, m, grant: (range?: { rangeStart?: number; rangeEnd?: number }) => f.att().download(friday, { messageId: m.id, attachmentId: a.attachmentId, ...range }) };
+  const m = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  return { a, m, grant: (range?: { rangeStart?: number; rangeEnd?: number }) => f.att().download(relay, { messageId: m.id, attachmentId: a.attachmentId, ...range }) };
 }
 
 test('resume: an interrupted download keeps its ordered prefix and resumes with an exact signed Range; 206 and the whole SHA-256 are checked', async () => {
@@ -947,8 +947,8 @@ test('resume: partial state is bound to the same attachment, message, size, SHA-
   await assert.rejects(downloadFile(first, dest, { now: f.clock,
     fetchImpl: async () => new Response(dropAfter(bytes, 1000), { status: 200 }) }), /transfer_failed/);
   // The same attachment referenced by another message: different context, refused.
-  const m2 = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m2);
-  const other = await f.att().download(friday, { messageId: m2.id, attachmentId: a.attachmentId, rangeStart: 1000 });
+  const m2 = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m2);
+  const other = await f.att().download(relay, { messageId: m2.id, attachmentId: a.attachmentId, rangeStart: 1000 });
   await assert.rejects(downloadFile(other, dest, { fetchImpl: f.r2.fetch, now: f.clock }), /partial_mismatch/);
   await assert.rejects(resumeOffset(dest, { ...first, messageId: m2.id }), /partial_mismatch/);
   await assert.rejects(resumeOffset(dest, { ...first, sha256: 'b'.repeat(64) }), /partial_mismatch/);
@@ -977,10 +977,10 @@ test('chunks and budgets: whole remaining range by default, 16 MiB minimum chunk
   const f = await fixture();
   // A large available record (metadata only; no bytes needed to check ranges and budgets).
   const size = DEFAULT_MAX_ATTACHMENT_BYTES;
-  const begun = await f.att().begin(jarvis, { name: 'big', size, sha256: 'a'.repeat(64) });
+  const begun = await f.att().begin(atlas, { name: 'big', size, sha256: 'a'.repeat(64) });
   await f.store.transaction(s => Object.assign(s.attachments!.records[begun.attachmentId]!, { state: 'available', etag: '"' + '0'.repeat(32) + '"' }));
-  const m = f.message({ attachmentIds: [begun.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const get = (range: object) => f.att().download(friday, { messageId: m.id, attachmentId: begun.attachmentId, ...range });
+  const m = f.message({ attachmentIds: [begun.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const get = (range: object) => f.att().download(relay, { messageId: m.id, attachmentId: begun.attachmentId, ...range });
   for (const bad of [{ rangeStart: size }, { rangeStart: -1 }, { rangeStart: 5, rangeEnd: 4 }, { rangeStart: 0, rangeEnd: MIN_RANGE_BYTES - 2 },
     { rangeStart: 0, rangeEnd: size }, { rangeStart: 1.5 }, { rangeStart: '0' }]) {
     await rejects(get(bad), 'invalid_range');
@@ -998,7 +998,7 @@ test('chunks and budgets: whole remaining range by default, 16 MiB minimum chunk
   // Per-role download rate: 20 per minute; 429 leaves the receiver's progress untouched, and uploads are a separate bucket.
   for (let i = issued(); i < DOWNLOAD_RATE_PER_MINUTE; i++) await get({});
   await rejects(get({}), 'attachment_rate_limited');
-  await f.att().begin(jarvis, { name: 'other', size: 10, sha256: 'b'.repeat(64) });
+  await f.att().begin(atlas, { name: 'other', size: 10, sha256: 'b'.repeat(64) });
   // Per-attachment budget: 80 grants (1 GB in 16 MiB chunks is 60; in 64 MiB chunks 15).
   assert.equal(Math.ceil(MAX_ATTACHMENT_BYTES / MIN_RANGE_BYTES), 60); assert.equal(Math.ceil(MAX_ATTACHMENT_BYTES / (64 * 1024 * 1024)), 15);
   f.advance(MINUTE);
@@ -1016,28 +1016,28 @@ test('size limit: decimal 500 MB default and 1 GB hard cap; trusted configuratio
   }
   const f = await fixture({ env: { ...FAKE, BRIDGE_ATTACHMENT_MAX_BYTES: '1000000000' } });
   const d = (size: number) => ({ name: 'x', size, sha256: 'a'.repeat(64) });
-  const big = await f.att().begin(jarvis, d(MAX_ATTACHMENT_BYTES));
+  const big = await f.att().begin(atlas, d(MAX_ATTACHMENT_BYTES));
   assert.equal(new URL(big.upload!.url).searchParams.get('vercel-blob-maximum-size-in-bytes'), '1000000000');
-  await rejects(f.att().begin(jarvis, d(MAX_ATTACHMENT_BYTES + 1)), 'attachment_too_large');
+  await rejects(f.att().begin(atlas, d(MAX_ATTACHMENT_BYTES + 1)), 'attachment_too_large');
   // Lowered while in flight: new upload URLs and new message references above it are refused.
   f.env.BRIDGE_ATTACHMENT_MAX_BYTES = '500000000';
-  await rejects(f.att().begin(jarvis, { ...d(MAX_ATTACHMENT_BYTES), id: big.attachmentId }), 'attachment_too_large');
+  await rejects(f.att().begin(atlas, { ...d(MAX_ATTACHMENT_BYTES), id: big.attachmentId }), 'attachment_too_large');
   await f.store.transaction(s => Object.assign(s.attachments!.records[big.attachmentId]!, { state: 'available', etag: '"' + '0'.repeat(32) + '"' }));
-  await rejects(f.bridge.sendMessage(jarvis, f.message({ attachmentIds: [big.attachmentId] })), 'attachment_too_large');
+  await rejects(f.bridge.sendMessage(atlas, f.message({ attachmentIds: [big.attachmentId] })), 'attachment_too_large');
   // Invalid configuration closes everything, including a capability already constructed.
   const att = f.att();
   f.env.BRIDGE_ATTACHMENT_MAX_BYTES = '2000000000';
-  await rejects(att.begin(jarvis, d(10)), 'attachments_not_enabled');
-  await rejects(f.bridge.sendMessage(jarvis, f.message({ attachmentIds: [big.attachmentId] })), 'attachments_not_enabled');
+  await rejects(att.begin(atlas, d(10)), 'attachments_not_enabled');
+  await rejects(f.bridge.sendMessage(atlas, f.message({ attachmentIds: [big.attachmentId] })), 'attachments_not_enabled');
   // The MCP schema advertises the current maximum, matching the core.
   for (const [max, expected] of [[undefined, 500000000], ['1000000000', 1000000000]] as [string | undefined, number][]) {
     const rt = await runtimeFixture({ ...FAKE, ...(max ? { BRIDGE_ATTACHMENT_MAX_BYTES: max } : {}) });
-    const tools = (await rt.rpc('jarvis', 'tools/list', {})).result.tools;
+    const tools = (await rt.rpc('atlas', 'tools/list', {})).result.tools;
     assert.equal(tools.find(t => t.name === 'bridge_attachment_begin')!.inputSchema.properties.size!.maximum, expected);
     assert.deepEqual(tools.find(t => t.name === 'bridge_attachment_download')!.inputSchema.required, ['messageId', 'attachmentId']);
   }
   const off = await runtimeFixture({ ...FAKE, BRIDGE_ATTACHMENT_MAX_BYTES: 'bogus' });
-  assert.equal((await off.rpc('jarvis', 'tools/list', {})).result.tools.some(t => t.name.startsWith('bridge_attachment_')), false);
+  assert.equal((await off.rpc('atlas', 'tools/list', {})).result.tools.some(t => t.name.startsWith('bridge_attachment_')), false);
   // The helper agrees on the hard cap.
   const sparse = path.join(tmp(), 'sparse.bin'); writeFileSync(sparse, ''); truncateSync(sparse, MAX_ATTACHMENT_BYTES + 1);
   await assert.rejects(describeFile(sparse), /attachment_size_out_of_range/);
@@ -1053,7 +1053,7 @@ test('streaming at the 1 GB cap: the helper uploads and downloads exactly 1,000,
   const sample = () => { peak = Math.max(peak, process.memoryUsage().rss); };
   const d = await describeFile(src);
   assert.equal(d.size, MAX_ATTACHMENT_BYTES);
-  const begun = await f.att().begin(jarvis, { name: 'zeros.bin', ...d });
+  const begun = await f.att().begin(atlas, { name: 'zeros.bin', ...d });
   let uploaded = 0;
   await uploadFile(src, begun, d, { now: f.clock, fetchImpl: async (_u: string | URL, init: FetchInit) => {
     for await (const chunk of init.body as ReadableStream<Uint8Array>) { uploaded += chunk.length; sample(); }
@@ -1062,8 +1062,8 @@ test('streaming at the 1 GB cap: the helper uploads and downloads exactly 1,000,
   assert.equal(uploaded, MAX_ATTACHMENT_BYTES);
   // Download: a generated 1 GB 200 response, consumed chunk by chunk to disk.
   await f.store.transaction(s => Object.assign(s.attachments!.records[begun.attachmentId]!, { state: 'available', etag: '"opaque-1gb-etag"' }));
-  const m = f.message({ attachmentIds: [begun.attachmentId] }); await f.bridge.sendMessage(jarvis, m);
-  const grant = await f.att().download(friday, { messageId: m.id, attachmentId: begun.attachmentId });
+  const m = f.message({ attachmentIds: [begun.attachmentId] }); await f.bridge.sendMessage(atlas, m);
+  const grant = await f.att().download(relay, { messageId: m.id, attachmentId: begun.attachmentId });
   const block = Buffer.alloc(1 << 20);
   const zeros = () => { let left = MAX_ATTACHMENT_BYTES; return new ReadableStream({ pull(c) {
     if (!left) { c.close(); return; } const n = Math.min(left, block.length); left -= n; sample(); c.enqueue(block.subarray(0, n)); } }); };
@@ -1168,11 +1168,11 @@ test('complete partial (repro): stopped after the last byte, it finalizes locall
   assert.equal(existsSync(dest), false);
   assert.equal(await resumeOffset(dest, resume), 6, 'complete, but not published');
   // The bridge never grants a range starting at the size (gate unchanged)...
-  await rejects(f.att().download(friday, { messageId: resume.messageId, attachmentId: a.attachmentId, rangeStart: 6 }), 'invalid_range');
+  await rejects(f.att().download(relay, { messageId: resume.messageId, attachmentId: a.attachmentId, rangeStart: 6 }), 'invalid_range');
   // ...and a ranged grant does not finalize either.
   await assert.rejects(downloadFile(resume, dest, { now: f.clock, fetchImpl: C.fetchImpl }), /range_mismatch/);
   // A fresh whole-object grant for the same binding finalizes locally.
-  const fresh = await f.att().download(friday, { messageId: resume.messageId, attachmentId: a.attachmentId });
+  const fresh = await f.att().download(relay, { messageId: resume.messageId, attachmentId: a.attachmentId });
   const noNetwork = async () => { throw Error('NO_REQUEST_EXPECTED'); };
   assert.deepEqual(await downloadFile(fresh, dest, { now: f.clock, fetchImpl: noNetwork }),
     { complete: true, path: dest, size: 6, sha256: a.sha256 });
@@ -1182,13 +1182,13 @@ test('complete partial (repro): stopped after the last byte, it finalizes locall
 
 test('complete partial: wrong bytes are never published; binding, expiry and destination rules still apply', async () => {
   const { f, a, dir, dest, data } = await seededResume();
-  const m2 = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(jarvis, m2);
+  const m2 = f.message({ attachmentIds: [a.attachmentId] }); await f.bridge.sendMessage(atlas, m2);
   writeFileSync(data, 'abcXYZ'); // full size, wrong content (e.g. a torn or tampered write)
   const noNetwork = async () => { throw Error('NO_REQUEST_EXPECTED'); };
   const messageId = JSON.parse(readFileSync(partialPaths(dest, a.attachmentId).meta, 'utf8')).messageId;
-  const fresh = await f.att().download(friday, { messageId, attachmentId: a.attachmentId });
+  const fresh = await f.att().download(relay, { messageId, attachmentId: a.attachmentId });
   // Another message's grant does not match the binding; an expired grant is refused before anything.
-  const other = await f.att().download(friday, { messageId: m2.id, attachmentId: a.attachmentId });
+  const other = await f.att().download(relay, { messageId: m2.id, attachmentId: a.attachmentId });
   await assert.rejects(downloadFile(other, dest, { now: f.clock, fetchImpl: noNetwork }), /partial_mismatch/);
   await assert.rejects(downloadFile(fresh, dest, { now: () => Date.parse(fresh.download.expiresAt) + 1, fetchImpl: noNetwork }), /grant_expired/);
   // A destination that already exists is never replaced, and the complete bytes are kept.
@@ -1313,10 +1313,10 @@ createInterface({ input: process.stdin }).on('line', line => {
  else if (m.method === 'thread/start') {
    if (m.params.ephemeral !== true || Object.keys(m.params).some(k => !['cwd','ephemeral'].includes(k))) process.exit(8);
    result = {thread:thread()};
- } else if (m.method === 'mcpServerStatus/list') result = {data:[{name:'codex_apps',tools:mode==='missing'?{}:{one:{name:'jarvis_friday_bridge.bridge_attachment_download'}}}],nextCursor:null};
+ } else if (m.method === 'mcpServerStatus/list') result = {data:[{name:'codex_apps',tools:mode==='missing'?{}:{one:{name:'agent_bridge.bridge_attachment_download'}}}],nextCursor:null};
  else if (m.method === 'thread/read') result = {thread:thread()};
  else if (m.method === 'mcpServer/tool/call') {
-   if(m.params.server!=='codex_apps'||m.params.tool!=='jarvis_friday_bridge.bridge_attachment_download') process.exit(7);
+   if(m.params.server!=='codex_apps'||m.params.tool!=='agent_bridge.bridge_attachment_download') process.exit(7);
    if(mode==='interaction') { process.stdout.write(JSON.stringify({id:999,method:'mcpServer/elicitation/request',params:{syntheticOnly:true}})+'\n'); return; }
    sent = true;
    if(mode==='denied') { process.stdout.write(JSON.stringify({id:m.id,error:{code:-32000,message:'SYNTHETIC_PRIVATE_ERROR_MUST_NOT_ESCAPE'}})+'\n'); return; }

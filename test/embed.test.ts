@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { SignJWT, generateKeyPair } from 'jose';
 import { createEmbeddedBridge, metadataFor, resourceFor, runtimeDatabaseUrl, HANDOVER_PATH, PUBLIC_ORIGIN, QUEUE_REGION, QUEUE_TOPIC } from '../src/embed.ts';
-import { keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { keyIdentity } from '../adapters/sqlite-store.ts';
 import { EVENTS_PEER as role, PEER_IDS } from '../src/config.ts';
 import { SCOPES } from '../src/policy.ts';
 import { emptyState, type StorePool } from '../src/store.ts';

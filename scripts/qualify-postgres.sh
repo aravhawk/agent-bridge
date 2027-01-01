@@ -1,6 +1,6 @@
 #!/bin/sh
 # Local-only writer qualification: PostgreSQL 17 on a private Unix socket,
-# embedded workerd with intercepted egress, and synthetic OAuth.
+# local SQLite, and synthetic OAuth.
 # Usage: scripts/qualify-postgres.sh <postgresql-17-bin-directory>
 set -eu
 umask 077
@@ -19,5 +19,5 @@ printf '{"version":"%s"}\n' "$version" > "$root/provenance.json"
 "$bin/pg_ctl" -D "$root/data" -o "-c listen_addresses='' -k $root/socket" -l "$root/server.log" -w start >/dev/null
 # No inherited credential can reach the qualification.
 env -i PATH="$PATH" HOME="$root" TMPDIR="$root" USER="$(id -un)" BRIDGE_DATABASE_HOST_SUFFIX=.example.invalid \
-  ${BRIDGE_BASELINE_DIR:+BRIDGE_BASELINE_DIR="$BRIDGE_BASELINE_DIR"} \
-  node scripts/qualify-cloudflare-postgres.ts "$root"
+  BRIDGE_PUBLIC_ORIGIN=https://bridge.example.test BRIDGE_PEERS=atlas:events,relay:webhook \
+  node scripts/qualify-postgres.ts "$root"

@@ -1,5 +1,5 @@
 import { runtime } from '../src/runtime.ts';
-import { routeStateRequest } from '../cloudflare/vercel.ts';
+import { routeStateRequest } from '../adapters/vercel.ts';
 let handler: ((request: Request) => Promise<Response>) | undefined;
 // Scheduled trigger target (QStash-signed, or any scheduler with the bearer) for the SYNC flush.
 // Authentication (CRON_SECRET), readiness and the Chicago even-hour window

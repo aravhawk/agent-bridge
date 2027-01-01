@@ -30,9 +30,13 @@ RULES = {
 INDEX_RULES = {
     'deployment-resource-id': re.compile(rb'\b(?:team|prj)_[A-Za-z0-9]{20,}\b'),
     'provider-dev-instance': re.compile(rb'\b[a-z]+-[a-z]+-[0-9]+\.clerk\.accounts\.dev\b'),
-    'retired-deployment-name': re.compile(b'rn-' + b'jarvis-friday-discovery'),
-    'personal-name': re.compile(b'Arav' + b' Jain'),
+    'retired-deployment-name': re.compile(rb'(?i)\brn-[a-z0-9-]+-discovery\b'),
+    'deployment-host': re.compile(rb'https://[a-z0-9.-]+-bridge\.(?!example\.)[a-z0-9-]+\.[a-z]+\b'),
 }
+# Match contributor names without embedding any personal identity in the tree.
+names = {re.escape(name) for name in git('log', '--format=%aN').splitlines() if b' ' in name}
+if names:
+    INDEX_RULES['personal-name'] = re.compile(b'|'.join(names), re.I)
 DB_URI = re.compile(rb'postgres(?:ql)?://[^\s\x22\x27]+:[^\s\x22\x27]+@[^\s\x22\x27]+')
 findings = []
 seen = set()

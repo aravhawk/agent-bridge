@@ -24,10 +24,9 @@ Each peer sends only to the other. See [configuration](configuration.md).
 | Webhook peer adapter | Exact configured destination, signing mode and wire shape | Verified receiver context from a saved credential |
 
 Vercel selects one writer via `BRIDGE_STATE_BACKEND`. Unset or `postgres`
-serializes mutations on a locked Postgres row. With `cloudflare`, Vercel
-forwards requests to the Worker and one SQLite-backed Durable Object owns
-message, outbox and receipt transitions. Vercel retains the public routes,
-queue and external effects. QStash drives ticks for either backend.
+serializes mutations on a locked Postgres row. Existing installations can keep forwarding
+requests to an externally managed writer through the `cloudflare` adapter.
+The repository includes only the client side of this integration.
 Setting `BRIDGE_POSTGRES_IDENTITY` names the Postgres writer and turns on fencing:
 every transition then checks the recorded identity, storage key and active mode, and
 previews or deployments without an explicit backend stay paused.

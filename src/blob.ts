@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BridgeError } from './policy.ts';
+import { BridgeError } from './error.ts';
 import type * as BlobModule from '@vercel/blob';
 
 // Private Vercel Blob provider for attachments.

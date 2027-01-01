@@ -164,7 +164,6 @@ Get the core two-way flow working first.
 | WAKE/SYNC batching of routine updates | `BRIDGE_WAKE_SYNC_RECIPIENTS=<peer>` | [Delivery classes](configuration.md#wakesync-delivery-classes-default-off), [receiver rules](inbox-policy.md#flagged-receiver-contract) |
 | Scheduled flush of `/api/cron` | QStash signing keys and `BRIDGE_QSTASH_DESTINATION_URL`, or `CRON_SECRET` | [Scheduler](scheduler.md) |
 | Private file transfer | `BRIDGE_ATTACHMENTS_ENABLED=true` and `BLOB_STORE_ID` | [Attachments](attachments.md) |
-| Cloudflare state backend | `BRIDGE_STATE_BACKEND=cloudflare`, after a state handoff | [Cloudflare migration](cloudflare-migration.md) |
 
 After enabling one, rescan the host's tools and events and exercise the real
 flow (batch handling and ACKs, signed scheduler deliveries, or file upload and

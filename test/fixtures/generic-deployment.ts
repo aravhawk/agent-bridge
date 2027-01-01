@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { generateKeyPair, SignJWT } from 'jose';
 import { Webhook } from 'standardwebhooks';
-import { CONFIG, loadConfig } from '../../src/config.ts';
+import { CONFIG, loadConfig, webhookPeerSettings } from '../../src/config.ts';
 import { SCOPES } from '../../src/policy.ts';
 import { createRuntime } from '../../src/runtime.ts';
 import { createResourceRouter, providerConfiguration, resourceFor } from '../../src/resource.ts';
@@ -22,15 +22,16 @@ type Consume = (payload: unknown, metadata: object) => Promise<unknown>;
 
 const ORIGIN = 'https://bridge.example.com';
 const ISSUER = 'https://auth.identity-provider.example'; // Deliberately NOT under ORIGIN.
-assert.equal(CONFIG.compat, false);
+assert.equal(CONFIG.webhookAlias, undefined);
+assert.equal(webhookPeerSettings({ BOB_WEBHOOK_KEY: 'unused', RELAY_WEBHOOK_KEY: 'unused' }).secret, undefined);
 assert.equal(CONFIG.origin, ORIGIN);
 assert.deepEqual(CONFIG.peerIds, ['alice', 'bob']);
 assert.deepEqual(SCOPES, { alice: { probe: 'bridge:send:bob', ack: 'bridge:ack:alice' },
   bob: { probe: 'bridge:send:alice', ack: 'bridge:ack:bob' } });
 assert.equal(CONFIG.protocol, 'agent-inbox/1');
-assert.deepEqual(CONFIG.acceptedProtocols, ['agent-inbox/1', 'jarvis-friday/1']);
+assert.deepEqual(CONFIG.acceptedProtocols, ['agent-inbox/1', 'atlas-relay/1']);
 
-// Issuer-under-origin is opt-in outside compatibility mode.
+// Issuer-under-origin is opt-in by default.
 assert.equal(providerConfiguration(ISSUER)!.issuer, ISSUER);
 assert.equal(providerConfiguration(ISSUER, { requireUnderOrigin: true }), null);
 assert.equal(providerConfiguration('https://login.bridge.example.com', { requireUnderOrigin: true })!.issuer, 'https://login.bridge.example.com');
@@ -45,9 +46,9 @@ assert.deepEqual(await (await router(new Request(ORIGIN + '/health'))).json(),
 assert.deepEqual(await (await router(new Request(ORIGIN + '/.well-known/oauth-protected-resource/bridge/alice/mcp'))).json(), {
   resource: ORIGIN + '/bridge/alice/mcp', authorization_servers: [ISSUER], bearer_methods_supported: ['header'],
   scopes_supported: ['bridge:send:bob', 'bridge:ack:alice'], resource_name: 'Agent Bridge — alice' });
-for (const path of ['/bridge/jarvis/mcp', '/bridge/friday/mcp']) assert.equal((await router(new Request(ORIGIN + path, { method: 'POST' }))).status, 404);
-assert.deepEqual(wakeSyncRecipients('friday'), { configured: true, valid: false, recipients: [] });
-assert.equal((await router(new Request('https://jarvis-friday-bridge.aravhawk.com/bridge/alice/mcp', { method: 'POST' }))).status, 404);
+for (const path of ['/bridge/atlas/mcp', '/bridge/relay/mcp']) assert.equal((await router(new Request(ORIGIN + path, { method: 'POST' }))).status, 404);
+assert.deepEqual(wakeSyncRecipients('relay'), { configured: true, valid: false, recipients: [] });
+assert.equal((await router(new Request('https://bridge.example.test/bridge/alice/mcp', { method: 'POST' }))).status, 404);
 
 // Full runtime: any TLS Postgres host, Standard Webhooks peer, env-driven queue.
 const { publicKey, privateKey } = await generateKeyPair('RS256');
@@ -110,8 +111,8 @@ assert.ok(bobTools.some(t => t.name === 'bridge_inbox_read'));
 const sendTool = aliceTools.find(t => t.name === 'bridge_message_send');
 assert.deepEqual(sendTool!.inputSchema.properties.protocol, { const: 'agent-inbox/1' });
 assert.deepEqual(sendTool!.inputSchema.properties.to, { enum: ['alice', 'bob'] });
-assert.equal(JSON.stringify(aliceTools).toLowerCase().includes('jarvis'), false);
-assert.equal(JSON.stringify(aliceTools).toLowerCase().includes('friday'), false);
+assert.equal(JSON.stringify(aliceTools).toLowerCase().includes('atlas'), false);
+assert.equal(JSON.stringify(aliceTools).toLowerCase().includes('relay'), false);
 const health = await call<{ readiness: Record<string, unknown>; caller: unknown }>('alice', 'bridge_health');
 assert.deepEqual(Object.keys(health.readiness), ['storageConfigured', 'callbackProtectorConfigured',
   'currentAccessCheckConfigured', 'subscriptionSetupEnabled', 'webhookSenderConfigured', 'receiverPolicyVerified',
@@ -127,7 +128,7 @@ assert.match(subscribed.result.id, /^sub_[a-f0-9]{64}$/);
 assert.equal(new URL(connectionString!).hostname, 'db.postgres-provider.example');
 assert.equal(new URL(connectionString!).searchParams.get('sslmode'), 'verify-full');
 const now = Date.now(), id = randomUUID();
-const sent = await call<SendResult>('alice', 'bridge_message_send', { protocol: 'jarvis-friday/1', id, from: 'alice', to: 'bob', kind: 'message',
+const sent = await call<SendResult>('alice', 'bridge_message_send', { protocol: 'atlas-relay/1', id, from: 'alice', to: 'bob', kind: 'message',
   sentAt: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(), threadId: randomUUID(),
   route: 'inbox', text: 'Status data for the receiving assistant.' });
 assert.equal(sent.messageId, id);

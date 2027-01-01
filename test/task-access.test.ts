@@ -54,10 +54,10 @@ async function fixture({ limits, maxLinks }: { limits?: Partial<TaskLimits>; max
     authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
   const principal = async (role: string, options: SignOptions = {}) => verify(role, { issuer: options.issuer || ISSUER,
     subjectHash: digest(options.owner || subject), scopeClaim: options.claim || 'scope' })(request(role, await sign(role, options)));
-  const tokens: Record<string, string> = { jarvis: await sign('jarvis'), friday: await sign('friday') };
-  const policies = Object.fromEntries(['jarvis', 'friday'].map(role => [role,
+  const tokens: Record<string, string> = { atlas: await sign('atlas'), relay: await sign('relay') };
+  const policies = Object.fromEntries(['atlas', 'relay'].map(role => [role,
     authorizationPolicyId({ ...policy, role, audience: resourceFor(role) })]));
-  const events = new NativeEvents({ store, clock, enabled: true, policyId: policies.jarvis,
+  const events = new NativeEvents({ store, clock, enabled: true, policyId: policies.atlas,
     protector: createProtector(randomBytes(32)), transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200,
       body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
   const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: policies,
@@ -79,11 +79,11 @@ async function fixture({ limits, maxLinks }: { limits?: Partial<TaskLimits>; max
     return { status: response.status, ...await response.json() as RpcResponse<ToolCallResult<TaskToolOutput>> };
   };
   const tool = (role: string, name: string, args: object, token?: string) => rpc(role, 'tools/call', { name, arguments: args }, token);
-  await rpc('jarvis', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await rpc('atlas', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/access-fixture',
       secret: 'whsec_' + randomBytes(32).toString('base64') } });
   const create = (extra: Record<string, unknown> = {}) => ({ operation: 'create', taskId: randomUUID(), commandId: randomUUID(), sequence: 1,
-    assignee: 'friday', description: 'Synthetic data coordination.', deadline: now + 72 * hour, ...extra });
+    assignee: 'relay', description: 'Synthetic data coordination.', deadline: now + 72 * hour, ...extra });
   const notice = () => ({ messageId: randomUUID(), sentAt: new Date(now).toISOString(), expiresAt: new Date(now + hour).toISOString() });
   const update = (taskId: string, role: string, operation: string, extra: Record<string, unknown> = {}) => {
     const task = inner.snapshot().collaboration!.tasks[taskId];
@@ -116,23 +116,23 @@ test('release factory refuses mismatched delivery policy or an absent native pre
   const f = await fixture(), config = { enabled: true, store: f.store, policy, clock: f.clock,
     leaseMs: 60000, linkRetentionMs: hour };
   const wrong = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true,
-    messagePolicyIds: { ...f.bridge.messagePolicyIds, friday: 'f'.repeat(64) }, prepareMessage: async () => {} });
+    messagePolicyIds: { ...f.bridge.messagePolicyIds, relay: 'f'.repeat(64) }, prepareMessage: async () => {} });
   assert.throws(() => createTaskCapability({ ...config, bridge: wrong }), code('task_bridge_policy_mismatch'));
   const missing = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true, messagePolicyIds: f.bridge.messagePolicyIds });
   assert.throws(() => createTaskCapability({ ...config, bridge: missing }), code('task_bridge_configuration_required'));
 });
 
 test('shared owner is derived solely from trusted issuer/pin, not role-specific principal keys or request identity', async () => {
-  const f = await fixture(), jarvis = await f.principal('jarvis'), friday = await f.principal('friday');
+  const f = await fixture(), atlas = await f.principal('atlas'), relay = await f.principal('relay');
   const hashed = createTaskAccess(policy), raw = createTaskAccess({ issuer: ISSUER, subject });
   // A request-supplied owner key is ignored; both decisions are grants.
-  const a = hashed(jarvis, { operation: 'create', ownerKey: 'b'.repeat(64) } as TaskAccessRequest, start, emptyState()) as TaskAccessGrant;
-  const b = hashed(friday, { operation: 'create' }, start, emptyState()) as TaskAccessGrant;
-  assert.notEqual(jarvis.principalKey, friday.principalKey); assert.equal(a.ownerKey, b.ownerKey);
-  assert.equal(a.ownerKey, (raw(jarvis, { operation: 'read' }, start, emptyState()) as TaskAccessGrant).ownerKey);
+  const a = hashed(atlas, { operation: 'create', ownerKey: 'b'.repeat(64) } as TaskAccessRequest, start, emptyState()) as TaskAccessGrant;
+  const b = hashed(relay, { operation: 'create' }, start, emptyState()) as TaskAccessGrant;
+  assert.notEqual(atlas.principalKey, relay.principalKey); assert.equal(a.ownerKey, b.ownerKey);
+  assert.equal(a.ownerKey, (raw(atlas, { operation: 'read' }, start, emptyState()) as TaskAccessGrant).ownerKey);
   assert.equal(a.ownerKey, digest(JSON.stringify(['bridge-task-owner/v1', ISSUER, policy.subjectHash])));
   assert.equal(a.coordinate, true); assert.equal(b.coordinate, true);
-  const other = await f.principal('jarvis', { owner: 'other-offline-owner' });
+  const other = await f.principal('atlas', { owner: 'other-offline-owner' });
   const config = { issuer: ISSUER, subjectHash: digest('other-offline-owner') };
   assert.notEqual((createTaskAccess(config)(other, { operation: 'read' }, start, emptyState()) as TaskAccessGrant).ownerKey, a.ownerKey);
   for (const bad of [{}, { ...policy, subject }, { ...policy, issuer: 'http://fixture.invalid' },
@@ -142,7 +142,7 @@ test('shared owner is derived solely from trusted issuer/pin, not role-specific 
 
 test('existing ACK admits reads; every command/replay needs ACK plus the current directional SEND', async () => {
   const f = await fixture(), admit = createTaskAccess(policy), state = emptyState();
-  for (const role of ['jarvis', 'friday']) {
+  for (const role of ['atlas', 'relay']) {
     const ack = await f.principal(role, { scopes: [SCOPES[role]!.ack] });
     const send = await f.principal(role, { scopes: [SCOPES[role]!.probe] });
     const both = await f.principal(role);
@@ -159,21 +159,21 @@ test('existing ACK admits reads; every command/replay needs ACK plus the current
 
 test('long-run reconciliation uses fresh verified access and final-transaction expiry/denial fences', async () => {
   for (const mode of ['fresh', 'scope', 'expires_during_prearm', 'denied_during_prearm']) {
-    const f = await fixture(), command = f.create(); await f.command('jarvis', command);
-    const claim = data(await f.command('friday', f.update(command.taskId, 'friday', 'claim'))), operationId = randomUUID();
-    await f.command('friday', f.update(command.taskId, 'friday', 'start', { attemptId: claim!.attemptId, epoch: claim!.epoch, operationId }));
-    const expired = await f.sign('friday', { ttl: 1000 }); f.advance(2 * 60000);
-    assert.equal(errorCode(await f.tool('friday', 'bridge_task_get', { taskId: command.taskId }, expired)), 'unauthorized');
-    assert.equal(data(await f.tool('friday', 'bridge_task_get', { taskId: command.taskId }, await f.sign('friday')))!.phase, 'reconciliation_required');
-    const reconcile = f.update(command.taskId, 'friday', 'reconcile', { operationId, runRef: 'synthetic-access-existing-run',
+    const f = await fixture(), command = f.create(); await f.command('atlas', command);
+    const claim = data(await f.command('relay', f.update(command.taskId, 'relay', 'claim'))), operationId = randomUUID();
+    await f.command('relay', f.update(command.taskId, 'relay', 'start', { attemptId: claim!.attemptId, epoch: claim!.epoch, operationId }));
+    const expired = await f.sign('relay', { ttl: 1000 }); f.advance(2 * 60000);
+    assert.equal(errorCode(await f.tool('relay', 'bridge_task_get', { taskId: command.taskId }, expired)), 'unauthorized');
+    assert.equal(data(await f.tool('relay', 'bridge_task_get', { taskId: command.taskId }, await f.sign('relay')))!.phase, 'reconciliation_required');
+    const reconcile = f.update(command.taskId, 'relay', 'reconcile', { operationId, runRef: 'synthetic-access-existing-run',
       outcome: 'succeeded', evidence: 'The synthetic workflow queried its existing run.', result: 'Existing result.' });
-    const before = f.state(), token = await f.sign('friday', mode === 'scope' ? { scopes: [SCOPES.friday!.ack] }
+    const before = f.state(), token = await f.sign('relay', mode === 'scope' ? { scopes: [SCOPES.relay!.ack] }
       : mode === 'expires_during_prearm' ? { ttl: 1000 } : {});
     if (mode === 'expires_during_prearm') f.afterPrepare(async () => f.advance(2000));
     if (mode === 'denied_during_prearm') {
-      const principal = await f.principal('friday'); f.afterPrepare(() => f.deny(principal));
+      const principal = await f.principal('relay'); f.afterPrepare(() => f.deny(principal));
     }
-    const result = await f.command('friday', reconcile, f.notice(), token);
+    const result = await f.command('relay', reconcile, f.notice(), token);
     if (mode === 'fresh') assert.equal(data(result)!.phase, 'succeeded');
     else {
       assert.equal(errorCode(result), 'task_access_denied');
@@ -183,12 +183,12 @@ test('long-run reconciliation uses fresh verified access and final-transaction e
 });
 
 test('crossed role/owner/current policy, missing transaction state and expired proof all fail closed', async () => {
-  const f = await fixture(), admit = createTaskAccess(policy), state = emptyState(), p = await f.principal('jarvis');
-  const swapped = Object.defineProperty({ ...p, role: 'friday' }, VERIFIED_AUTHORIZATION,
+  const f = await fixture(), admit = createTaskAccess(policy), state = emptyState(), p = await f.principal('atlas');
+  const swapped = Object.defineProperty({ ...p, role: 'relay' }, VERIFIED_AUTHORIZATION,
     { value: p[VERIFIED_AUTHORIZATION] });
   const missing = { ...p };
-  for (const bad of [swapped, missing, await f.principal('jarvis', { owner: 'other-offline-owner' }),
-    await f.principal('jarvis', { issuer: 'https://other.example.test' }), await f.principal('jarvis', { claim: 'scp' }),
+  for (const bad of [swapped, missing, await f.principal('atlas', { owner: 'other-offline-owner' }),
+    await f.principal('atlas', { issuer: 'https://other.example.test' }), await f.principal('atlas', { claim: 'scp' }),
     { role: 'toString', principalKey: p.principalKey, scopes: p.scopes }])
     assert.equal(admit(bad, { operation: 'read' }, start, state).dataAllowed, false);
   assert.equal(admit(p, { operation: 'read' }, start).dataAllowed, false);
@@ -199,71 +199,71 @@ test('crossed role/owner/current policy, missing transaction state and expired p
 
 test('both real local resource principals coordinate one task through the release factory; wrong recipient is hidden', async () => {
   const f = await fixture(), command = f.create(), n = f.notice();
-  const created = data(await f.command('jarvis', command, n)); assert.equal(created!.phase, 'queued');
-  assert.equal(errorCode(await f.tool('jarvis', 'bridge_task_from_notice', { messageId: n.messageId })), 'task_notice_not_found');
-  const read = data(await f.tool('friday', 'bridge_task_from_notice', { messageId: n.messageId },
-    await f.sign('friday', { scopes: [SCOPES.friday!.ack] })));
+  const created = data(await f.command('atlas', command, n)); assert.equal(created!.phase, 'queued');
+  assert.equal(errorCode(await f.tool('atlas', 'bridge_task_from_notice', { messageId: n.messageId })), 'task_notice_not_found');
+  const read = data(await f.tool('relay', 'bridge_task_from_notice', { messageId: n.messageId },
+    await f.sign('relay', { scopes: [SCOPES.relay!.ack] })));
   assert.equal(read!.task!.id, command.taskId);
-  const attempt = data(await f.command('friday', f.update(command.taskId, 'friday', 'claim')));
+  const attempt = data(await f.command('relay', f.update(command.taskId, 'relay', 'claim')));
   assert.equal(attempt!.phase, 'running');
   const fence = { attemptId: attempt!.attemptId, epoch: attempt!.epoch };
-  await f.command('friday', f.update(command.taskId, 'friday', 'progress', { ...fence, checkpoint: 'Verified context checkpoint.' }));
-  const finished = data(await f.command('friday', f.update(command.taskId, 'friday', 'finish', {
+  await f.command('relay', f.update(command.taskId, 'relay', 'progress', { ...fence, checkpoint: 'Verified context checkpoint.' }));
+  const finished = data(await f.command('relay', f.update(command.taskId, 'relay', 'finish', {
     ...fence, outcome: 'succeeded', result: 'Reported fixture result.' })));
-  const final = data(await f.tool('jarvis', 'bridge_task_from_notice', { messageId: finished!.noticeMessageId }))!.task;
+  const final = data(await f.tool('atlas', 'bridge_task_from_notice', { messageId: finished!.noticeMessageId }))!.task;
   assert.equal(final!.result!.evidenceStatus, 'reported_not_independently_verified');
   assert.equal(final!.checkpoint!.text, 'Verified context checkpoint.'); assert.deepEqual(f.state().receipts, {});
   const before = f.state();
-  assert.equal(errorCode(await f.tool('friday', 'bridge_task_from_notice', { messageId: randomUUID() })), 'task_notice_not_found');
+  assert.equal(errorCode(await f.tool('relay', 'bridge_task_from_notice', { messageId: randomUUID() })), 'task_notice_not_found');
   assert.deepEqual(f.state(), before); assert.ok(f.decisions.includes('read') && f.decisions.includes('finish'));
 });
 
-test('Friday can coordinate the reverse assignment while stored coordinator and assignee checks stay intact', async () => {
-  const f = await fixture(), command = f.create({ assignee: 'jarvis' }), n = f.notice();
-  assert.equal(data(await f.command('friday', command, n))!.phase, 'queued');
-  assert.equal(data(await f.tool('jarvis', 'bridge_task_from_notice', { messageId: n.messageId }))!.task!.coordinator, 'friday');
+test('Relay can coordinate the reverse assignment while stored coordinator and assignee checks stay intact', async () => {
+  const f = await fixture(), command = f.create({ assignee: 'atlas' }), n = f.notice();
+  assert.equal(data(await f.command('relay', command, n))!.phase, 'queued');
+  assert.equal(data(await f.tool('atlas', 'bridge_task_from_notice', { messageId: n.messageId }))!.task!.coordinator, 'relay');
   const before = f.state();
-  assert.equal(errorCode(await f.command('jarvis', f.update(command.taskId, 'jarvis', 'cancel'))), 'task_coordinator_required');
+  assert.equal(errorCode(await f.command('atlas', f.update(command.taskId, 'atlas', 'cancel'))), 'task_coordinator_required');
   assert.deepEqual(f.state(), before);
-  const attempt = data(await f.command('jarvis', f.update(command.taskId, 'jarvis', 'claim')));
+  const attempt = data(await f.command('atlas', f.update(command.taskId, 'atlas', 'claim')));
   const fence = { attemptId: attempt!.attemptId, epoch: attempt!.epoch };
-  assert.equal(errorCode(await f.command('friday', f.update(command.taskId, 'friday', 'finish', {
+  assert.equal(errorCode(await f.command('relay', f.update(command.taskId, 'relay', 'finish', {
     ...fence, outcome: 'succeeded', result: 'Wrong assignee.' }))), 'task_assignee_required');
-  const result = data(await f.command('jarvis', f.update(command.taskId, 'jarvis', 'finish', {
-    ...fence, outcome: 'succeeded', result: 'Jarvis report.' })));
-  const read = data(await f.tool('friday', 'bridge_task_from_notice', { messageId: result!.noticeMessageId }))!.task;
-  assert.equal(read!.phase, 'succeeded'); assert.equal(read!.result!.text, 'Jarvis report.');
+  const result = data(await f.command('atlas', f.update(command.taskId, 'atlas', 'finish', {
+    ...fence, outcome: 'succeeded', result: 'Atlas report.' })));
+  const read = data(await f.tool('relay', 'bridge_task_from_notice', { messageId: result!.noticeMessageId }))!.task;
+  assert.equal(read!.phase, 'succeeded'); assert.equal(read!.result!.text, 'Atlas report.');
 });
 
 test('no tool identity fields can select an owner or bypass the native resource verifier', async () => {
   const f = await fixture(), command = f.create(), n = f.notice(), before = f.state();
-  assert.equal(errorCode(await f.command('jarvis', { ...command, ownerKey: 'b'.repeat(64) }, n)), 'invalid_task_command');
-  assert.equal(errorCode(await f.tool('jarvis', 'bridge_task_command', {
+  assert.equal(errorCode(await f.command('atlas', { ...command, ownerKey: 'b'.repeat(64) }, n)), 'invalid_task_command');
+  assert.equal(errorCode(await f.tool('atlas', 'bridge_task_command', {
     command, notice: n, policy: { subjectHash: digest('other-offline-owner') } })), 'invalid_params');
-  const wrongOwner = await f.sign('jarvis', { owner: 'other-offline-owner' });
-  assert.equal(errorCode(await f.command('jarvis', command, n, wrongOwner)), 'forbidden_subject');
-  assert.equal(errorCode(await f.command('jarvis', command, n, await f.sign('friday'))), 'unauthorized');
+  const wrongOwner = await f.sign('atlas', { owner: 'other-offline-owner' });
+  assert.equal(errorCode(await f.command('atlas', command, n, wrongOwner)), 'forbidden_subject');
+  assert.equal(errorCode(await f.command('atlas', command, n, await f.sign('relay'))), 'unauthorized');
   assert.deepEqual(f.state(), before); assert.equal(f.prepared.length, 0);
 });
 
 test('configured owner rotation cannot read or mutate another owner retained record', async () => {
-  const f = await fixture(), command = f.create(); await f.command('jarvis', command);
+  const f = await fixture(), command = f.create(); await f.command('atlas', command);
   const nextPolicy = { issuer: ISSUER, subjectHash: digest('other-offline-owner') };
   const nextBridge = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true, prepareMessage: f.bridge.prepareMessage,
-    messagePolicyIds: Object.fromEntries(['jarvis', 'friday'].map(role => [role,
+    messagePolicyIds: Object.fromEntries(['atlas', 'relay'].map(role => [role,
       authorizationPolicyId({ ...nextPolicy, role, audience: resourceFor(role) })])) });
   const next = createTaskCapability({ enabled: true, store: f.store, bridge: nextBridge, policy: nextPolicy,
     clock: f.clock, leaseMs: 60000, linkRetentionMs: hour });
-  const other = await f.principal('jarvis', { owner: 'other-offline-owner' }), before = f.state();
+  const other = await f.principal('atlas', { owner: 'other-offline-owner' }), before = f.state();
   await assert.rejects(next.get(other, { taskId: command.taskId }), code('task_not_found'));
   await assert.rejects(next.apply(other, { command, notice: f.notice() }), code('task_not_found'));
   assert.deepEqual(f.state(), before);
 });
 
 test('denial between prearm and final insertion is checked under final transaction before task/notice commit', async () => {
-  const f = await fixture(), actor = await f.principal('friday'), command = f.create({ assignee: 'jarvis' }), n = f.notice();
+  const f = await fixture(), actor = await f.principal('relay'), command = f.create({ assignee: 'atlas' }), n = f.notice();
   f.afterPrepare(() => f.deny(actor));
-  const response = await f.command('friday', command, n);
+  const response = await f.command('relay', command, n);
   assert.equal(errorCode(response), 'task_access_denied'); assert.equal(response.status, 403);
   assert.equal(f.prepared.length, 1); assert.equal(f.state().collaboration, undefined);
   assert.deepEqual(f.state().messages, {}); assert.deepEqual(f.state().jobs, {});
@@ -271,48 +271,48 @@ test('denial between prearm and final insertion is checked under final transacti
 });
 
 test('token proof expiring during prearm rejects final mutation even after initial verification', async () => {
-  const f = await fixture(), command = f.create({ assignee: 'jarvis' });
+  const f = await fixture(), command = f.create({ assignee: 'atlas' });
   f.afterPrepare(() => { f.advance(1000); });
-  assert.equal(errorCode(await f.command('friday', command, f.notice(), await f.sign('friday', { ttl: 1000 }))), 'task_access_denied');
+  assert.equal(errorCode(await f.command('relay', command, f.notice(), await f.sign('relay', { ttl: 1000 }))), 'task_access_denied');
   assert.equal(f.state().collaboration, undefined); assert.deepEqual(f.state().messages, {});
 });
 
 test('cached replay rechecks scope/expiry/denial and cannot reschedule work through revoked access', async () => {
   const f = await fixture(), command = f.create(), n = f.notice();
-  const first = data(await f.command('jarvis', command, n)), prepared = f.prepared.length;
-  assert.equal(data(await f.command('jarvis', command, n))!.noticeMessageId, first!.noticeMessageId);
+  const first = data(await f.command('atlas', command, n)), prepared = f.prepared.length;
+  assert.equal(data(await f.command('atlas', command, n))!.noticeMessageId, first!.noticeMessageId);
   assert.equal(f.prepared.length, prepared);
   const before = f.state(), scheduled = f.scheduled.length;
-  assert.equal(errorCode(await f.command('jarvis', command, n, await f.sign('jarvis', { scopes: [SCOPES.jarvis!.ack] }))), 'task_access_denied');
+  assert.equal(errorCode(await f.command('atlas', command, n, await f.sign('atlas', { scopes: [SCOPES.atlas!.ack] }))), 'task_access_denied');
   assert.deepEqual(f.state(), before); assert.equal(f.scheduled.length, scheduled);
-  const short = await f.sign('jarvis', { ttl: 1000 }); f.advance(1000);
-  assert.equal(errorCode(await f.command('jarvis', command, n, short)), 'unauthorized');
-  const p = await f.principal('jarvis'); await f.deny(p); const denied = f.state();
-  assert.equal(errorCode(await f.command('jarvis', command, n)), 'task_access_denied');
-  assert.equal(errorCode(await f.tool('jarvis', 'bridge_task_get', { taskId: command.taskId })), 'task_access_denied');
-  assert.equal(errorCode(await f.tool('jarvis', 'bridge_task_from_notice', { messageId: randomUUID() })), 'task_access_denied');
+  const short = await f.sign('atlas', { ttl: 1000 }); f.advance(1000);
+  assert.equal(errorCode(await f.command('atlas', command, n, short)), 'unauthorized');
+  const p = await f.principal('atlas'); await f.deny(p); const denied = f.state();
+  assert.equal(errorCode(await f.command('atlas', command, n)), 'task_access_denied');
+  assert.equal(errorCode(await f.tool('atlas', 'bridge_task_get', { taskId: command.taskId })), 'task_access_denied');
+  assert.equal(errorCode(await f.tool('atlas', 'bridge_task_from_notice', { messageId: randomUUID() })), 'task_access_denied');
   assert.deepEqual(f.state(), denied); assert.equal(f.scheduled.length, scheduled);
-  assert.equal(data(await f.tool('friday', 'bridge_task_get', { taskId: command.taskId }))!.id, command.taskId,
+  assert.equal(data(await f.tool('relay', 'bridge_task_get', { taskId: command.taskId }))!.id, command.taskId,
     'existing resource-local denial is not silently converted into global owner revocation');
 });
 
 test('purge-off candidate retains terminal records/expired links and blocks at finite capacity', async () => {
   const f = await fixture({ limits: { tasks: 1 } }), command = f.create(), n = f.notice();
-  await f.command('jarvis', command, n); await f.command('jarvis', f.update(command.taskId, 'jarvis', 'cancel'));
+  await f.command('atlas', command, n); await f.command('atlas', f.update(command.taskId, 'atlas', 'cancel'));
   f.advance(49 * hour); const before = f.state().collaboration;
-  assert.equal(errorCode(await f.tool('friday', 'bridge_task_from_notice', { messageId: n.messageId })), 'task_notice_not_found');
+  assert.equal(errorCode(await f.tool('relay', 'bridge_task_from_notice', { messageId: n.messageId })), 'task_notice_not_found');
   assert.deepEqual(f.state().collaboration, before, 'logical alias expiry does not physically purge it');
-  assert.equal(errorCode(await f.command('jarvis', f.create())), 'task_capacity_reached');
+  assert.equal(errorCode(await f.command('atlas', f.create())), 'task_capacity_reached');
   assert.deepEqual(f.state().collaboration, before);
-  assert.equal(data(await f.tool('jarvis', 'bridge_task_get', { taskId: command.taskId }))!.phase, 'cancelled');
+  assert.equal(data(await f.tool('atlas', 'bridge_task_get', { taskId: command.taskId }))!.phase, 'cancelled');
   assert.equal(f.state().collaboration!.taskIdentity, undefined); assert.equal(f.state().collaboration!.retiredTasks, undefined);
 });
 
 test('purge-off link pressure preserves active state and reserved terminal-notice capacity', async () => {
-  const f = await fixture({ maxLinks: 2 }), command = f.create(); await f.command('jarvis', command);
+  const f = await fixture({ maxLinks: 2 }), command = f.create(); await f.command('atlas', command);
   const before = f.state().collaboration;
-  assert.equal(errorCode(await f.command('friday', f.update(command.taskId, 'friday', 'claim'))), 'task_notice_capacity_reached');
+  assert.equal(errorCode(await f.command('relay', f.update(command.taskId, 'relay', 'claim'))), 'task_notice_capacity_reached');
   assert.deepEqual(f.state().collaboration, before); assert.equal(before!.tasks[command.taskId]!.phase, 'queued');
-  assert.equal(data(await f.command('jarvis', f.update(command.taskId, 'jarvis', 'cancel')))!.phase, 'cancelled');
+  assert.equal(data(await f.command('atlas', f.update(command.taskId, 'atlas', 'cancel')))!.phase, 'cancelled');
   assert.equal(Object.keys(f.state().collaboration!.noticeLinks!).length, 2);
 });

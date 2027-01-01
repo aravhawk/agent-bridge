@@ -1,7 +1,7 @@
 import { createResourceRouter } from '../src/resource.ts';
 import { createRuntime, runtime as v1Runtime } from '../src/runtime.ts';
 import { BridgeError } from '../src/policy.ts';
-import { routeStateRequest } from '../cloudflare/vercel.ts';
+import { routeStateRequest } from '../adapters/vercel.ts';
 let runtime: ReturnType<typeof createRuntime>;
 const postgresHandler = createResourceRouter({ getHandler: role => {
   if (!runtime) {

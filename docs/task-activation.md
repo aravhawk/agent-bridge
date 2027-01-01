@@ -92,9 +92,7 @@ verifier; request arguments cannot select policy.
 | Every `bridge_task_command`, including cached replay | Current role's ACK and directional SEND scopes |
 | New native status notice | Complete unchanged v1 message admission/prearm/insertion |
 
-Each peer uses `bridge:ack:<self>` and `bridge:send:<counterpart>` (in
-compatibility mode: `bridge:ack:jarvis` + `bridge:send:friday`, and
-`bridge:ack:friday` + `bridge:send:jarvis`). No OAuth scopes/grants, credentials,
+Each peer uses `bridge:ack:<self>` and `bridge:send:<counterpart>`. No OAuth scopes/grants, credentials,
 registrations, access verifier or existing resource policy are changed.
 Both admitted roles may create data records. The stored creator coordinates its
 task; existing assignee/revision/attempt fences still govern progress/results.

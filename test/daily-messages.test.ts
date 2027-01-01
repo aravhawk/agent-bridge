@@ -1,4 +1,4 @@
-import { slotSnapshot } from '../cloudflare/slots.ts';
+import { slotSnapshot } from '../adapters/slots.ts';
 import test from 'node:test';
 import { packageClient } from './fixtures/package-client.ts';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ import type { QueueAdapterOptions, QueueClient, QueuePayload } from '../src/queu
 import type { ListedTool, RpcResponse, ToolCallResult } from './types.ts';
 
 import { sqlite } from './fixtures/sqlite.ts';
-import { MAX_STATE_BYTES, serialize, keyIdentity } from '../cloudflare/sqlite-store.ts';
+import { MAX_STATE_BYTES, serialize, keyIdentity } from '../adapters/sqlite-store.ts';
 import { completionReserve, expandOutbox } from '../src/completion-capacity.ts';
 import { cutBatch, reconcileSync, nextFlushBoundary } from '../src/sync.ts';
 
@@ -37,40 +37,40 @@ type Reply = { status: number; body: RpcResponse<ToolCallResult<Output> & { tool
 
 const start = Date.UTC(2026, 9, 19), policy = 'c'.repeat(64);
 function who(role: string, until = start + 2 * 86400000) {
-  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
     VERIFIED_AUTHORIZATION, { value: { policyId: policy, expiresAt: until } }) as VerifiedPrincipal;
 }
-const jarvis = who('jarvis'), friday = who('friday');
+const atlas = who('atlas'), relay = who('relay');
 function fixture(snapshot?: BridgeState) {
   let now = start;
   const store = new MemoryStore(snapshot), protector = createProtector(randomBytes(32));
   const clock = () => now, bridge = new Bridge({ store, clock, dailyEnabled: true,
-    messagePolicyIds: { jarvis: policy, friday: policy } });
+    messagePolicyIds: { atlas: policy, relay: policy } });
   const events = new NativeEvents({ store, protector, clock, policyId: policy, enabled: true,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  const subscription = { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
+  const subscription = { name: 'bridge.message.received', arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } };
-  const message = (from = 'jarvis', extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from,
-    to: from === 'jarvis' ? 'friday' : 'jarvis', kind: 'message', sentAt: new Date(now).toISOString(),
+  const message = (from = 'atlas', extra: Record<string, unknown> = {}) => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from,
+    to: from === 'atlas' ? 'relay' : 'atlas', kind: 'message', sentAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(), threadId: randomUUID(), route: 'inbox', text: 'Please review this request under the owner’s existing workflow.', ...extra });
   return { store, bridge, events, protector, clock, subscription, message, advance: (n: number) => { now += n; } };
 }
 const complete = (bridge: Bridge, recipient: Principal, messageId: string, claimId: string | undefined) => bridge.complete(recipient,
   { messageId, claimId, hostedEventId: null, hostedTurnId: null });
 async function readyFixture() {
-  const f = fixture(); await f.events.subscribe(jarvis, f.subscription); return f;
+  const f = fixture(); await f.events.subscribe(atlas, f.subscription); return f;
 }
 
 test('daily messages accept only a scoped opposite-role inbox with bounded text and lifetime', () => {
   const f = fixture(), good = f.message();
-  for (const kind of ['message', 'status', 'handoff_request']) assert.equal(validateMessage({ ...good, kind }, jarvis, start).envelope.kind, kind);
-  for (const bad of [{ ...good, from: 'friday' }, { ...good, to: 'jarvis' }, { ...good, route: 'task-123' },
+  for (const kind of ['message', 'status', 'handoff_request']) assert.equal(validateMessage({ ...good, kind }, atlas, start).envelope.kind, kind);
+  for (const bad of [{ ...good, from: 'relay' }, { ...good, to: 'atlas' }, { ...good, route: 'task-123' },
     { ...good, taskId: 'arbitrary' }, { ...good, url: 'https://untrusted.test' }, { ...good, approval: true },
     { ...good, text: 'a'.repeat(4097) }, { ...good, text: '😀'.repeat(1025) }, { ...good, text: ' ' },
     { ...good, text: '\u0000'.repeat(4096) }, { ...good, expiresAt: new Date(start + 3600001).toISOString() },
     { ...good, sentAt: new Date(start - 300001).toISOString() }, { ...good, sentAt: good.sentAt.slice(0, -1) }, { ...good, kind: 'execute' },
-    { ...good, correlationId: randomUUID() }]) assert.throws(() => validateMessage(bad, jarvis, start));
-  assert.throws(() => validateMessage(good, { ...jarvis, scopes: ['bridge:ack:jarvis'] }, start), /insufficient_scope/);
+    { ...good, correlationId: randomUUID() }]) assert.throws(() => validateMessage(bad, atlas, start));
+  assert.throws(() => validateMessage(good, { ...atlas, scopes: ['bridge:ack:atlas'] }, start), /insufficient_scope/);
 });
 
 test('daily sends reject text and subjects incompatible with jsonb before queue publication', async () => {
@@ -78,16 +78,16 @@ test('daily sends reject text and subjects incompatible with jsonb before queue 
   let published = 0;
   f.bridge.prepareMessage = async () => { published++; };
   for (const fields of [{ text: 'a\0b' }, { text: 'a\ud800b' }, { subject: 'a\udc00b' }]) {
-    await assert.rejects(f.bridge.sendMessage(jarvis, { ...message, ...fields }), /invalid_message_content/);
+    await assert.rejects(f.bridge.sendMessage(atlas, { ...message, ...fields }), /invalid_message_content/);
   }
   assert.equal(published, 0);
   const text = '😀 literal \\u0000';
-  await f.bridge.sendMessage(jarvis, { ...message, text, subject: '😀' });
+  await f.bridge.sendMessage(atlas, { ...message, text, subject: '😀' });
   assert.equal(f.store.snapshot().messages[message.id]!.envelope.text, text);
 });
 
 test('package client recognizes the canonical ID of a committed mixed-case send', async () => {
-  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const f = await readyFixture(), call = packageClient(atlas, f.bridge, f.events);
   const id = 'aBcDef01-2345-4678-9ABC-def012345678';
   const input = { ...f.message(), id, route: 'inbox', kind: 'message' } as const;
   const sent = await call('bridge_message_send', input);
@@ -98,17 +98,17 @@ test('package client recognizes the canonical ID of a committed mixed-case send'
 });
 
 test('package client accepts the same offset timestamps as message admission', async () => {
-  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const f = await readyFixture(), call = packageClient(atlas, f.bridge, f.events);
   const input = { ...f.message(), route: 'inbox', kind: 'message', sentAt: '2026-10-18T19:00:00-05:00',
     expiresAt: '2026-10-18T20:00:00-05:00', effectiveAt: '2026-10-19T02:00:00+02:00',
     dueAt: '2026-10-19T02:30:00.123+02:00' } as const;
-  const expected = validateMessage(input, jarvis, f.clock()).envelope;
+  const expected = validateMessage(input, atlas, f.clock()).envelope;
   await call('bridge_message_send', input);
   assert.deepEqual(f.store.snapshot().messages[input.id]!.envelope, expected);
 });
 
 test('package client reports an expired duplicate without scheduling a new delivery', async () => {
-  const f = await readyFixture(), call = packageClient(jarvis, f.bridge, f.events);
+  const f = await readyFixture(), call = packageClient(atlas, f.bridge, f.events);
   const input = { ...f.message(), route: 'inbox', kind: 'message' } as const;
   assert.equal((await call('bridge_message_send', input)).queued, true);
   f.advance(CONTENT_RETENTION_MS);
@@ -118,87 +118,87 @@ test('package client reports an expired duplicate without scheduling a new deliv
 });
 
 test('concurrent duplicate daily sends commit once and conflicting text never changes the saved body', async () => {
-  const f = await readyFixture(), m = f.message(); m.from = 'jarvis'; m.to = 'friday';
-  const results = await Promise.all(Array.from({ length: 20 }, () => f.bridge.sendMessage(jarvis, m)));
+  const f = await readyFixture(), m = f.message(); m.from = 'atlas'; m.to = 'relay';
+  const results = await Promise.all(Array.from({ length: 20 }, () => f.bridge.sendMessage(atlas, m)));
   assert.equal(results.filter(r => !r.duplicate).length, 1);
   assert.equal(Object.keys(f.store.snapshot().jobs).length, 1);
   f.advance(600000);
-  assert.equal((await f.bridge.sendMessage(jarvis, m)).duplicate, true);
-  await assert.rejects(f.bridge.sendMessage(jarvis, { ...m, text: 'changed' }), /message_id_conflict/);
+  assert.equal((await f.bridge.sendMessage(atlas, m)).duplicate, true);
+  await assert.rejects(f.bridge.sendMessage(atlas, { ...m, text: 'changed' }), /message_id_conflict/);
   assert.equal(f.store.snapshot().messages[m.id]!.envelope.text, m.text);
 });
 
 test('recipient isolation, source expiry and durable denial apply to daily reads/receipts/jobs', async () => {
   const f = await readyFixture(), m = f.message();
-  const sent = await f.bridge.sendMessage(who('jarvis', start + 1000), m);
+  const sent = await f.bridge.sendMessage(who('atlas', start + 1000), m);
   assert.equal(f.store.snapshot().messages[m.id]!.authorization.expiresAt, start + 1000);
-  await assert.rejects(f.bridge.read(jarvis, { messageId: m.id }), /message_not_found/);
-  const read = await f.bridge.read(friday, { messageId: m.id });
+  await assert.rejects(f.bridge.read(atlas, { messageId: m.id }), /message_not_found/);
+  const read = await f.bridge.read(relay, { messageId: m.id });
   assert.equal(read.authority, 'peer_data_requires_user_workflow');
   f.advance(1000);
-  await assert.rejects(f.bridge.claim(friday, { messageId: m.id }), /message_authorization_inactive/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: m.id }), /message_authorization_inactive/);
   let posts = 0;
   const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true,
-    messagePolicyIds: { jarvis: policy, friday: policy }, accessAllowed: async () => true,
+    messagePolicyIds: { atlas: policy, relay: policy }, accessAllowed: async () => true,
     webhookSender: async () => { posts++; return { status: 200 }; } });
   await worker.run(sent.jobIds[0]!); assert.equal(posts, 0);
-  const next = f.message(); await f.bridge.sendMessage(jarvis, next);
-  await f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: { status: 'denied' } as ResourceDenial }; });
-  await assert.rejects(f.bridge.claim(friday, { messageId: next.id }), /message_authorization_inactive/);
+  const next = f.message(); await f.bridge.sendMessage(atlas, next);
+  await f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: { status: 'denied' } as ResourceDenial }; });
+  await assert.rejects(f.bridge.claim(relay, { messageId: next.id }), /message_authorization_inactive/);
 });
 
 test('daily receipt commits exactly one correlated ACK, and ACK completion is terminal', async () => {
-  const f = fixture(); await f.events.subscribe(jarvis, f.subscription);
-  const m = f.message('friday', { kind: 'handoff_request' });
-  await f.bridge.sendMessage(friday, m);
-  const claim = await f.bridge.claim(jarvis, { messageId: m.id });
-  const first = await complete(f.bridge, jarvis, m.id, claim.claimId);
+  const f = fixture(); await f.events.subscribe(atlas, f.subscription);
+  const m = f.message('relay', { kind: 'handoff_request' });
+  await f.bridge.sendMessage(relay, m);
+  const claim = await f.bridge.claim(atlas, { messageId: m.id });
+  const first = await complete(f.bridge, atlas, m.id, claim.claimId);
   assert.ok(first.ackMessageId);
-  assert.equal((await complete(f.bridge, jarvis, m.id, claim.claimId)).ackMessageId, first.ackMessageId);
-  const ack = (await f.bridge.read(friday, { messageId: first.ackMessageId })).envelope;
+  assert.equal((await complete(f.bridge, atlas, m.id, claim.claimId)).ackMessageId, first.ackMessageId);
+  const ack = (await f.bridge.read(relay, { messageId: first.ackMessageId })).envelope;
   assert.equal(ack.protocol, MESSAGE_PROTOCOL); assert.equal(ack.correlationId, m.id);
   assert.equal(ack.threadId, m.threadId); assert.equal(ack.text, undefined);
   assert.equal(ack.expiresAt, m.expiresAt);
-  const ackClaim = await f.bridge.claim(friday, { messageId: ack.id });
-  assert.equal((await complete(f.bridge, friday, ack.id, ackClaim.claimId)).ackMessageId, null);
+  const ackClaim = await f.bridge.claim(relay, { messageId: ack.id });
+  assert.equal((await complete(f.bridge, relay, ack.id, ackClaim.claimId)).ackMessageId, null);
   assert.equal(Object.keys(f.store.snapshot().messages).length, 2);
-  await assert.rejects(f.bridge.sendMessage(friday, ack), /use_receipt_complete_for_ack/);
+  await assert.rejects(f.bridge.sendMessage(relay, ack), /use_receipt_complete_for_ack/);
 });
 
 test('retention clears recipient access but preserves the unacknowledged sender copy across cleanup and restart', async () => {
-  const f = await readyFixture(), m = f.message(); await f.bridge.sendMessage(jarvis, m);
+  const f = await readyFixture(), m = f.message(); await f.bridge.sendMessage(atlas, m);
   await f.store.transaction(s => { s.messages.legacy = { envelope: { kind: 'probe' } } as StoredMessage; s.subscriptions.keep = { sealed: 'ciphertext' } as Subscription; s.resourceDenials = { keep: { status: 'denied' } as ResourceDenial }; }); // Minimal unrelated records.
   f.advance(CONTENT_RETENTION_MS);
-  assert.deepEqual(await f.bridge.sendMessage(jarvis, m), { messageId: m.id, queued: false, duplicate: true, expired: true, jobIds: [] });
+  assert.deepEqual(await f.bridge.sendMessage(atlas, m), { messageId: m.id, queued: false, duplicate: true, expired: true, jobIds: [] });
   let s = f.store.snapshot(); assert.equal(s.messages[m.id], undefined); assert.equal(Object.keys(s.jobs).length, 0);
   assert.ok(s.messageIds![m.id]); assert.ok(s.messages.legacy); assert.equal(s.subscriptions.keep!.sealed, 'ciphertext'); assert.ok(s.resourceDenials!.keep);
-  await assert.rejects(f.bridge.sendMessage(jarvis, { ...m, text: 'resurrect' }), /message_id_conflict/);
+  await assert.rejects(f.bridge.sendMessage(atlas, { ...m, text: 'resurrect' }), /message_id_conflict/);
   f.advance(IDEMPOTENCY_RETENTION_MS);
   await f.store.transaction(s => retainMessages(s, f.clock()));
   assert.equal(f.store.snapshot().messageIds![m.id], undefined);
   assert.equal(f.store.snapshot().senderArchive![m.id]!.envelope.text, m.text);
   const restarted = new Bridge({ store: new MemoryStore(f.store.snapshot()), dailyEnabled: true, clock: f.clock });
-  assert.equal((await restarted.status(jarvis, { messageId: m.id })).deliveryState, 'expired_unacknowledged');
-  await assert.rejects(restarted.read(friday, { messageId: m.id }), /message_not_found/);
-  assert.equal((await restarted.sendMessage(jarvis, m)).duplicate, true);
-  await assert.rejects(restarted.sendMessage(jarvis, { ...m, text: 'changed' }), /message_id_conflict/);
+  assert.equal((await restarted.status(atlas, { messageId: m.id })).deliveryState, 'expired_unacknowledged');
+  await assert.rejects(restarted.read(relay, { messageId: m.id }), /message_not_found/);
+  assert.equal((await restarted.sendMessage(atlas, m)).duplicate, true);
+  await assert.rejects(restarted.sendMessage(atlas, { ...m, text: 'changed' }), /message_id_conflict/);
 });
 
 for (const release of ['ACK', 'terminal failure']) test(release + ' frees a dispatch slot while retained, including after restart', async () => {
   const f = await readyFixture();
   const first = f.message();
-  const original = await f.bridge.sendMessage(jarvis, first);
+  const original = await f.bridge.sendMessage(atlas, first);
   for (let i = 1; i < 100; i++) {
     if (i % 10 === 0) f.advance(60000);
-    await f.bridge.sendMessage(jarvis, f.message());
+    await f.bridge.sendMessage(atlas, f.message());
   }
   f.advance(60000);
-  const overflow = f.message(), sent = await f.bridge.sendMessage(jarvis, overflow);
+  const overflow = f.message(), sent = await f.bridge.sendMessage(atlas, overflow);
   assert.equal(sent.queued, true);
   const store = new MemoryStore(f.store.snapshot()), posts: string[] = [];
-  const bridge = new Bridge({ store, dailyEnabled: true, clock: f.clock, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const bridge = new Bridge({ store, dailyEnabled: true, clock: f.clock, messagePolicyIds: { atlas: policy, relay: policy } });
   const worker = new DeliveryWorker({ store, clock: f.clock, enabled: true, accessAllowed: async () => true,
-    messagePolicyIds: { jarvis: policy, friday: policy }, webhookSender: async job => {
+    messagePolicyIds: { atlas: policy, relay: policy }, webhookSender: async job => {
       posts.push(job.messageId); return { status: job.messageId === first.id ? 400 : 200 };
     } });
   const id = sent.jobIds[0]!;
@@ -212,8 +212,8 @@ for (const release of ['ACK', 'terminal failure']) test(release + ' frees a disp
   assert.deepEqual([deferred.state, deferred.attempts, deferred.leaseId, deferred.leaseUntil],
     ['pending', Number(expiredLease), null, null]);
   if (release === 'ACK') {
-    const claim = await bridge.claim(friday, { messageId: first.id });
-    assert.ok((await complete(bridge, friday, first.id, claim.claimId)).ackMessageId);
+    const claim = await bridge.claim(relay, { messageId: first.id });
+    assert.ok((await complete(bridge, relay, first.id, claim.claimId)).ackMessageId);
   } else {
     await worker.run(original.jobIds[0]!);
     assert.equal(store.snapshot().jobs[original.jobIds[0]!]!.state, 'dead');
@@ -221,18 +221,18 @@ for (const release of ['ACK', 'terminal failure']) test(release + ' frees a disp
   assert.ok(store.snapshot().messages[first.id]);
   f.advance(60000);
   await Promise.all([worker.run(id), worker.run(id)]);
-  assert.equal((await bridge.sendMessage(jarvis, overflow)).duplicate, true);
+  assert.equal((await bridge.sendMessage(atlas, overflow)).duplicate, true);
   f.advance(60000); await bridge.flushSync(); await worker.run(id);
   assert.equal(posts.filter(key => key === overflow.id).length, 1);
-  assert.equal((await bridge.status(jarvis, { messageId: overflow.id })).deliveryState, 'uncertain');
+  assert.equal((await bridge.status(atlas, { messageId: overflow.id })).deliveryState, 'uncertain');
 });
 
 test('a transient HTTP status cannot authorize repeating an urgent effect', async () => {
-  const f = await readyFixture(), m = f.message(); const sent = await f.bridge.sendMessage(jarvis, m), bodies: string[] = [];
-  const fridaySender = createWebhookSender({ enabled: true, contractVerified: true, endpoint: 'https://receiver.example.test/event',
+  const f = await readyFixture(), m = f.message(); const sent = await f.bridge.sendMessage(atlas, m), bodies: string[] = [];
+  const relaySender = createWebhookSender({ enabled: true, contractVerified: true, endpoint: 'https://receiver.example.test/event',
     secret: 'FIXTURE_ONLY', transport: async (_url, req) => { bodies.push(req.body); return { status: 503 }; } });
-  const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, webhookSender: fridaySender,
-    messagePolicyIds: { jarvis: policy, friday: policy }, accessAllowed: async () => true });
+  const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, webhookSender: relaySender,
+    messagePolicyIds: { atlas: policy, relay: policy }, accessAllowed: async () => true });
   for (let i = 0; i < 8; i++) { await worker.run(sent.jobIds[0]!); f.advance(60000); }
   assert.equal(bodies.length, 1); assert.equal(new Set(bodies).size, 1);
   assert.deepEqual(JSON.parse(bodies[0]!), { event: 'bridge.message.received', data: { messageId: m.id } });
@@ -240,19 +240,19 @@ test('a transient HTTP status cannot authorize repeating an urgent effect', asyn
 });
 
 test('subscription renewal records safe lifecycle metadata; same-token renewal never extends lease and denied renewal stays closed', async () => {
-  const f = fixture(), firstToken = who('jarvis', start + 3600000);
+  const f = fixture(), firstToken = who('atlas', start + 3600000);
   const first = await f.events.subscribe(firstToken, f.subscription);
   f.advance(60000);
   const same = await f.events.subscribe(firstToken, f.subscription); assert.equal(same.refreshBefore, first.refreshBefore);
-  const renewed = await f.events.subscribe(who('jarvis', start + 7200000), f.subscription);
+  const renewed = await f.events.subscribe(who('atlas', start + 7200000), f.subscription);
   assert.equal(renewed.id, first.id); assert.equal(Date.parse(renewed.refreshBefore), start + 7200000);
   const restarted = fixture(f.store.snapshot());
-  const safe = await restarted.events.status(jarvis, {});
+  const safe = await restarted.events.status(atlas, {});
   assert.equal(safe.subscriptions[0]!.renewalCount, 2); assert.equal(safe.subscriptions[0]!.active, true);
-  for (const secret of [f.subscription.delivery.url, f.subscription.delivery.secret, jarvis.principalKey]) assert.equal(JSON.stringify(safe).includes(secret), false);
-  await assert.rejects(f.events.status(friday, {}), /insufficient_scope/);
-  await f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: { status: 'denied' } as ResourceDenial }; });
-  await assert.rejects(f.events.subscribe(who('jarvis', start + 10800000), f.subscription), /access_revoked/);
+  for (const secret of [f.subscription.delivery.url, f.subscription.delivery.secret, atlas.principalKey]) assert.equal(JSON.stringify(safe).includes(secret), false);
+  await assert.rejects(f.events.status(relay, {}), /insufficient_scope/);
+  await f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: { status: 'denied' } as ResourceDenial }; });
+  await assert.rejects(f.events.subscribe(who('atlas', start + 10800000), f.subscription), /access_revoked/);
 });
 
 async function runtimeFixture(changes: Record<string, string | undefined> = {}) {
@@ -267,15 +267,15 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}) 
   const env = { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_DELIVERY_ENABLED: 'true',
     BRIDGE_SUBSCRIPTIONS_ENABLED: 'true', BRIDGE_SUBSCRIPTION_STORAGE_KEY: randomBytes(32).toString('base64'),
     DATABASE_URL: 'postgresql://fixture.neon.tech/neondb?sslmode=require',
-    BRIDGE_RECEIVER_POLICY: 'inbox-v1', FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
-    FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox', FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/event', FRIDAY_WEBHOOK_KEY: 'FIXTURE_ONLY', ...changes };
+    BRIDGE_RECEIVER_POLICY: 'inbox-v1', RELAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
+    RELAY_RECEIVER_ID: 'atlas-relay-bridge-inbox', RELAY_WEBHOOK_URL: 'https://receiver.example.test/event', RELAY_WEBHOOK_KEY: 'FIXTURE_ONLY', ...changes };
   const rt = createRuntime({ env, Pool: Pool as unknown as RuntimePoolConstructor, keyResolver: publicKey, clock: () => now,
     queueClient: { async send(...args: SendArgs) { if (failQueue) throw Error('FIXTURE_PRIVATE'); sends.push(args); },
       handleCallback(fn: Consumer) { consumer = fn; return fn; } } as unknown as RuntimeQueueClient, // Captures the consumer.
     transportFactory: () => async (_url: string, req: TransportRequest): Promise<TransportResponse> => { const body = JSON.parse(req.body); posts.push(body);
       return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }; } });
   const tokens: Record<string, string> = {};
-  for (const role of ['jarvis', 'friday']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
+  for (const role of ['atlas', 'relay']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime('2h').sign(privateKey);
   const rpc = async (role: string, method: string, params?: object): Promise<Reply> => {
     const response = await rt.handler(role)(new Request(resourceFor(role), { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens[role] },
@@ -284,51 +284,51 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}) 
   return { rpc, sends, posts, env, advance: (n: number) => { now += n; },
     async consume(payload: unknown) { rt.queueHandler(); return consumer(payload, { topicName: TOPIC, region: 'iad1', deliveryCount: 1 }); },
     document: () => document, setQueueFailure: (value: boolean) => { failQueue = value; },
-    message: () => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'message', sentAt: new Date(now).toISOString(),
+    message: () => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'message', sentAt: new Date(now).toISOString(),
       expiresAt: new Date(now + 3600000).toISOString(), threadId: randomUUID(), route: 'inbox', text: 'Fixture request data' }) };
 }
 async function readyRuntimeFixture(changes = {}) {
   const f = await runtimeFixture(changes);
-  const sub = await f.rpc('jarvis', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
+  const sub = await f.rpc('atlas', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   assert.ok(sub.body.result.id); return f;
 }
 
 test('real runtime daily gates require reviewed policy and contract independently of expired synthetic configuration', async () => {
-  for (const env of [{ BRIDGE_DELIVERY_ENABLED: 'false' }, { BRIDGE_RECEIVER_POLICY: '' }, { FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }]) {
+  for (const env of [{ BRIDGE_DELIVERY_ENABLED: 'false' }, { BRIDGE_RECEIVER_POLICY: '' }, { RELAY_WEBHOOK_CONTRACT_VERIFIED: 'false' }]) {
     const f = await runtimeFixture(env), m = f.message();
-    const denied = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+    const denied = await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
     assert.equal(denied.status, 200); assert.equal(denied.body.result.isError, true);
     assert.deepEqual(denied.body.result.structuredContent, { error: 'receiver_readiness_required' });
     assert.equal(Object.keys(f.document().messages).length, 0); assert.equal(f.sends.length, 0);
   }
-  const f = await readyRuntimeFixture({ FRIDAY_TEST_AUTHORIZED_UNTIL: '2020-01-01T00:00:00Z', FRIDAY_CONTRACT_PROBE_MESSAGE_ID: 'invalid' });
-  const list = await f.rpc('jarvis', 'tools/list');
+  const f = await readyRuntimeFixture({ RELAY_TEST_AUTHORIZED_UNTIL: '2020-01-01T00:00:00Z', RELAY_CONTRACT_PROBE_MESSAGE_ID: 'invalid' });
+  const list = await f.rpc('atlas', 'tools/list');
   assert.ok(list.body.result.tools.some(t => t.name === 'bridge_message_send'));
   assert.ok(list.body.result.tools.some(t => t.name === 'bridge_subscription_status'));
-  const m = f.message(), sent = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+  const m = f.message(), sent = await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(sent.status, 200); assert.equal(sent.body.result.structuredContent.scheduling, 'requested');
   assert.equal(f.sends[0]![0], TOPIC); assert.deepEqual(Object.keys(f.sends[0]![1]), ['cleanupMessageId']);
   assert.deepEqual(Object.keys(f.sends[1]![1]), ['dispatchMessageId']);
   assert.deepEqual(Object.keys(f.sends[2]![1]), ['jobId']);
-  assert.equal((await f.rpc('jarvis', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } })).status, 200);
+  assert.equal((await f.rpc('atlas', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } })).status, 200);
   // A missing incoming message is an explicit MCP tool error, never a body leak.
-  assert.equal((await f.rpc('jarvis', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } })).body.result.isError, true);
-  const read = await f.rpc('friday', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } });
+  assert.equal((await f.rpc('atlas', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } })).body.result.isError, true);
+  const read = await f.rpc('relay', 'tools/call', { name: 'bridge_read', arguments: { messageId: m.id } });
   assert.equal(read.body.result.structuredContent.envelope.text, m.text);
-  assert.equal((await f.rpc('jarvis', 'tools/call', { name: 'bridge_send', arguments: {} })).status, 403);
+  assert.equal((await f.rpc('atlas', 'tools/call', { name: 'bridge_send', arguments: {} })).status, 403);
 });
 
-test('real runtime refuses a missing return lease before queue publication and rechecks it before Friday claims', async () => {
+test('real runtime refuses a missing return lease before queue publication and rechecks it before Relay claims', async () => {
   const f = await runtimeFixture(), m = f.message();
-  const missing = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+  const missing = await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(missing.status, 200); assert.equal(missing.body.result.isError, true);
   assert.deepEqual(missing.body.result.structuredContent, { error: 'return_subscription_required' });
   assert.equal(f.sends.length, 0); assert.deepEqual(f.document().messages, {});
   const ready = await readyRuntimeFixture(), accepted = ready.message();
-  assert.equal((await ready.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: accepted })).status, 200);
+  assert.equal((await ready.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: accepted })).status, 200);
   Object.values(ready.document().subscriptions)[0]!.expiresAt = Date.now() - 1;
-  const claim = await ready.rpc('friday', 'tools/call', { name: 'bridge_receipt_claim', arguments: { messageId: accepted.id } });
+  const claim = await ready.rpc('relay', 'tools/call', { name: 'bridge_receipt_claim', arguments: { messageId: accepted.id } });
   assert.equal(claim.status, 200); assert.equal(claim.body.result.isError, true);
   assert.deepEqual(claim.body.result.structuredContent, { error: 'return_subscription_required' });
   assert.deepEqual(ready.document().receipts, {});
@@ -336,13 +336,13 @@ test('real runtime refuses a missing return lease before queue publication and r
 
 test('daily prearmed queue failure stores no content; retry creates one identity and dispatch survives later scheduling failure', async () => {
   const f = await readyRuntimeFixture(), m = f.message(); f.setQueueFailure(true);
-  const response = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+  const response = await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(response.status, 200); assert.equal(response.body.result.isError, true);
   assert.deepEqual(response.body.result.structuredContent, { error: 'bridge_unavailable' });
   assert.equal(Object.keys(f.document().messages).length, 0); assert.equal(f.sends.length, 0);
   assert.equal(JSON.stringify(response).includes('FIXTURE_PRIVATE'), false);
   f.setQueueFailure(false);
-  const retry = await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+  const retry = await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
   assert.equal(retry.body.result.structuredContent.duplicate, false); assert.equal(retry.body.result.structuredContent.scheduling, 'requested');
   assert.equal(Object.keys(f.document().messages).length, 1); assert.equal(Object.keys(f.document().jobs).length, 1); assert.equal(f.sends.length, 4);
   assert.equal(f.sends[3]![2].delaySeconds, 60);
@@ -359,7 +359,7 @@ test('prearmed native dispatcher survives an early callback/restart and queued c
   assert.equal(published[0]![2].delaySeconds, 86400);
   assert.deepEqual(published[1]![1], { dispatchMessageId: m.id });
   await assert.rejects(adapter.consume(published[1]![1], metadata), /bridge_job_pending/);
-  await f.bridge.sendMessage(jarvis, m);
+  await f.bridge.sendMessage(atlas, m);
   await adapter.consume(published[1]![1], metadata);
   assert.equal(Object.values(f.store.snapshot().jobs)[0]!.state, 'accepted');
   f.advance(CONTENT_RETENTION_MS);
@@ -384,7 +384,7 @@ test('prearmed native dispatcher survives an early callback/restart and queued c
 test('idle cleanup requeues when content expires during the cleanup commit', async () => {
   const { createQueueAdapter } = await import('../src/queue.ts');
   const f = await readyFixture(), m = f.message(), published: SendArgs[] = [];
-  await f.bridge.sendMessage(jarvis, m);
+  await f.bridge.sendMessage(atlas, m);
   f.advance(CONTENT_RETENTION_MS - 1);
   const adapter = createQueueAdapter({ maintenanceEnabled: true, clock: f.clock,
     store: { async transaction(operation) {
@@ -404,8 +404,8 @@ test('idle cleanup requeues when content expires during the cleanup commit', asy
 
 test('prearmed ACK dispatcher waits for atomic completion and ACK content shares the original retention deadline', async () => {
   const { createQueueAdapter } = await import('../src/queue.ts');
-  const f = fixture(); await f.events.subscribe(jarvis, f.subscription);
-  const m = f.message(); await f.bridge.sendMessage(jarvis, m);
+  const f = fixture(); await f.events.subscribe(atlas, f.subscription);
+  const m = f.message(); await f.bridge.sendMessage(atlas, m);
   const metadata = { topicName: TOPIC, region: 'iad1', deliveryCount: 1 };
   let published!: QueuePayload;
   const adapter = createQueueAdapter({ store: f.store, clock: f.clock, enabled: true,
@@ -415,8 +415,8 @@ test('prearmed ACK dispatcher waits for atomic completion and ACK content shares
   await adapter.prepareReceipt(m.id);
   await assert.rejects(adapter.consume(published, metadata), /bridge_job_pending/);
   f.advance(1000);
-  const claim = await f.bridge.claim(friday, { messageId: m.id });
-  const done = await complete(f.bridge, friday, m.id, claim.claimId);
+  const claim = await f.bridge.claim(relay, { messageId: m.id });
+  const done = await complete(f.bridge, relay, m.id, claim.claimId);
   await adapter.consume(published, metadata);
   const s = f.store.snapshot();
   assert.equal(s.messages[done.ackMessageId!]!.retainUntil, s.messages[m.id]!.retainUntil);
@@ -427,9 +427,9 @@ test('prearmed ACK dispatcher waits for atomic completion and ACK content shares
 test('daily admission bounds prearmed queue work before publication, including failed publication retries', async () => {
   const f = await readyFixture(); let publishes = 0;
   const bridge = new Bridge({ store: f.store, clock: f.clock, dailyEnabled: true,
-    messagePolicyIds: { jarvis: policy, friday: policy }, prepareMessage: async () => { publishes++; throw Error('fixture publish failure'); } });
-  for (let i = 0; i < 10; i++) await assert.rejects(bridge.sendMessage(jarvis, f.message()), /fixture publish failure/);
-  await assert.rejects(bridge.sendMessage(jarvis, f.message()), /message_rate_limited/);
+    messagePolicyIds: { atlas: policy, relay: policy }, prepareMessage: async () => { publishes++; throw Error('fixture publish failure'); } });
+  for (let i = 0; i < 10; i++) await assert.rejects(bridge.sendMessage(atlas, f.message()), /fixture publish failure/);
+  await assert.rejects(bridge.sendMessage(atlas, f.message()), /message_rate_limited/);
   assert.equal(publishes, 10); assert.equal(Object.keys(f.store.snapshot().messages).length, 0);
   assert.equal(Object.keys(f.store.snapshot().messagePreparations!).length, 10);
 });
@@ -448,24 +448,24 @@ test('preparation dispatch keys rotate before a missing-commit retry budget can 
 
 test('real runtime delivers daily source and native signed ACK, then retains cleanup access during a global shutdown', async () => {
   const f = await runtimeFixture();
-  const subscription = await f.rpc('jarvis', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'jarvis' }, ttlMs: null,
+  const subscription = await f.rpc('atlas', 'events/subscribe', { name: 'bridge.message.received', arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   assert.ok(subscription.body.result.id);
   const m = f.message();
-  await f.rpc('jarvis', 'tools/call', { name: 'bridge_message_send', arguments: m });
+  await f.rpc('atlas', 'tools/call', { name: 'bridge_message_send', arguments: m });
   await f.consume({ dispatchMessageId: m.id });
   assert.ok(f.posts.some(body => body.event === 'bridge.message.received' && body.data.messageId === m.id));
-  const claim = await f.rpc('friday', 'tools/call', { name: 'bridge_receipt_claim', arguments: { messageId: m.id } });
-  const done = await f.rpc('friday', 'tools/call', { name: 'bridge_receipt_complete', arguments: { messageId: m.id,
+  const claim = await f.rpc('relay', 'tools/call', { name: 'bridge_receipt_claim', arguments: { messageId: m.id } });
+  const done = await f.rpc('relay', 'tools/call', { name: 'bridge_receipt_complete', arguments: { messageId: m.id,
     claimId: claim.body.result.structuredContent.claimId, hostedEventId: null, hostedTurnId: null } });
   const ackId = done.body.result.structuredContent.ackMessageId;
   await f.consume({ dispatchReceiptOf: m.id });
   assert.ok(f.posts.some(body => body.name === 'bridge.message.received' && body.data.messageId === ackId));
-  const ackStatus = (await f.rpc('jarvis', 'tools/call', { name: 'bridge_status', arguments: { messageId: ackId } })).body.result.structuredContent;
+  const ackStatus = (await f.rpc('atlas', 'tools/call', { name: 'bridge_status', arguments: { messageId: ackId } })).body.result.structuredContent;
   assert.equal(ackStatus.deliveries[0]!.transportAttempts, 1);
   assert.equal(ackStatus.deliveries[0]!.firstTransportOutcome!.status, 200);
   assert.equal(ackStatus.receiptCompleted, false); assert.equal(ackStatus.wakeVerified, false);
-  const status = await f.rpc('jarvis', 'tools/call', { name: 'bridge_subscription_status', arguments: {} });
+  const status = await f.rpc('atlas', 'tools/call', { name: 'bridge_subscription_status', arguments: {} });
   assert.equal(status.body.result.structuredContent.subscriptions[0]!.active, true);
   const before = f.posts.length;
   f.env.BRIDGE_DELIVERY_ENABLED = 'false';
@@ -477,33 +477,33 @@ test('real runtime delivers daily source and native signed ACK, then retains cle
 });
 
 test('future-skew completion caps ACK lifetime while preserving the receiver JWT authority limit', async () => {
-  const f = fixture(); await f.events.subscribe(jarvis, f.subscription);
-  const m = f.message('jarvis', { sentAt: new Date(start + 60000).toISOString(), expiresAt: new Date(start + 3660000).toISOString() });
-  const receiver = who('friday', start + 30000);
-  await f.bridge.sendMessage(jarvis, m);
+  const f = fixture(); await f.events.subscribe(atlas, f.subscription);
+  const m = f.message('atlas', { sentAt: new Date(start + 60000).toISOString(), expiresAt: new Date(start + 3660000).toISOString() });
+  const receiver = who('relay', start + 30000);
+  await f.bridge.sendMessage(atlas, m);
   const claim = await f.bridge.claim(receiver, { messageId: m.id });
   const done = await complete(f.bridge, receiver, m.id, claim.claimId);
-  const ack = (await f.bridge.read(jarvis, { messageId: done.ackMessageId })).envelope;
+  const ack = (await f.bridge.read(atlas, { messageId: done.ackMessageId })).envelope;
   assert.equal(ack.sentAt, new Date(start).toISOString());
   assert.equal(ack.expiresAt, new Date(start + 3600000).toISOString());
   assert.ok(Date.parse(ack.expiresAt) <= Date.parse(m.expiresAt));
   assert.equal(f.store.snapshot().messages[ack.id]!.authorization.expiresAt, start + 30000);
-  const ackClaim = await f.bridge.claim(jarvis, { messageId: ack.id });
-  assert.equal((await complete(f.bridge, jarvis, ack.id, ackClaim.claimId)).ackMessageId, null);
+  const ackClaim = await f.bridge.claim(atlas, { messageId: ack.id });
+  assert.equal((await complete(f.bridge, atlas, ack.id, ackClaim.claimId)).ackMessageId, null);
 });
 
 async function durableFixture(subscriptions = 1) {
   const f = await readyFixture(), { db, store } = sqlite();
-  for (let i = 1; i < subscriptions; i++) await f.events.subscribe(jarvis, {
+  for (let i = 1; i < subscriptions; i++) await f.events.subscribe(atlas, {
     ...f.subscription, delivery: { ...f.subscription.delivery, url: f.subscription.delivery.url + '/' + i } });
   store.seedForTest(f.store.snapshot(), 1, keyIdentity(randomBytes(32)));
-  const clock = f.clock, policies = { jarvis: policy, friday: policy };
-  const bridge = new Bridge({ store, clock, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'], messagePolicyIds: policies });
+  const clock = f.clock, policies = { atlas: policy, relay: policy };
+  const bridge = new Bridge({ store, clock, dailyEnabled: true, wakeSync: () => ['atlas', 'relay'], messagePolicyIds: policies });
   const hits: string[] = [];
   const worker = new DeliveryWorker({ store, clock, enabled: true, accessAllowed: async () => true, messagePolicyIds: policies,
     webhookSender: async job => { hits.push(job.messageId); return { status: 200 }; } });
   const snap = (): BridgeState => JSON.parse(store.inspect(store.status().revision!).document);
-  const flush = () => store.transaction(s => cutBatch(s, 'friday', clock(), { reason: 'flush', policyIds: policies, deliver: true }));
+  const flush = () => store.transaction(s => cutBatch(s, 'relay', clock(), { reason: 'flush', policyIds: policies, deliver: true }));
   const fill = () => store.transaction(s => {
     s.padding = '';
     s.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(s)) - completionReserve(s));
@@ -513,12 +513,12 @@ async function durableFixture(subscriptions = 1) {
 
 test('one atomic send wins alongside a batch cut, then expiry and duplicate callbacks are inert', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const stale = await z.bridge.sendMessage(jarvis, z.message('jarvis', { expiresAt: new Date(z.clock() + 1000).toISOString() }));
-  const sync = z.message('jarvis', { class: 'sync', expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, sync);
+  const stale = await z.bridge.sendMessage(atlas, z.message('atlas', { expiresAt: new Date(z.clock() + 1000).toISOString() }));
+  const sync = z.message('atlas', { class: 'sync', expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, sync);
   const u = z.message();
-  await Promise.all([z.bridge.prepareMessageSend(jarvis, u), z.bridge.prepareMessageSend(jarvis, u)]);
-  const stage = () => z.store.transaction(s => z.bridge.stageMessage(s, jarvis, u));
+  await Promise.all([z.bridge.prepareMessageSend(atlas, u), z.bridge.prepareMessageSend(atlas, u)]);
+  const stage = () => z.store.transaction(s => z.bridge.stageMessage(s, atlas, u));
   const [batch, b, c] = await Promise.all([z.flush(), stage(), stage()]);
   assert.deepEqual([b.duplicate, c.duplicate], [false, true]);
   assert.deepEqual(batch!.syncBatch.itemIds, [sync.id]);
@@ -531,7 +531,7 @@ test('one atomic send wins alongside a batch cut, then expiry and duplicate call
 test('urgent fairness under sustained arrivals, older work and expiry', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
   const jobs: string[] = [];
-  const send = async () => jobs.push((await z.bridge.sendMessage(jarvis, z.message())).jobIds[0]!);
+  const send = async () => jobs.push((await z.bridge.sendMessage(atlas, z.message())).jobIds[0]!);
   for (let i = 0; i < 105; i++) {
     if (i && i % 10 === 0) z.advance(60001);
     await send();
@@ -556,13 +556,13 @@ test('1005 real original IDs retain conflict and duplicate protection across a s
   const replay = [];
   for (let i = 0; i < 1005; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    const m = z.message('jarvis', { class: 'sync', subject: 'Status', text: 'Update ' + i, expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
-    assert.equal((await z.bridge.sendMessage(jarvis, m)).duplicate, false);
+    const m = z.message('atlas', { class: 'sync', subject: 'Status', text: 'Update ' + i, expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() });
+    assert.equal((await z.bridge.sendMessage(atlas, m)).duplicate, false);
     if ([0, 999, 1000, 1004].includes(i)) replay.push(m);
   }
   for (const item of replay) {
-    assert.equal((await z.bridge.sendMessage(jarvis, item)).duplicate, true);
-    await assert.rejects(z.bridge.sendMessage(jarvis, { ...item, text: 'changed' }), /message_id_conflict/);
+    assert.equal((await z.bridge.sendMessage(atlas, item)).duplicate, true);
+    await assert.rejects(z.bridge.sendMessage(atlas, { ...item, text: 'changed' }), /message_id_conflict/);
   }
   const end = z.snap();
   assert.equal(Object.keys(end.messageIds!).length, 1005);
@@ -575,27 +575,27 @@ test('32 held batches with 100 long originals can complete together at the stora
   const syncBatchIds: string[] = [], ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    const m = z.message('jarvis', { class: 'sync', text: String(i).padEnd(4096, 'a'),
+    const m = z.message('atlas', { class: 'sync', text: String(i).padEnd(4096, 'a'),
       expiresAt: new Date(start + (i % 2 ? 5 : 6) * 3600000).toISOString() });
-    await z.bridge.sendMessage(jarvis, m); ids.push(m.id);
+    await z.bridge.sendMessage(atlas, m); ids.push(m.id);
     if (i < 31 || i === 99) syncBatchIds.push((await z.flush())!.envelope.id);
   }
   z.advance(start + 5 * 3600000 - z.clock() - 10000);
-  const { messageId } = await z.bridge.sendMessage(jarvis, z.message());
+  const { messageId } = await z.bridge.sendMessage(atlas, z.message());
   await z.store.transaction(s => { s.messages[messageId]!.syncBatchIds = syncBatchIds; });
   await z.fill();
-  await assert.rejects(z.bridge.sendMessage(jarvis, z.message()), /bridge_store_capacity_reached/);
-  await z.bridge.read(friday, { messageId });
-  const c = await z.bridge.claim(friday, { messageId });
+  await assert.rejects(z.bridge.sendMessage(atlas, z.message()), /bridge_store_capacity_reached/);
+  await z.bridge.read(relay, { messageId });
+  const c = await z.bridge.claim(relay, { messageId });
   assert.deepEqual(c.syncBatchIds, syncBatchIds);
   const before = z.snap(); z.advance(12000);
   const syncItemDispositions = ids.flatMap((id, i) => i % 2 ? [{
     messageId: id, batchMessageId: before.messages[id]!.sync!.batchId, disposition: 'skipped_expired' }] : []);
   const args = { messageId, claimId: c.claimId, hostedEventId: 'h'.repeat(160), hostedTurnId: 't'.repeat(160),
     syncBatchIds, syncItemDispositions };
-  const result = await z.bridge.complete(friday, args);
+  const result = await z.bridge.complete(relay, args);
   assert.equal(result.syncBatchAcks?.length, 32);
-  assert.equal((await z.bridge.complete(friday, args)).duplicate, true);
+  assert.equal((await z.bridge.complete(relay, args)).duplicate, true);
   const end = z.snap();
   assert.equal(Object.values(end.messages).filter(m => m.envelope.kind === 'ack').length, 33);
   for (const [i, id] of ids.entries()) {
@@ -605,8 +605,8 @@ test('32 held batches with 100 long originals can complete together at the stora
   assert.ok(Buffer.byteLength(serialize(end)) + completionReserve(end) <= MAX_STATE_BYTES);
   for (const id of syncBatchIds) {
     const ack = end.receipts[id]!.ackMessageId!;
-    const claim = await z.bridge.claim(jarvis, { messageId: ack });
-    assert.equal((await complete(z.bridge, jarvis, ack, claim.claimId)).ackMessageId, null);
+    const claim = await z.bridge.claim(atlas, { messageId: ack });
+    assert.equal((await complete(z.bridge, atlas, ack, claim.claimId)).ackMessageId, null);
   }
 });
 
@@ -615,23 +615,23 @@ test('old writer debt with 411 actual originals drains a completed claim without
   // state directly, without any new writer having reserved those bytes.
   const f = await readyFixture();
   const first = f.message(), ids = [first.id];
-  await f.bridge.sendMessage(jarvis, first);
+  await f.bridge.sendMessage(atlas, first);
   for (let i = 1; i <= 410; i++) {
     if (i % 10 === 0) f.advance(60001);
-    const item = f.message('jarvis', { text: 'a'.repeat(i === 410 ? 1 : 4096) });
-    await f.bridge.sendMessage(jarvis, item); ids.push(item.id);
+    const item = f.message('atlas', { text: 'a'.repeat(i === 410 ? 1 : 4096) });
+    await f.bridge.sendMessage(atlas, item); ids.push(item.id);
   }
-  const c = await f.bridge.claim(friday, { messageId: first.id });
+  const c = await f.bridge.claim(relay, { messageId: first.id });
   const seeded = f.store.snapshot(); seeded.padding = '';
   seeded.padding = 'x'.repeat(MAX_STATE_BYTES - Buffer.byteLength(serialize(seeded)) - 655);
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
-  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
   const args = { messageId: first.id, claimId: c.claimId, hostedEventId: 'x'.repeat(160), hostedTurnId: 'y'.repeat(160) };
-  const done = await bridge.complete(friday, args);
+  const done = await bridge.complete(relay, args);
   assert.ok(done.ackMessageId);
-  assert.equal((await bridge.complete(friday, args)).ackMessageId, done.ackMessageId);
-  await assert.rejects(bridge.sendMessage(jarvis, f.message()), /bridge_store_capacity_reached/);
+  assert.equal((await bridge.complete(relay, args)).ackMessageId, done.ackMessageId);
+  await assert.rejects(bridge.sendMessage(atlas, f.message()), /bridge_store_capacity_reached/);
   const raw = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
   const sample = ids[1]!;
   assert.ok('envelopeRef' in raw.senderOutbox![sample]!);
@@ -652,23 +652,23 @@ test('old writer debt with 411 actual originals drains a completed claim without
 
 test('last available bytes stay reserved during a simultaneous send, cut and completion', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const queued = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, queued);
-  const first = await z.bridge.sendMessage(jarvis, z.message());
-  const next = z.message('jarvis', { text: 'a'.repeat(4096) });
-  await z.bridge.prepareMessageSend(jarvis, next);
-  const c = await z.bridge.claim(friday, { messageId: first.messageId });
+  const queued = z.message('atlas', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, queued);
+  const first = await z.bridge.sendMessage(atlas, z.message());
+  const next = z.message('atlas', { text: 'a'.repeat(4096) });
+  await z.bridge.prepareMessageSend(atlas, next);
+  const c = await z.bridge.claim(relay, { messageId: first.messageId });
   await z.fill();
   const [, batch, done] = await Promise.all([
-    assert.rejects(z.store.transaction(s => z.bridge.stageMessage(s, jarvis, next)), /bridge_store_capacity_reached/),
-    z.flush(), complete(z.bridge, friday, first.messageId, c.claimId)
+    assert.rejects(z.store.transaction(s => z.bridge.stageMessage(s, atlas, next)), /bridge_store_capacity_reached/),
+    z.flush(), complete(z.bridge, relay, first.messageId, c.claimId)
   ]);
   assert.ok(done.ackMessageId); assert.deepEqual(batch!.syncBatch.itemIds, [queued.id]);
   const messageId = batch!.envelope.id;
   await z.fill();
-  await z.bridge.read(friday, { messageId });
-  const claim = await z.bridge.claim(friday, { messageId });
-  const result = await complete(z.bridge, friday, messageId, claim.claimId);
+  await z.bridge.read(relay, { messageId });
+  const claim = await z.bridge.claim(relay, { messageId });
+  const result = await complete(z.bridge, relay, messageId, claim.claimId);
   const final = z.snap();
   assert.ok(result.ackMessageId);
   assert.equal(final.receipts[queued.id]?.batchAckMessageId, result.ackMessageId);
@@ -678,8 +678,8 @@ test('last available bytes stay reserved during a simultaneous send, cut and com
 
 test('each bounded batch recovery can commit at capacity without consuming completion space', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const item = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, item);
+  const item = z.message('atlas', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, item);
   await z.fill();
   z.advance(2 * 3600000);
   const [messageId] = (await z.bridge.flushSync()).dispatch;
@@ -693,7 +693,7 @@ test('each bounded batch recovery can commit at capacity without consuming compl
   await dispatch();
   for (let generation = 1; generation <= 4; generation++) {
     await z.fill();
-    await assert.rejects(z.bridge.sendMessage(jarvis, z.message()), /bridge_store_capacity_reached/);
+    await assert.rejects(z.bridge.sendMessage(atlas, z.message()), /bridge_store_capacity_reached/);
     z.advance(5 * 60000 * 2 ** (generation - 1) + 1);
     const result = await z.bridge.flushSync();
     assert.deepEqual(result.dispatch, [messageId]);
@@ -708,11 +708,11 @@ test('each bounded batch recovery can commit at capacity without consuming compl
   z.advance(80 * 60000 + 1);
   assert.deepEqual((await z.bridge.flushSync()).dispatch, []);
   assert.equal(z.hits.length, 5);
-  await z.bridge.read(friday, { messageId });
-  const claim = await z.bridge.claim(friday, { messageId });
-  const done = await complete(z.bridge, friday, messageId, claim.claimId);
+  await z.bridge.read(relay, { messageId });
+  const claim = await z.bridge.claim(relay, { messageId });
+  const done = await complete(z.bridge, relay, messageId, claim.claimId);
   assert.ok(done.ackMessageId);
-  assert.equal((await complete(z.bridge, friday, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
+  assert.equal((await complete(z.bridge, relay, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
   const final = z.snap();
   assert.equal(final.messageIds?.[item.id]?.confirmation?.ackId, done.ackMessageId);
   assert.equal(Object.values(final.messages).filter(m => m.envelope.kind === 'ack').length, 1);
@@ -720,9 +720,9 @@ test('each bounded batch recovery can commit at capacity without consuming compl
 
 test('stranded inbox pointer and repeated pre-dispatch urgent recovery each fit at capacity', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const urgent = await z.bridge.sendMessage(jarvis, z.message());
+  const urgent = await z.bridge.sendMessage(atlas, z.message());
   const denied = new DeliveryWorker({ store: z.store, clock: z.clock, enabled: true, accessAllowed: async () => false,
-    messagePolicyIds: { jarvis: policy, friday: policy }, webhookSender: async () => assert.fail('no transport before authorization') });
+    messagePolicyIds: { atlas: policy, relay: policy }, webhookSender: async () => assert.fail('no transport before authorization') });
   const refuse = async () => {
     const job = z.snap().messages[urgent.messageId]!.jobIds.at(-1)!;
     await denied.run(job);
@@ -742,9 +742,9 @@ test('stranded inbox pointer and repeated pre-dispatch urgent recovery each fit 
   assert.equal(z.snap().messages[urgent.messageId]!.reconciliation, 'urgent');
   assert.ok(!z.snap().receipts[urgent.messageId]);
   await z.store.transaction(s => { delete s.padding; });
-  const source = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, source);
-  await z.bridge.inboxRead(friday);
+  const source = z.message('atlas', { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, source);
+  await z.bridge.inboxRead(relay);
   const batch = z.snap().messages[source.id]!.sync!.batchId!;
   assert.equal(z.snap().messages[batch]!.jobIds.length, 0);
   await z.fill(); z.advance(2 * 3600000);
@@ -758,25 +758,25 @@ test('100 live digests survive expiry and requeue at the limit, including legacy
   const ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    const item = z.message('jarvis', { class: 'digest', text: 'long ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
-    await z.bridge.sendMessage(jarvis, item); ids.push(item.id);
+    const item = z.message('atlas', { class: 'digest', text: 'long ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(atlas, item); ids.push(item.id);
   }
   await z.fill();
   const original = await z.flush();
   assert.equal(original?.syncBatch.itemIds.length, 100);
   await z.fill();
   z.advance(12 * 3600000 + 1);
-  await z.bridge.read(friday, { messageId: ids[0] });
-  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 100);
+  await z.bridge.read(relay, { messageId: ids[0] });
+  assert.equal(Object.keys(z.snap().syncQueues!.relay!.pending).length, 100);
   await z.fill();
   const replacement = await z.flush();
   const messageId = replacement!.envelope.id;
   assert.deepEqual([...replacement!.syncBatch.itemIds].sort(), [...ids].sort());
   await z.store.transaction(s => { delete s.messages[messageId]!.syncBatch!.rollbackRetention; });
-  const claim = await z.bridge.claim(friday, { messageId });
+  const claim = await z.bridge.claim(relay, { messageId });
   await z.fill();
-  await z.bridge.read(friday, { messageId });
-  const result = await complete(z.bridge, friday, messageId, claim.claimId);
+  await z.bridge.read(relay, { messageId });
+  const result = await complete(z.bridge, relay, messageId, claim.claimId);
   assert.ok(result.ackMessageId);
   const end = z.snap();
   assert.ok(ids.every(id => end.receipts[id]?.batchAckMessageId === result.ackMessageId));
@@ -787,26 +787,26 @@ test('expiry of a carrier cannot borrow the space for a claimed terminal ACK', a
   const z = await durableFixture(); t.after(() => z.db.close());
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'digest', text: 'expiry ' + i,
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'digest', text: 'expiry ' + i,
       expiresAt: new Date(start + 23 * 3600000).toISOString() }));
   }
   const batch = (await z.flush())!;
   assert.equal(Object.keys(batch.syncBatch.rollbackRetention!).length, 101);
   z.advance(12 * 3600000 - 30000);
-  const urgent = z.message('friday');
-  await z.bridge.sendMessage(friday, urgent);
-  const work = await z.bridge.claim(jarvis, { messageId: urgent.id });
-  const messageId = (await complete(z.bridge, jarvis, urgent.id, work.claimId)).ackMessageId!;
-  const claim = await z.bridge.claim(friday, { messageId });
+  const urgent = z.message('relay');
+  await z.bridge.sendMessage(relay, urgent);
+  const work = await z.bridge.claim(atlas, { messageId: urgent.id });
+  const messageId = (await complete(z.bridge, atlas, urgent.id, work.claimId)).ackMessageId!;
+  const claim = await z.bridge.claim(relay, { messageId });
   await z.fill();
   z.advance(31000);
-  await z.bridge.status(friday, { messageId: urgent.id });
+  await z.bridge.status(relay, { messageId: urgent.id });
   const expired = z.snap().messages[batch.envelope.id]!.syncBatch!;
   assert.ok(!expired.rollbackRetention && !expired.reclaimedAt);
-  await z.bridge.read(jarvis, { messageId: urgent.id });
+  await z.bridge.read(atlas, { messageId: urgent.id });
   const args = { messageId, claimId: claim.claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) };
-  await z.bridge.complete(friday, args);
-  assert.equal((await z.bridge.complete(friday, args)).duplicate, true);
+  await z.bridge.complete(relay, args);
+  assert.equal((await z.bridge.complete(relay, args)).duplicate, true);
   const end = z.snap();
   assert.equal(end.receipts[messageId]!.state, 'complete');
   assert.ok(batch.syncBatch.itemIds.every(id => !end.receipts[id] && end.senderOutbox?.[id]));
@@ -815,11 +815,11 @@ test('expiry of a carrier cannot borrow the space for a claimed terminal ACK', a
 for (const lane of ['sync', 'digest']) for (const paths of [1, 5])
 test('staggered native failures keep independent recovery space for ' + lane + ' with ' + paths + ' destinations', async t => {
   const z = await durableFixture(paths); t.after(() => z.db.close());
-  const from = paths === 1 ? 'jarvis' : 'friday', ids: string[] = [];
+  const from = paths === 1 ? 'atlas' : 'relay', ids: string[] = [];
   for (let i = 0; i < 3; i++) {
     const item = z.message(from, { class: lane, text: 'staggered ' + i,
       expiresAt: new Date(start + (lane === 'sync' ? 11 : 23) * 3600000).toISOString() });
-    await z.bridge.sendMessage(paths === 1 ? jarvis : friday, item);
+    await z.bridge.sendMessage(paths === 1 ? atlas : relay, item);
     ids.push(item.id);
   }
   z.bridge.wakeSync = () => [];
@@ -846,12 +846,12 @@ test('staggered native failures keep independent recovery space for ' + lane + '
 for (const separate of [true, false]) test('failed native digests fit at capacity with ' +
   (separate ? 'separate requeue and batch cut' : 'atomic requeue and batch cut'), async t => {
   const z = await durableFixture(separate ? 1 : 5); t.after(() => z.db.close());
-  const from = separate ? 'jarvis' : 'friday';
+  const from = separate ? 'atlas' : 'relay';
   const ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
     const item = z.message(from, { class: 'digest', text: 'digest ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
-    await z.bridge.sendMessage(separate ? jarvis : friday, item);
+    await z.bridge.sendMessage(separate ? atlas : relay, item);
     ids.push(item.id);
   }
   z.bridge.wakeSync = () => [];
@@ -867,7 +867,7 @@ for (const separate of [true, false]) test('failed native digests fit at capacit
       assert.equal(m.jobIds.length, separate ? 1 : 5);
       for (const key of m.jobIds) s.jobs[key]!.state = 'dead';
     }
-    if (separate) reconcileSync(s, 'friday', { jarvis: policy, friday: policy }, z.clock());
+    if (separate) reconcileSync(s, 'relay', { atlas: policy, relay: policy }, z.clock());
   });
   await z.fill();
   const [batch] = (await z.bridge.flushSync()).dispatch;
@@ -888,8 +888,8 @@ for (const separate of [true, false]) test('failed native digests fit at capacit
 for (const paths of [1, 5]) for (const step of ['completion', 'tick', 'inbox read'])
 test('a superseded native item releases its reservation before a ' + step + ' at capacity with ' + paths + ' destinations', async t => {
   const z = await durableFixture(paths); t.after(() => z.db.close());
-  const policies = { jarvis: policy, friday: policy };
-  const [from, to, sender, recipient] = paths === 1 ? ['jarvis', 'friday', jarvis, friday] : ['friday', 'jarvis', friday, jarvis];
+  const policies = { atlas: policy, relay: policy };
+  const [from, to, sender, recipient] = paths === 1 ? ['atlas', 'relay', atlas, relay] : ['relay', 'atlas', relay, atlas];
   const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
   const fyi = (text: string) => z.message(from, { class: 'sync', subject: 'status', text,
     expiresAt: new Date(start + 11 * 3600000).toISOString() });
@@ -940,15 +940,15 @@ test('a superseded native item releases its reservation before a ' + step + ' at
 async function claimedNativeFixture(t: { after(fn: () => void): void }) {
   const z = await durableFixture(); t.after(() => z.db.close());
   const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
-  const old = z.message('jarvis', { class: 'sync', subject: 'status', expiresAt: new Date(start + 11 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, old);
+  const old = z.message('atlas', { class: 'sync', subject: 'status', expiresAt: new Date(start + 11 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, old);
   await z.store.transaction(s => {
     const m = s.messages[old.id]!, sync = m.sync!;
-    delete s.syncQueues!.friday!.pending[sync.slot ?? sync.key!];
+    delete s.syncQueues!.relay!.pending[sync.slot ?? sync.key!];
     Object.assign(sync, { state: 'delivered', via: 'native', deliveredAt: z.clock() });
     m.jobIds = appendDeliveryJobs(s, m.envelope, z.clock());
   });
-  const claim = await z.bridge.claim(friday, { messageId: old.id });
+  const claim = await z.bridge.claim(relay, { messageId: old.id });
   assert.ok(claim.claimId);
   // That build also wrote no reconciliation hold when it issued the claim.
   const kill = (s: BridgeState) => {
@@ -961,7 +961,7 @@ async function claimedNativeFixture(t: { after(fn: () => void): void }) {
 test('a claimed native item superseded by an older build keeps its completion reserve at capacity', async t => {
   const { z, charge, id, claimId, kill } = await claimedNativeFixture(t);
   z.advance(1000);
-  const newer = await z.bridge.sendMessage(jarvis, z.message('jarvis', { subject: 'status' }));
+  const newer = await z.bridge.sendMessage(atlas, z.message('atlas', { subject: 'status' }));
   z.advance(61000);
   await z.store.transaction(s => {
     kill(s);
@@ -972,15 +972,15 @@ test('a claimed native item superseded by an older build keeps its completion re
   assert.equal(charge(seed), MAX_STATE_BYTES);
   assert.deepEqual([seed.messages[id]!.sync!.via, seed.receipts[id]!.state, seed.messages[id]!.reconciliation], ['native', 'claimed', undefined]);
   // The operator attests the exact expired claim. Its ACK must still fit.
-  z.bridge.receiptReconciliation = () => JSON.stringify({ outcome: 'handled', messageId: id, receiver: 'friday', claimId,
+  z.bridge.receiptReconciliation = () => JSON.stringify({ outcome: 'handled', messageId: id, receiver: 'relay', claimId,
     originalIds: [id], from: z.clock(), until: z.clock() + 60000 });
   // Other writers come first. None may spend the claim's space.
   assert.equal((await z.bridge.flushSync()).deferredForCapacity, undefined);
-  await z.bridge.read(friday, { messageId: newer.messageId });
+  await z.bridge.read(relay, { messageId: newer.messageId });
   assert.ok(charge(z.snap()) <= MAX_STATE_BYTES);
-  const done = await complete(z.bridge, friday, id, claimId);
+  const done = await complete(z.bridge, relay, id, claimId);
   assert.ok(done.ackMessageId);
-  assert.equal((await complete(z.bridge, friday, id, claimId)).duplicate, true);
+  assert.equal((await complete(z.bridge, relay, id, claimId)).duplicate, true);
   const end = z.snap();
   assert.equal(end.receipts[id]!.state, 'complete');
   assert.equal(end.messageIds?.[id]?.confirmation?.ackId, done.ackMessageId);
@@ -995,7 +995,7 @@ test('a claimed item requeued by an older build funds its batch before a ' + ste
     kill(s);
     const m = s.messages[id]!, key = m.sync!.key!;
     m.sync = { state: 'pending', key, queuedAt: m.storedAt, redeliveries: 1, nativeFailed: true };
-    s.syncQueues!.friday!.pending[key] = id;
+    s.syncQueues!.relay!.pending[key] = id;
   });
   await z.fill();
   const seed = z.snap();
@@ -1011,14 +1011,14 @@ test('a claimed item requeued by an older build funds its batch before a ' + ste
     const result = await z.bridge.flushSync();
     assert.equal(result.deferredForCapacity, undefined);
     assert.equal(result.dispatch.length, 1);
-  } else assert.equal((await z.bridge.inboxRead(friday) as { deferredForCapacity?: boolean }).deferredForCapacity, undefined);
+  } else assert.equal((await z.bridge.inboxRead(relay) as { deferredForCapacity?: boolean }).deferredForCapacity, undefined);
   const end = z.snap(), batch = end.messages[id]!.sync!.batchId!;
   assert.deepEqual(end.messages[batch]!.syncBatch!.itemIds, [id]);
   assert.equal(end.receipts[id]!.state, 'claimed');
   assert.ok(charge(end) <= MAX_STATE_BYTES);
   // The uncertain claim still fences the carrier, through its expiry too.
   await z.fill();
-  await assert.rejects(z.bridge.claim(friday, { messageId: batch }), { code: 'receipt_reconciliation_required' });
+  await assert.rejects(z.bridge.claim(relay, { messageId: batch }), { code: 'receipt_reconciliation_required' });
   z.advance(12 * 3600000 + 1);
   assert.equal((await z.bridge.flushSync()).deferredForCapacity, undefined);
   const last = z.snap();
@@ -1032,7 +1032,7 @@ test('a mixed full cut funds digest expiry even when both lanes still have pendi
   for (let i = 0; i < 102; i++) {
     if (i && i % 10 === 0) z.advance(60001);
     const digest = i === 0 || i === 101;
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: digest ? 'digest' : 'sync', text: 'mixed ' + i,
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: digest ? 'digest' : 'sync', text: 'mixed ' + i,
       expiresAt: new Date(start + (digest ? 23 : 11) * 3600000).toISOString() }));
   }
   await z.store.transaction(s => {
@@ -1041,20 +1041,20 @@ test('a mixed full cut funds digest expiry even when both lanes still have pendi
   await z.fill();
   const batch = (await z.flush())!;
   assert.equal(batch.syncBatch.itemIds.length, 100);
-  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 2);
+  assert.equal(Object.keys(z.snap().syncQueues!.relay!.pending).length, 2);
 });
 
 test('mixed full cuts pay for every survivor group without borrowing from pending windows', async t => {
-  const policies = { jarvis: policy, friday: policy }, hour = 3600000;
+  const policies = { atlas: policy, relay: policy }, hour = 3600000;
   const charge = (s: BridgeState) => Buffer.byteLength(serialize(s)) + completionReserve(s);
   for (const paths of [1, 5]) {
     const z = await durableFixture(paths); t.after(() => z.db.close());
-    const from = paths === 1 ? 'jarvis' : 'friday', to = paths === 1 ? 'friday' : 'jarvis';
+    const from = paths === 1 ? 'atlas' : 'relay', to = paths === 1 ? 'relay' : 'atlas';
     const ids: string[] = [];
     for (let i = 0; i < 102; i++) {
       if (i && i % 10 === 0) z.advance(60001);
       const m = z.message(from, { class: 'digest', text: 'age ' + i, expiresAt: new Date(start + 23 * hour).toISOString() });
-      await z.bridge.sendMessage(paths === 1 ? jarvis : friday, m);
+      await z.bridge.sendMessage(paths === 1 ? atlas : relay, m);
       ids.push(m.id);
     }
     // Project the pending queue after a failed native attempt and zero,
@@ -1091,8 +1091,8 @@ test('rollback uses the funded batch when independent native failures would exce
   const ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    const m = z.message('friday', { class: 'digest', text: 'overflow ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
-    await z.bridge.sendMessage(friday, m);
+    const m = z.message('relay', { class: 'digest', text: 'overflow ' + i, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(relay, m);
     ids.push(m.id);
   }
   z.bridge.wakeSync = () => [];
@@ -1110,8 +1110,8 @@ test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cann
     const z = await durableFixture(); t.after(() => z.db.close());
     for (let i = 0; i < 100; i++) {
       if (i && i % 10 === 0) z.advance(60001);
-      const from = native ? 'jarvis' : 'friday';
-      await z.bridge.sendMessage(native ? jarvis : friday, z.message(from, { text: 'work ' + i,
+      const from = native ? 'atlas' : 'relay';
+      await z.bridge.sendMessage(native ? atlas : relay, z.message(from, { text: 'work ' + i,
         ...(native ? { class: 'sync', expiresAt: new Date(start + 8 * 3600000).toISOString() } : {}) }));
     }
     z.advance(60001);
@@ -1119,7 +1119,7 @@ test('urgent delivery precedes 100 native rollback FYIs and a degraded peer cann
       z.bridge.wakeSync = () => [];
       assert.equal((await z.bridge.flushSync()).dispatch.length, 100);
     }
-    const urgent = await z.bridge.sendMessage(jarvis, z.message());
+    const urgent = await z.bridge.sendMessage(atlas, z.message());
     assert.ok((await z.worker.run(urgent.jobIds[0]!)).transportAccepted);
     assert.deepEqual(z.hits, [urgent.messageId]);
   }
@@ -1129,10 +1129,10 @@ test('pre-outbox inventory and expiry leave room for an existing claim in legacy
   const f = await readyFixture(), ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) f.advance(60001);
-    ids.push((await f.bridge.sendMessage(jarvis, f.message())).messageId);
+    ids.push((await f.bridge.sendMessage(atlas, f.message())).messageId);
   }
   const first = ids[0]!, next = ids[1]!;
-  const claim = await f.bridge.claim(friday, { messageId: first });
+  const claim = await f.bridge.claim(relay, { messageId: first });
   const seeded = f.store.snapshot();
   delete seeded.senderOutbox; delete seeded.legacyUnresolved;
   for (const m of Object.values(seeded.messages)) delete m.reconciliation;
@@ -1141,17 +1141,17 @@ test('pre-outbox inventory and expiry leave room for an existing claim in legacy
   assert.ok(completionReserve(seeded) > 500000);
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, wakeSync: () => ['jarvis', 'friday'],
-    messagePolicyIds: { jarvis: policy, friday: policy } });
-  await b.status(jarvis, { messageId: first });
-  await b.read(friday, { messageId: next });
+  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, wakeSync: () => ['atlas', 'relay'],
+    messagePolicyIds: { atlas: policy, relay: policy } });
+  await b.status(atlas, { messageId: first });
+  await b.read(relay, { messageId: next });
   assert.deepEqual((await b.flushSync()).dispatch, []);
   const inventory = () => store.transaction(s => Object.values(s.legacyUnresolved ?? {}));
   assert.equal((await inventory()).length, 100);
-  assert.ok((await b.claim(friday, { messageId: next })).claimId);
-  const done = await complete(b, friday, first, claim.claimId);
+  assert.ok((await b.claim(relay, { messageId: next })).claimId);
+  const done = await complete(b, relay, first, claim.claimId);
   assert.ok(done.ackMessageId);
-  assert.equal((await complete(b, friday, first, claim.claimId)).ackMessageId, done.ackMessageId);
+  assert.equal((await complete(b, relay, first, claim.claimId)).ackMessageId, done.ackMessageId);
   f.advance(3600001);
   await b.flushSync();
   const pending = await inventory();
@@ -1164,10 +1164,10 @@ test('legacy inventory and four claims share one decreasing debt across upgrade,
   const f = await readyFixture(), ids: string[] = [], claims: { messageId: string; claimId?: string }[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) f.advance(60001);
-    ids.push((await f.bridge.sendMessage(jarvis, f.message())).messageId);
+    ids.push((await f.bridge.sendMessage(atlas, f.message())).messageId);
   }
   for (const messageId of ids.slice(0, 4))
-    claims.push({ messageId, ...(await f.bridge.claim(friday, { messageId })) });
+    claims.push({ messageId, ...(await f.bridge.claim(relay, { messageId })) });
   const seed = f.store.snapshot();
   for (const [id, m] of Object.entries(seed.messages)) {
     m.retainUntil = seed.senderOutbox![id]!.urgent!.retainUntil;
@@ -1184,7 +1184,7 @@ test('legacy inventory and four claims share one decreasing debt across upgrade,
     seed.padding = '';
     seed.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(serialize(seed)));
     store.seedForTest(seed, 1, keyIdentity(randomBytes(32)));
-    const b = new Bridge({ store, clock: () => now, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+    const b = new Bridge({ store, clock: () => now, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
     let debt = Infinity, deficit = Infinity;
     const check = (completed = false) => {
       const document = store.inspect(store.status().revision!).document, size = Buffer.byteLength(document);
@@ -1201,22 +1201,22 @@ test('legacy inventory and four claims share one decreasing debt across upgrade,
       return current;
     };
     check();
-    await b.status(jarvis, { messageId: ids[0]! });
+    await b.status(atlas, { messageId: ids[0]! });
     check();
-    await assert.rejects(b.sendMessage(friday, f.message('friday')), /bridge_store_capacity_reached/);
-    if (deficit) await assert.rejects(b.claim(friday, { messageId: ids[4]! }), /bridge_store_capacity_reached/);
+    await assert.rejects(b.sendMessage(relay, f.message('relay')), /bridge_store_capacity_reached/);
+    if (deficit) await assert.rejects(b.claim(relay, { messageId: ids[4]! }), /bridge_store_capacity_reached/);
     if (free === 0) {
       const unchanged = check(), first = claims[0]!;
-      await assert.rejects(complete(b, friday, first.messageId, first.claimId), /bridge_store_capacity_reached/);
+      await assert.rejects(complete(b, relay, first.messageId, first.claimId), /bridge_store_capacity_reached/);
       assert.deepEqual(check(), unchanged);
       continue;
     }
     for (const { messageId, claimId } of claims) {
       const input = { messageId, claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) };
-      const done = await b.complete(friday, input);
+      const done = await b.complete(relay, input);
       assert.ok(done.ackMessageId);
       check(true);
-      assert.equal((await b.complete(friday, input)).ackMessageId, done.ackMessageId);
+      assert.equal((await b.complete(relay, input)).ackMessageId, done.ackMessageId);
       check();
     }
     const final = check();
@@ -1234,10 +1234,10 @@ test('old confirmed pairs cannot take the last bytes needed by four unfinished c
   const f = await readyFixture(), done = new Map<string, string>(), claims = [];
   for (let i = 0; i < 46; i++) {
     if (i && i % 10 === 0) f.advance(60001);
-    const { messageId } = await f.bridge.sendMessage(jarvis, f.message());
-    const { claimId } = await f.bridge.claim(friday, { messageId });
+    const { messageId } = await f.bridge.sendMessage(atlas, f.message());
+    const { claimId } = await f.bridge.claim(relay, { messageId });
     if (i >= 42) claims.push({ messageId, claimId });
-    else done.set(messageId, (await complete(f.bridge, friday, messageId, claimId)).ackMessageId!);
+    else done.set(messageId, (await complete(f.bridge, relay, messageId, claimId)).ackMessageId!);
   }
   const seed = f.store.snapshot();
   for (const [id, m] of Object.entries(seed.messages)) {
@@ -1250,14 +1250,14 @@ test('old confirmed pairs cannot take the last bytes needed by four unfinished c
   seed.padding = 'x'.repeat(MAX_STATE_BYTES - 12000 - Buffer.byteLength(serialize(seed)));
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seed, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
   for (const { messageId, claimId } of claims) {
-    const result = await b.complete(friday, { messageId, claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) });
+    const result = await b.complete(relay, { messageId, claimId, hostedEventId: 'e'.repeat(160), hostedTurnId: 't'.repeat(160) });
     assert.ok(result.ackMessageId);
     done.set(messageId, result.ackMessageId);
   }
   const [id] = done.keys();
-  assert.equal((await b.status(jarvis, { messageId: id! })).deliveryState, 'receiver_confirmed');
+  assert.equal((await b.status(atlas, { messageId: id! })).deliveryState, 'receiver_confirmed');
   f.advance(25 * 3600000);
   await b.flushSync();
   const after = await store.transaction(s => s.messageIds!);
@@ -1269,25 +1269,25 @@ test('old batch proofs share their original ACK while a live claim needs the las
   const ids: string[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    const item = z.message('jarvis', { class: 'sync', subject: 'legacy-' + i,
+    const item = z.message('atlas', { class: 'sync', subject: 'legacy-' + i,
       expiresAt: new Date(start + (i < 2 ? 14400000 : 21600000)).toISOString() });
-    await z.bridge.sendMessage(jarvis, item);
+    await z.bridge.sendMessage(atlas, item);
     ids.push(item.id);
   }
   const batch = (await z.flush())!.envelope.id;
   z.advance(start + 14380000 - z.clock());
-  await z.bridge.read(friday, { messageId: batch });
-  const c = await z.bridge.claim(friday, { messageId: batch });
+  await z.bridge.read(relay, { messageId: batch });
+  const c = await z.bridge.claim(relay, { messageId: batch });
   const handledAt = new Date(z.clock()).toISOString();
   z.advance(20001);
-  const old = await z.bridge.complete(friday, { messageId: batch, claimId: c.claimId,
+  const old = await z.bridge.complete(relay, { messageId: batch, claimId: c.claimId,
     hostedEventId: null, hostedTurnId: null, syncItemDispositions: [
       { batchMessageId: batch, messageId: ids[0], disposition: 'handled', handledAt },
       { batchMessageId: batch, messageId: ids[1], disposition: 'skipped_expired' },
     ] });
   assert.ok(old.ackMessageId);
-  const wake = await z.bridge.sendMessage(jarvis, z.message());
-  const claim = await z.bridge.claim(friday, { messageId: wake.messageId });
+  const wake = await z.bridge.sendMessage(atlas, z.message());
+  const claim = await z.bridge.claim(relay, { messageId: wake.messageId });
   const seed = z.snap();
   assert.ok(!seed.receipts[ids[0]!] && !seed.receipts[ids[1]!]);
   for (const entry of Object.values(seed.messageIds!)) delete entry.confirmation;
@@ -1296,15 +1296,15 @@ test('old batch proofs share their original ACK while a live claim needs the las
   seed.padding = 'x'.repeat(MAX_STATE_BYTES - 8000 - Buffer.byteLength(serialize(seed)));
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seed, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
-  const result = await complete(b, friday, wake.messageId, claim.claimId);
+  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
+  const result = await complete(b, relay, wake.messageId, claim.claimId);
   assert.ok(result.ackMessageId);
-  assert.equal((await complete(b, friday, wake.messageId, claim.claimId)).ackMessageId, result.ackMessageId);
+  assert.equal((await complete(b, relay, wake.messageId, claim.claimId)).ackMessageId, result.ackMessageId);
   const during = await store.transaction(s => s);
   assert.ok(during.messages[old.ackMessageId]);
   assert.ok(!during.messageIds![ids[0]!]!.confirmation);
-  assert.equal((await b.status(jarvis, { messageId: ids[0] })).deliveryState, 'receiver_confirmed');
-  assert.notEqual((await b.status(jarvis, { messageId: ids[1] })).deliveryState, 'receiver_confirmed');
+  assert.equal((await b.status(atlas, { messageId: ids[0] })).deliveryState, 'receiver_confirmed');
+  assert.notEqual((await b.status(atlas, { messageId: ids[1] })).deliveryState, 'receiver_confirmed');
   z.advance(25 * 3600000);
   await b.flushSync();
   const after = await store.transaction(s => s.messageIds!);
@@ -1317,17 +1317,17 @@ for (const source of ['replay', 'carrier', 'ack']) test('pruning space protects 
   if (source === 'carrier') {
     for (let i = 0; i < 100; i++) {
       if (i && i % 10 === 0) z.advance(60001);
-      await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'old' + i,
+      await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'sync', subject: 'old' + i,
         expiresAt: new Date(start + 10 * 3600000).toISOString() }));
     }
     const old = (await z.flush())!.envelope.id;
-    await z.bridge.read(friday, { messageId: old });
-    await z.bridge.claim(friday, { messageId: old });
+    await z.bridge.read(relay, { messageId: old });
+    await z.bridge.claim(relay, { messageId: old });
     // Leave 15 seconds on the old carrier when the new claim is taken.
     z.advance(10 * 3600000 - 3 * 60001 - 15000);
   }
   const sendGroup = async (group: string) => {
-    for (let i = 0; i < 10; i++) await z.bridge.sendMessage(jarvis, z.message('jarvis', {
+    for (let i = 0; i < 10; i++) await z.bridge.sendMessage(atlas, z.message('atlas', {
       class: 'sync', subject: group + i, expiresAt: new Date(z.clock() + 8 * 3600000).toISOString() }));
     z.advance(60001);
   };
@@ -1337,10 +1337,10 @@ for (const source of ['replay', 'carrier', 'ack']) test('pruning space protects 
   const unread = (await z.flush())!.envelope.id;
   await sendGroup('pending');
   z.advance(2 * 3600000);
-  await z.bridge.read(friday, { messageId });
-  const { claimId } = await z.bridge.claim(friday, { messageId });
+  await z.bridge.read(relay, { messageId });
+  const { claimId } = await z.bridge.claim(relay, { messageId });
   if (source === 'carrier') z.advance(30000);
-  const ack = source === 'ack' ? (await complete(z.bridge, friday, messageId, claimId)).ackMessageId : undefined;
+  const ack = source === 'ack' ? (await complete(z.bridge, relay, messageId, claimId)).ackMessageId : undefined;
   const seed = z.snap();
   // Isolate the carrier cleanup from retention of its rollback metadata.
   if (source === 'carrier') retainMessages(seed, z.clock());
@@ -1358,17 +1358,17 @@ for (const source of ['replay', 'carrier', 'ack']) test('pruning space protects 
     row.padding = '';
     row.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(serialize(row)));
     store.seedForTest(row, 1, keyIdentity(randomBytes(32)));
-    const policies = { jarvis: policy, friday: policy };
-    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'], messagePolicyIds: policies });
+    const policies = { atlas: policy, relay: policy };
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['relay'], messagePolicyIds: policies });
     if (action === 'tick') await b.flushSync();
-    if (action === 'inbox') await b.inboxRead(friday);
-    if (action === 'read') await assert.rejects(b.read(friday, { messageId: unread }), { code: 'bridge_store_capacity_reached' });
+    if (action === 'inbox') await b.inboxRead(relay);
+    if (action === 'read') await assert.rejects(b.read(relay, { messageId: unread }), { code: 'bridge_store_capacity_reached' });
     if (ack) {
       assert.ok(!Object.values(row.receipts).some(r => r.state === 'claimed'));
       const worker = new DeliveryWorker({ store, clock: z.clock, enabled: true, accessAllowed: async () => true,
         messagePolicyIds: policies, policyId: policy, protector: z.protector, transport: async () => ({ status: 200 }) });
       assert.ok((await worker.run(row.messages[ack]!.jobIds[0]!)).transportAccepted);
-    } else assert.ok((await complete(b, friday, messageId, claimId)).ackMessageId);
+    } else assert.ok((await complete(b, relay, messageId, claimId)).ackMessageId);
     const after = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
     assert.equal(after.messages[unread]!.syncBatch!.offeredAt, undefined);
     assert.equal(Object.values(after.messages).filter(m => m.syncBatch).length, source === 'carrier' ? 3 : 2);
@@ -1379,14 +1379,14 @@ test('an unread batch with an expired claim cannot spend a live completion’s s
   const z = await durableFixture(); t.after(() => z.db.close());
   for (let i = 0; i < 30; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'unread-' + i,
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'sync', subject: 'unread-' + i,
       expiresAt: new Date(start + 8 * 3600000).toISOString() }));
   }
   const batch = (await z.flush())!.envelope.id;
-  const expired = await z.bridge.claim(friday, { messageId: batch });
+  const expired = await z.bridge.claim(relay, { messageId: batch });
   z.advance(60000);
-  const { messageId } = await z.bridge.sendMessage(jarvis, z.message());
-  const live = await z.bridge.claim(friday, { messageId });
+  const { messageId } = await z.bridge.sendMessage(atlas, z.message());
+  const live = await z.bridge.claim(relay, { messageId });
   const seed = z.snap();
   assert.equal(seed.receipts[batch]!.leaseUntil, z.clock());
   assert.equal(seed.messages[batch]!.syncBatch!.offeredAt, undefined);
@@ -1400,10 +1400,10 @@ test('an unread batch with an expired claim cannot spend a live completion’s s
     row.padding = 'x'.repeat(MAX_STATE_BYTES - (prune ? 100 : 3000) - Buffer.byteLength(serialize(row)));
     const { db, store } = sqlite(); t.after(() => db.close());
     store.seedForTest(row, 1, keyIdentity(randomBytes(32)));
-    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'],
-      messagePolicyIds: { jarvis: policy, friday: policy } });
-    if (read) await b.read(friday, { messageId: batch });
-    assert.ok((await complete(b, friday, messageId, live.claimId)).ackMessageId);
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['relay'],
+      messagePolicyIds: { atlas: policy, relay: policy } });
+    if (read) await b.read(relay, { messageId: batch });
+    assert.ok((await complete(b, relay, messageId, live.claimId)).ackMessageId);
     const after = JSON.parse(store.inspect(store.status().revision!).document) as BridgeState;
     assert.equal(after.receipts[batch]!.claimId, expired.claimId);
     const carrier = after.messages[batch]!.syncBatch!;
@@ -1416,15 +1416,15 @@ test('an unread batch with an expired claim cannot spend a live completion’s s
 
 test('an expired legacy batch retires under claim debt without reoffering its originals', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const item = z.message('jarvis', { class: 'digest', expiresAt: new Date(start + 23 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, item);
+  const item = z.message('atlas', { class: 'digest', expiresAt: new Date(start + 23 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, item);
   const messageId = (await z.flush())!.envelope.id;
-  await z.bridge.read(friday, { messageId });
-  await z.bridge.claim(friday, { messageId });
+  await z.bridge.read(relay, { messageId });
+  await z.bridge.claim(relay, { messageId });
   z.advance(12 * 3600000 + 1);
   for (let i = 0; i < 5; i++) {
-    const wake = await z.bridge.sendMessage(jarvis, z.message());
-    await z.bridge.claim(friday, { messageId: wake.messageId });
+    const wake = await z.bridge.sendMessage(atlas, z.message());
+    await z.bridge.claim(relay, { messageId: wake.messageId });
   }
   const seed = z.snap();
   delete seed.senderOutbox;
@@ -1435,9 +1435,9 @@ test('an expired legacy batch retires under claim debt without reoffering its or
   assert.ok(completionReserve(seed, true) > 32000);
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seed, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'],
-    messagePolicyIds: { jarvis: policy, friday: policy } });
-  assert.deepEqual((await b.inboxRead(friday)).syncBatches, []);
+  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['relay'],
+    messagePolicyIds: { atlas: policy, relay: policy } });
+  assert.deepEqual((await b.inboxRead(relay)).syncBatches, []);
   await b.flushSync();
   const s = await store.transaction(state => state);
   assert.ok(s.messages[messageId]!.syncBatch!.reclaimedAt);
@@ -1449,10 +1449,10 @@ test('an expired legacy batch retires under claim debt without reoffering its or
 for (const source of ['expired', 'native', 'damaged'] as const)
 test('protected work and deferred queue recovery for ' + source + ' originals', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const policies = { jarvis: policy, friday: policy };
-  const item = z.message('jarvis', { class: source === 'damaged' ? 'sync' : 'digest',
+  const policies = { atlas: policy, relay: policy };
+  const item = z.message('atlas', { class: source === 'damaged' ? 'sync' : 'digest',
     subject: '\u0958'.repeat(198), expiresAt: new Date(start + (source === 'damaged' ? 10 : 23) * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, item);
+  await z.bridge.sendMessage(atlas, item);
   if (source === 'native') {
     const off = new Bridge({ store: z.store, clock: z.clock, dailyEnabled: true, wakeSync: () => [], messagePolicyIds: policies });
     await off.flushSync();
@@ -1462,14 +1462,14 @@ test('protected work and deferred queue recovery for ' + source + ' originals', 
   }
   const claims = [];
   for (let i = 0; i < 6; i++) {
-    const { messageId } = await z.bridge.sendMessage(jarvis, z.message());
-    const { claimId } = await z.bridge.claim(friday, { messageId });
+    const { messageId } = await z.bridge.sendMessage(atlas, z.message());
+    const { claimId } = await z.bridge.claim(relay, { messageId });
     claims.push({ messageId, claimId });
   }
   // An unoffered attachment must never consume an unrelated claim's budget.
   let extra: string | undefined;
   if (source !== 'expired') {
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'other',
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'sync', subject: 'other',
       expiresAt: new Date(z.clock() + 6 * 3600000).toISOString() }));
     extra = (await z.flush())!.envelope.id;
   }
@@ -1488,23 +1488,23 @@ test('protected work and deferred queue recovery for ' + source + ' originals', 
   seed.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(serialize(seed)));
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seed, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['friday'], messagePolicyIds: policies });
+  const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, wakeSync: () => ['relay'], messagePolicyIds: policies });
   const messageId = claims[0]!.messageId;
-  await b.read(friday, { messageId });
+  await b.read(relay, { messageId });
   if (extra) assert.equal(await store.transaction(s => s.messages[extra!]!.syncBatch!.offeredAt), undefined);
   const offered: string[] = [];
   const rotate = () => reofferOverdueJobs(store, async key => { offered.push(key); }, z.clock());
   if (source !== 'damaged') {
     const tick = await b.flushSync();
     assert.equal(tick.deferredForCapacity, true);
-    const inbox = await b.inboxRead(friday);
+    const inbox = await b.inboxRead(relay);
     assert.ok('deferredForCapacity' in inbox && inbox.deferredForCapacity);
     assert.ok((await rotate()).deferred >= 6);
     assert.equal(offered.length, 0);
     assert.ok(await store.transaction(s => !s.receipts[item.id] && (!extra || !s.messages[extra]!.syncBatch!.offeredAt)));
   }
   for (const [index, c] of claims.entries()) {
-    const done = await complete(b, friday, c.messageId, c.claimId);
+    const done = await complete(b, relay, c.messageId, c.claimId);
     assert.ok(done.ackMessageId);
     if (index === 0 && source !== 'damaged') {
       const before = store.inspect(store.status().revision!).document;
@@ -1515,7 +1515,7 @@ test('protected work and deferred queue recovery for ' + source + ' originals', 
   }
   assert.ok((await rotate()).scheduled >= 6);
   assert.ok(!(await b.flushSync()).deferredForCapacity);
-  await b.inboxRead(friday);
+  await b.inboxRead(relay);
   const recovered = await store.transaction(s => s);
   const next = recovered.messages[item.id]!.sync!.batchId;
   assert.ok(next && next !== carrier);
@@ -1527,15 +1527,15 @@ test('a claimed batch can be read in debt and reclaimed legacy claims still fenc
   const z = await durableFixture(); t.after(() => z.db.close());
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'sync', subject: 'prior-' + i,
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'sync', subject: 'prior-' + i,
       expiresAt: new Date(start + 10 * 3600000).toISOString() }));
   }
   const messageId = (await z.flush())!.envelope.id;
-  const { claimId } = await z.bridge.claim(friday, { messageId });
+  const { claimId } = await z.bridge.claim(relay, { messageId });
   for (const reclaimed of [false, true]) {
     if (reclaimed) {
-      const urgent = await z.bridge.sendMessage(friday, z.message('friday'));
-      await z.bridge.claim(jarvis, { messageId: urgent.messageId });
+      const urgent = await z.bridge.sendMessage(relay, z.message('relay'));
+      await z.bridge.claim(atlas, { messageId: urgent.messageId });
     }
     const seed = z.snap(), batch = seed.messages[messageId]!.syncBatch!;
     assert.equal(batch.offeredAt, undefined);
@@ -1554,7 +1554,7 @@ test('a claimed batch can be read in debt and reclaimed legacy claims still fenc
     compact.padding = 'x'.repeat(MAX_STATE_BYTES - free - Buffer.byteLength(serialize(compact)));
     const { db, store } = sqlite(); t.after(() => db.close());
     store.seedForTest(compact, 1, keyIdentity(randomBytes(32)));
-    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+    const b = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
     const budget = () => {
       const document = store.inspect(store.status().revision!).document;
       return Buffer.byteLength(document) + completionReserve(JSON.parse(document), true);
@@ -1562,18 +1562,18 @@ test('a claimed batch can be read in debt and reclaimed legacy claims still fenc
     const before = budget();
     assert.ok(before > MAX_STATE_BYTES);
     if (reclaimed) {
-      await b.status(jarvis, { messageId });
+      await b.status(atlas, { messageId });
       assert.ok(budget() <= before);
       await store.transaction(s => {
         assert.ok(batch.itemIds.every(id => s.messages[id]?.reconciliation === 'batch' && !s.receipts[id]));
         assert.equal(s.receipts[messageId]?.state, 'claimed');
       });
     } else {
-      await b.read(friday, { messageId });
+      await b.read(relay, { messageId });
       assert.ok(budget() <= before);
-      const done = await complete(b, friday, messageId, claimId);
+      const done = await complete(b, relay, messageId, claimId);
       assert.ok(done.ackMessageId);
-      assert.equal((await complete(b, friday, messageId, claimId)).ackMessageId, done.ackMessageId);
+      assert.equal((await complete(b, relay, messageId, claimId)).ackMessageId, done.ackMessageId);
       await store.transaction(s => assert.ok(batch.itemIds.every(id => s.receipts[id]?.batchAckMessageId === done.ackMessageId)));
     }
   }
@@ -1582,8 +1582,8 @@ test('a claimed batch can be read in debt and reclaimed legacy claims still fenc
 test('only a shrinking claim deficit may spend folded legacy space above the claim budget', async t => {
   const f = await readyFixture(), claims = [];
   for (let i = 0; i < 2; i++) {
-    const { messageId } = await f.bridge.sendMessage(jarvis, f.message());
-    claims.push({ messageId, ...(await f.bridge.claim(friday, { messageId })) });
+    const { messageId } = await f.bridge.sendMessage(atlas, f.message());
+    claims.push({ messageId, ...(await f.bridge.claim(relay, { messageId })) });
   }
   const seeded = f.store.snapshot(), folded = structuredClone(seeded);
   for (const [id, entry] of Object.entries(folded.senderOutbox!))
@@ -1593,13 +1593,13 @@ test('only a shrinking claim deficit may spend folded legacy space above the cla
   assert.ok(completionReserve(seeded, true) > 8000);
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
-  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
+  const b = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
   await assert.rejects(store.transaction(s => { s.other = 'unrelated growth'; }), /bridge_store_capacity_reached/);
   const acks = new Set<string>();
   for (const { messageId, claimId } of claims) {
-    const done = await complete(b, friday, messageId, claimId);
+    const done = await complete(b, relay, messageId, claimId);
     assert.ok(done.ackMessageId);
-    assert.equal((await complete(b, friday, messageId, claimId)).ackMessageId, done.ackMessageId);
+    assert.equal((await complete(b, relay, messageId, claimId)).ackMessageId, done.ackMessageId);
     acks.add(done.ackMessageId);
     const document = store.inspect(store.status().revision!).document;
     assert.ok(Buffer.byteLength(document) <= MAX_STATE_BYTES);
@@ -1616,8 +1616,8 @@ test('encoded queue slots survive standalone expiry at capacity, code point ' + 
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) z.advance(60001);
     const subject = character.repeat(197) + String(i).padStart(3, '0');
-    const m = z.message('jarvis', { class: 'digest', subject, expiresAt: new Date(start + 23 * 3600000).toISOString() });
-    await z.bridge.sendMessage(jarvis, m);
+    const m = z.message('atlas', { class: 'digest', subject, expiresAt: new Date(start + 23 * 3600000).toISOString() });
+    await z.bridge.sendMessage(atlas, m);
     ids.push(m.id);
   }
   z.advance(2 * 3600000);
@@ -1625,7 +1625,7 @@ test('encoded queue slots survive standalone expiry at capacity, code point ' + 
   const [messageId] = (await z.bridge.flushSync()).dispatch;
   assert.ok(messageId);
   await z.bridge.markSyncDispatched([messageId]);
-  if (recoveries) await z.bridge.read(friday, { messageId });
+  if (recoveries) await z.bridge.read(relay, { messageId });
   for (let i = 0; i < recoveries; i++) {
     assert.ok((await z.worker.run(z.snap().messages[messageId]!.jobIds.at(-1)!)).transportAccepted);
     z.advance(5 * 60000 * 2 ** i + 1);
@@ -1636,18 +1636,18 @@ test('encoded queue slots survive standalone expiry at capacity, code point ' + 
   const batch = z.snap().messages[messageId]!;
   assert.equal(batch.syncBatch!.recovery?.generation ?? 0, recoveries);
   z.advance(Date.parse(batch.envelope.expiresAt!) - z.clock() + 1);
-  await z.bridge.read(friday, { messageId: ids[0]! });
+  await z.bridge.read(relay, { messageId: ids[0]! });
   const s = z.snap();
-  assert.deepEqual(Object.values(s.syncQueues!.friday!.pending).sort(), [...ids].sort());
+  assert.deepEqual(Object.values(s.syncQueues!.relay!.pending).sort(), [...ids].sort());
   assert.ok(ids.every(id => s.senderOutbox?.[id] && !s.receipts[id]));
   assert.ok(Buffer.byteLength(serialize(s)) + completionReserve(s) <= MAX_STATE_BYTES);
 });
 
 test('legacy space debt rejects new prearms and protects prior claims during other writes', async t => {
   const f = await readyFixture();
-  const a = await f.bridge.sendMessage(jarvis, f.message());
-  const b = await f.bridge.sendMessage(jarvis, f.message());
-  const c = await f.bridge.claim(friday, { messageId: a.messageId });
+  const a = await f.bridge.sendMessage(atlas, f.message());
+  const b = await f.bridge.sendMessage(atlas, f.message());
+  const c = await f.bridge.claim(relay, { messageId: a.messageId });
   const seeded = f.store.snapshot();
   seeded.padding = '';
   const headroom = completionReserve(seeded, true);
@@ -1658,28 +1658,28 @@ test('legacy space debt rejects new prearms and protects prior claims during oth
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
   let published = 0;
-  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy },
+  const bridge = new Bridge({ store, clock: f.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy },
     prepareMessage: async () => { published++; } });
-  await assert.rejects(bridge.sendMessage(jarvis, f.message()), /bridge_store_capacity_reached/);
+  await assert.rejects(bridge.sendMessage(atlas, f.message()), /bridge_store_capacity_reached/);
   assert.equal(published, 0);
   await assert.rejects(store.transaction(s => {
     const j = s.jobs[b.jobIds[0]!]!;
     j.state = 'accepted'; j.acceptedAt = f.clock();
   }), /bridge_store_capacity_reached/);
   assert.equal(store.status().revision, 1);
-  const result = await complete(bridge, friday, a.messageId, c.claimId);
+  const result = await complete(bridge, relay, a.messageId, c.claimId);
   assert.ok(result.ackMessageId);
-  assert.equal((await complete(bridge, friday, a.messageId, c.claimId)).ackMessageId, result.ackMessageId);
+  assert.equal((await complete(bridge, relay, a.messageId, c.claimId)).ackMessageId, result.ackMessageId);
   assert.equal(await store.transaction(s => s.jobs[b.jobIds[0]!]!.state), 'pending');
 });
 
 test('a fallback offer and claim keep room for retention even in legacy storage debt', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const item = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, item);
+  const item = z.message('atlas', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, item);
   const messageId = (await z.flush())!.envelope.id;
-  await z.bridge.read(friday, { messageId });
-  const claim = await z.bridge.claim(friday, { messageId });
+  await z.bridge.read(relay, { messageId });
+  const claim = await z.bridge.claim(relay, { messageId });
   const seeded = z.snap(), batch = seeded.messages[messageId]!.syncBatch!;
   assert.ok(batch.offeredAt && batch.presentedAt);
   // Restore the pre-protection deadlines, as on a fallback-cut carrier.
@@ -1692,21 +1692,21 @@ test('a fallback offer and claim keep room for retention even in legacy storage 
   assert.ok(Buffer.byteLength(serialize(seeded)) + completionReserve(seeded) > MAX_STATE_BYTES);
   const { db, store } = sqlite(); t.after(() => db.close());
   store.seedForTest(seeded, 1, keyIdentity(randomBytes(32)));
-  const bridge = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { jarvis: policy, friday: policy } });
-  await bridge.read(friday, { messageId });
+  const bridge = new Bridge({ store, clock: z.clock, dailyEnabled: true, messagePolicyIds: { atlas: policy, relay: policy } });
+  await bridge.read(relay, { messageId });
   const held = await store.transaction(s => s.messages[messageId]!.syncBatch!.rollbackRetention);
   assert.deepEqual(Object.keys(held!).sort(), [item.id, messageId].sort());
-  const done = await complete(bridge, friday, messageId, claim.claimId);
+  const done = await complete(bridge, relay, messageId, claim.claimId);
   assert.ok(done.ackMessageId);
-  assert.equal((await complete(bridge, friday, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
+  assert.equal((await complete(bridge, relay, messageId, claim.claimId)).ackMessageId, done.ackMessageId);
 });
 
 test('slot counts distinguish live batch item leases from expired reconciliation holds', async t => {
   const z = await durableFixture(); t.after(() => z.db.close());
-  const m = z.message('jarvis', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
-  await z.bridge.sendMessage(jarvis, m);
+  const m = z.message('atlas', { class: 'sync', expiresAt: new Date(start + 6 * 3600000).toISOString() });
+  await z.bridge.sendMessage(atlas, m);
   const batch = await z.flush();
-  await z.bridge.claim(friday, { messageId: batch!.envelope.id });
+  await z.bridge.claim(relay, { messageId: batch!.envelope.id });
   const s = z.snap();
   assert.equal(slotSnapshot(s, 1, z.clock()).counts.claimed, 2);
   assert.equal(slotSnapshot(s, 1, z.clock()).counts.uncertain, 0);
@@ -1718,13 +1718,13 @@ test('a partial overflow cut keeps room through both clock-skew digest expiries'
   for (let i = 0; i < 101; i++) {
     if (i && i % 10 === 0) z.advance(60001);
     const sent = z.clock() + 240000;
-    await z.bridge.sendMessage(jarvis, z.message('jarvis', { class: 'digest', text: 'extended ' + i,
+    await z.bridge.sendMessage(atlas, z.message('atlas', { class: 'digest', text: 'extended ' + i,
       sentAt: new Date(sent).toISOString(), expiresAt: new Date(sent + 24 * 3600000).toISOString() }));
   }
   await z.fill();
   const first = await z.flush();
   assert.equal(first!.syncBatch.itemIds.length, 100);
-  assert.equal(Object.keys(z.snap().syncQueues!.friday!.pending).length, 1);
+  assert.equal(Object.keys(z.snap().syncQueues!.relay!.pending).length, 1);
   await z.fill(); z.advance(12 * 3600000 + 1);
   const next = await z.flush();
   assert.equal(next!.syncBatch.itemIds.length, 100);

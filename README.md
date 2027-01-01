@@ -91,9 +91,7 @@ following the **[setup guide](docs/setup.md)**:
 Delivery also needs the readiness gates, which are all closed by default. Start
 from [`.env.example`](.env.example); every variable is described in the
 [configuration reference](docs/configuration.md). Always set
-`BRIDGE_PUBLIC_ORIGIN` and `BRIDGE_PEERS`: leaving the origin unset selects a
-[compatibility mode](docs/configuration.md#compatibility-mode) meant only for
-the original deployment.
+`BRIDGE_PUBLIC_ORIGIN` and `BRIDGE_PEERS`. Both are required at startup.
 
 ## MCP tools
 
@@ -113,8 +111,8 @@ delivery is enabled, the deployed API also offers
 [task coordination](docs/task-kernel.md) tools (`bridge_task_*`).
 
 **Optional, off by default:** batching of routine updates
-(`bridge_inbox_read`), scheduled recovery, private file transfer
-(`bridge_attachment_*`) and a Cloudflare state backend. See
+(`bridge_inbox_read`), scheduled recovery and private file transfer
+(`bridge_attachment_*`). See
 [optional features](docs/setup.md#optional-features).
 
 ## Security
@@ -163,7 +161,6 @@ never in a public issue or pull request.
 | [Task data](docs/task-kernel.md), [task runtime](docs/task-activation.md) | Task coordination |
 | [Packages and gateways](docs/gateway-integration.md) | Client and contract packages, service authentication |
 | [Embedding](docs/embedding.md) | Run the Bridge inside another server application, pin a Git revision |
-| [Cloudflare backend](docs/cloudflare-migration.md) | Moving state off Postgres |
 | [Identity migration](docs/identity-migration.md) | Changing the owner identity offline |
 
 ## Contributing

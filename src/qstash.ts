@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { jwtVerify } from 'jose';
-import { BridgeError } from './policy.ts';
+import { BridgeError } from './error.ts';
 import type { JWTPayload } from 'jose';
 import type { BridgeState, Millis } from './types.ts';
 

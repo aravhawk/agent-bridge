@@ -51,22 +51,22 @@ test('repo refs: only immutable, bounded, relative references; never URLs, trave
 });
 
 test('repo refs: carried by the ordinary message text with storage unconfigured; no new envelope field', async () => {
-  const principal = (role: string) => Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+  const principal = (role: string) => Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
     VERIFIED_AUTHORIZATION, { value: { policyId: 'c'.repeat(64), expiresAt: Date.now() + 86400000 } }) as VerifiedPrincipal;
   // No attachment capability at all (the default): references still work.
   const store = new MemoryStore();
-  const bridge = new Bridge({ store, dailyEnabled: true, messagePolicyIds: { jarvis: 'c'.repeat(64), friday: 'c'.repeat(64) } });
+  const bridge = new Bridge({ store, dailyEnabled: true, messagePolicyIds: { atlas: 'c'.repeat(64), relay: 'c'.repeat(64) } });
   const events = new NativeEvents({ store, protector: createProtector(randomBytes(32)), policyId: 'c'.repeat(64), enabled: true,
     transport: async (_url, req) => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  await events.subscribe(principal('jarvis'), { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await events.subscribe(principal('atlas'), { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   const now = Date.now(), text = formatRepoReferences({ text: 'See commit.', refs: [ref] });
-  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'friday', to: 'jarvis', kind: 'message', sentAt: new Date(now).toISOString(),
+  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'relay', to: 'atlas', kind: 'message', sentAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(), threadId: randomUUID(), route: 'inbox', text };
-  assert.deepEqual(Object.keys(validateMessage(m, principal('friday'), now).envelope),
+  assert.deepEqual(Object.keys(validateMessage(m, principal('relay'), now).envelope),
     ['protocol', 'id', 'from', 'to', 'kind', 'sentAt', 'expiresAt', 'threadId', 'route', 'text']);
-  await bridge.sendMessage(principal('friday'), m);
-  const read = await bridge.read(principal('jarvis'), { messageId: m.id });
+  await bridge.sendMessage(principal('relay'), m);
+  const read = await bridge.read(principal('atlas'), { messageId: m.id });
   assert.deepEqual(parseRepoReferences(read.envelope.text)[0]!.paths[0], { path: 'src/bridge.mjs', lines: { start: 10, end: 42 } });
-  assert.throws(() => validateMessage({ ...m, repoRefs: [ref] }, principal('friday'), now), /invalid_message/, 'no new wire field');
+  assert.throws(() => validateMessage({ ...m, repoRefs: [ref] }, principal('relay'), now), /invalid_message/, 'no new wire field');
 });

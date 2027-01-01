@@ -3,10 +3,7 @@
 ## Reporting a vulnerability
 
 **Never report a security vulnerability in a public GitHub issue or a public
-pull request.** Report it privately, either way:
-
-- [GitHub private vulnerability reporting](https://github.com/aravhawk/agent-bridge/security/advisories/new)
-- Email [security@aravjain.dev](mailto:security@aravjain.dev)
+pull request.** Use [GitHub private vulnerability reporting](https://github.com/aravhawk/agent-bridge/security/advisories/new).
 
 Include the affected version or commit, a description of the impact and steps
 to reproduce. Never include real tokens, secrets, database URLs or message

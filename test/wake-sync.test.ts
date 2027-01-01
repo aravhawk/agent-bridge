@@ -52,26 +52,26 @@ const start = Date.UTC(2026, 9, 19, 15, 30);
 const noon = Date.UTC(2026, 9, 19, 17);
 const iso = (ms: number) => new Date(ms).toISOString();
 function who(role: string, until = start + 7 * 86400000) {
-  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64) },
+  return Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!), principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64) },
     VERIFIED_AUTHORIZATION, { value: { policyId: policy, expiresAt: until } }) as VerifiedPrincipal;
 }
-const jarvis = who('jarvis'), friday = who('friday');
+const atlas = who('atlas'), relay = who('relay');
 // bridgeOptions: extra Bridge options (e.g. a prepareReceipt spy); wrapStore:
 // wraps the store the bridge (only) uses, for commit-fault injection.
-async function fixture({ legacyCarriers = false, recipients = ['friday'], at = start, wakeSync = true, bridgeOptions = {}, wrapStore }: FixtureOptions = {}) {
+async function fixture({ legacyCarriers = false, recipients = ['relay'], at = start, wakeSync = true, bridgeOptions = {}, wrapStore }: FixtureOptions = {}) {
   let now = at;
   const enabled: { recipients: string[] | null } = { recipients };
   const store = new MemoryStore(), clock = () => now;
   const bridge = new (legacyCarriers ? LegacyCarriers : Bridge)({ store: wrapStore ? wrapStore(store) : store, clock, dailyEnabled: true,
-    messagePolicyIds: { jarvis: policy, friday: policy }, ...(wakeSync ? { wakeSync: () => enabled.recipients } : {}), ...bridgeOptions });
+    messagePolicyIds: { atlas: policy, relay: policy }, ...(wakeSync ? { wakeSync: () => enabled.recipients } : {}), ...bridgeOptions });
   const events = new NativeEvents({ store, protector: createProtector(randomBytes(32)), clock, policyId: policy, enabled: true,
     transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200, body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  await events.subscribe(who('jarvis', now + 7 * 86400000), { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await events.subscribe(who('atlas', now + 7 * 86400000), { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
-  const message = (from = 'jarvis', extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from,
-    to: from === 'jarvis' ? 'friday' : 'jarvis', kind: 'status', sentAt: iso(now), expiresAt: iso(now + HOUR),
+  const message = (from = 'atlas', extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from,
+    to: from === 'atlas' ? 'relay' : 'atlas', kind: 'status', sentAt: iso(now), expiresAt: iso(now + HOUR),
     threadId: randomUUID(), route: 'inbox', text: 'Fixture status data only.', ...extra });
-  const sync = (from = 'jarvis', extra: Record<string, unknown> = {}) => message(from, { class: 'sync', expiresAt: iso(now + 6 * HOUR), ...extra });
+  const sync = (from = 'atlas', extra: Record<string, unknown> = {}) => message(from, { class: 'sync', expiresAt: iso(now + 6 * HOUR), ...extra });
   const principal = (role: string) => who(role, at + 7 * 86400000);
   const send = (m: Draft, as = principal(m.from)) => bridge.sendMessage(as, m);
   const handle = async (as: Principal, id: string, syncBatchIds?: string[]) => {
@@ -83,7 +83,7 @@ async function fixture({ legacyCarriers = false, recipients = ['friday'], at = s
   // claim, (handle), complete naming the batches from this read that this
   // claim may handle: the batch itself on a direct completion, plus attached
   // batches the claim holds.
-  const receive = async (id: string, as = principal('friday')) => {
+  const receive = async (id: string, as = principal('relay')) => {
     const read = await bridge.read(as, { messageId: id });
     const claim = await bridge.claim(as, { messageId: id });
     const syncBatchIds = (read.syncBatches || []).map(b => b.messageId)
@@ -100,9 +100,9 @@ const ids = (batches: (BatchPresentation | null)[]) => batches.map(b => b!.items
 test('flag parsing: unset/empty is off, unknown peers close the whole flag', () => {
   assert.deepEqual(wakeSyncRecipients(undefined), { configured: false, valid: true, recipients: [] });
   assert.deepEqual(wakeSyncRecipients(''), { configured: true, valid: true, recipients: [] });
-  assert.deepEqual(wakeSyncRecipients('friday'), { configured: true, valid: true, recipients: ['friday'] });
-  assert.deepEqual(wakeSyncRecipients(' friday , jarvis,friday '), { configured: true, valid: true, recipients: ['friday', 'jarvis'] });
-  assert.deepEqual(wakeSyncRecipients('friday,bogus'), { configured: true, valid: false, recipients: [] });
+  assert.deepEqual(wakeSyncRecipients('relay'), { configured: true, valid: true, recipients: ['relay'] });
+  assert.deepEqual(wakeSyncRecipients(' relay , atlas,relay '), { configured: true, valid: true, recipients: ['relay', 'atlas'] });
+  assert.deepEqual(wakeSyncRecipients('relay,bogus'), { configured: true, valid: false, recipients: [] });
 });
 
 test('classification: promotion covers the 2h maximum wait plus scheduler slack, inclusive', () => {
@@ -128,7 +128,7 @@ test('workflow safety: handoff requests are always WAKE even when mislabeled SYN
   assert.deepEqual(classify(base, start), { class: 'wake', promoted: 'handoff_requires_wake' });
   assert.deepEqual(classify({ ...base, effectiveAt: iso(start + 5 * HOUR), dueAt: iso(start + 5 * HOUR) }, start),
     { class: 'wake', promoted: 'handoff_requires_wake' });
-  for (const [from, recipient] of [['jarvis', 'friday'], ['friday', 'jarvis']] as [string, string][]) {
+  for (const [from, recipient] of [['atlas', 'relay'], ['relay', 'atlas']] as [string, string][]) {
     const f = await fixture({ recipients: [recipient] });
     const handoff = f.sync(from, { kind: 'handoff_request', subject: 'Workflow handoff',
       text: 'Receiver decision and workflow transition required.', effectiveAt: iso(start + 5 * HOUR), dueAt: iso(start + 5 * HOUR) });
@@ -141,17 +141,17 @@ test('workflow safety: handoff requests are always WAKE even when mislabeled SYN
     assert.equal(jobsFor(f.snapshot(), handoff.id).length, 1);
   }
   const off = await fixture({ wakeSync: false });
-  const legacy = off.sync('jarvis', { kind: 'handoff_request' }), sent = await off.send(legacy);
+  const legacy = off.sync('atlas', { kind: 'handoff_request' }), sent = await off.send(legacy);
   assert.equal(sent.jobIds.length, 1); assert.equal(off.snapshot().syncQueues, undefined);
 });
 
 test('validation: optional class fields are bounded; only sync may outlive one hour (max 12h); ACK-free v1 envelope is unchanged', () => {
-  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(start),
+  const m = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'status', sentAt: iso(start),
     expiresAt: iso(start + HOUR), threadId: randomUUID(), route: 'inbox', text: 'Fixture.' };
-  const plain = validateMessage(m, jarvis, start);
+  const plain = validateMessage(m, atlas, start);
   assert.deepEqual(Object.keys(plain.envelope), ['protocol', 'id', 'from', 'to', 'kind', 'sentAt', 'expiresAt', 'threadId', 'route', 'text']);
   const full = validateMessage({ ...m, class: 'sync', subject: '  Deploy  ', effectiveAt: '2026-10-20T12:00:00-05:00',
-    dueAt: '2026-10-21T00:00:00Z', expiresAt: iso(start + SYNC_MESSAGE_TTL_MS) }, jarvis, start).envelope;
+    dueAt: '2026-10-21T00:00:00Z', expiresAt: iso(start + SYNC_MESSAGE_TTL_MS) }, atlas, start).envelope;
   assert.equal(full.subject, 'Deploy'); assert.equal(full.effectiveAt, '2026-10-20T17:00:00.000Z');
   assert.equal(full.dueAt, '2026-10-21T00:00:00.000Z'); assert.equal(full.class, 'sync');
   for (const [bad, code] of [[{ class: 'later' }, /invalid_message/], [{ subject: '' }, /invalid_message_content/],
@@ -160,7 +160,7 @@ test('validation: optional class fields are bounded; only sync may outlive one h
     [{ class: 'sync', expiresAt: iso(start + SYNC_MESSAGE_TTL_MS + 1) }, /invalid_message_lifetime/],
     [{ class: 'wake', expiresAt: iso(start + HOUR + 1) }, /invalid_message_lifetime/],
     [{ expiresAt: iso(start + HOUR + 1) }, /invalid_message_lifetime/]] as [Record<string, unknown>, RegExp][]) {
-    assert.throws(() => validateMessage({ ...m, ...bad }, jarvis, start), code!, JSON.stringify(bad));
+    assert.throws(() => validateMessage({ ...m, ...bad }, atlas, start), code!, JSON.stringify(bad));
   }
 });
 
@@ -169,30 +169,30 @@ test('SYNC is queued without a wake; promotion delivers immediately without coll
   const queued = f.sync(), sent = await f.send(queued);
   assert.deepEqual(sent, { messageId: queued.id, queued: true, duplicate: false, jobIds: [], class: 'sync', delivery: 'batched' });
   assert.equal(Object.keys(f.snapshot().jobs).length, 0);
-  const due = f.sync('jarvis', { dueAt: iso(start + WAKE_WINDOW_MS) }), promoted = await f.send(due);
+  const due = f.sync('atlas', { dueAt: iso(start + WAKE_WINDOW_MS) }), promoted = await f.send(due);
   assert.equal(promoted.class, 'wake'); assert.equal(promoted.promoted, 'due_before_sync_deadline'); assert.equal(promoted.jobIds.length, 1);
-  assert.equal((await f.bridge.read(friday, { messageId: due.id })).syncBatches, undefined);
+  assert.equal((await f.bridge.read(relay, { messageId: due.id })).syncBatches, undefined);
   assert.equal(f.snapshot().messages[queued.id]!.sync!.state, 'pending');
-  assert.equal((await f.send(f.sync('jarvis', { effectiveAt: iso(start + SYNC_DEADLINE_MS + 1) }))).class, 'sync');
+  assert.equal((await f.send(f.sync('atlas', { effectiveAt: iso(start + SYNC_DEADLINE_MS + 1) }))).class, 'sync');
 });
 
 test('coalescing: pending SYNC dedupes by subject (latest wins); after acknowledgement only the delta follows', async () => {
   const f = await fixture();
-  const v1 = f.sync('jarvis', { subject: 'Deploy status', text: 'v1' }); await f.send(v1);
-  const v2 = f.sync('jarvis', { subject: '  deploy   STATUS ', text: 'v2' }); await f.send(v2);
-  await f.send(f.sync('jarvis', { subject: 'Owner change', text: 'other' }));
-  await f.send(f.sync('jarvis', { text: 'no subject' }));
-  const first = await f.bridge.inboxRead(friday);
+  const v1 = f.sync('atlas', { subject: 'Deploy status', text: 'v1' }); await f.send(v1);
+  const v2 = f.sync('atlas', { subject: '  deploy   STATUS ', text: 'v2' }); await f.send(v2);
+  await f.send(f.sync('atlas', { subject: 'Owner change', text: 'other' }));
+  await f.send(f.sync('atlas', { text: 'no subject' }));
+  const first = await f.bridge.inboxRead(relay);
   assert.equal(first.syncBatches.length, 1);
   assert.deepEqual(first.syncBatches[0]!.items.map(i => i.text), ['v2', 'other', 'no subject']);
-  assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.state, 'superseded');
-  assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.supersededBy, v2.id);
-  await f.handle(friday, first.syncBatches[0]!.messageId, [first.syncBatches[0]!.messageId]);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
-  const v3 = f.sync('jarvis', { subject: 'Deploy status', text: 'v3' }); await f.send(v3);
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[v3.id]]);
+  assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.state, 'superseded');
+  assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.supersededBy, v2.id);
+  await f.handle(relay, first.syncBatches[0]!.messageId, [first.syncBatches[0]!.messageId]);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
+  const v3 = f.sync('atlas', { subject: 'Deploy status', text: 'v3' }); await f.send(v3);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[v3.id]]);
   const jobs = Object.values(f.snapshot().jobs);
-  assert.equal(jobs.filter(j => j.recipient === 'friday').length, 0, 'no item ever produced its own wake');
+  assert.equal(jobs.filter(j => j.recipient === 'relay').length, 0, 'no item ever produced its own wake');
   // The one handled batch got one ACK back to the sender (none per item).
   const acks = Object.values(f.snapshot().messages).filter(m => m.envelope.kind === 'ack');
   assert.deepEqual(acks.map(m => m.envelope.correlationId), [first.syncBatches[0]!.messageId]);
@@ -202,58 +202,58 @@ test('coalescing: pending SYNC dedupes by subject (latest wins); after acknowled
 test('inbox read survives a lost response: unacknowledged batches replay until their receipt is acknowledged', async () => {
   const f = await fixture();
   const a = f.sync(); await f.send(a);
-  const lost = await f.bridge.inboxRead(friday); // response never reaches the receiver
-  const again = await f.bridge.inboxRead(friday);
+  const lost = await f.bridge.inboxRead(relay); // response never reaches the receiver
+  const again = await f.bridge.inboxRead(relay);
   assert.deepEqual(again, lost, 're-read returns the same batch and items');
   assert.equal(batchesIn(f.snapshot()).length, 1, 'no second cut');
   f.advance(1000); // distinct cut times, so the replay order below is creation order
   const b = f.sync(); await f.send(b);
-  const both = await f.bridge.inboxRead(friday);
+  const both = await f.bridge.inboxRead(relay);
   assert.deepEqual(ids(both.syncBatches), [[a.id], [b.id]]);
-  const done = await f.handle(friday, lost.syncBatches[0]!.messageId, [lost.syncBatches[0]!.messageId]);
+  const done = await f.handle(relay, lost.syncBatches[0]!.messageId, [lost.syncBatches[0]!.messageId]);
   assert.equal(f.snapshot().messages[done.ackMessageId!]!.envelope.correlationId, lost.syncBatches[0]!.messageId, 'batch ACK');
   assert.equal(f.snapshot().receipts[a.id]!.state, 'complete');
   assert.equal(f.snapshot().receipts[b.id], undefined, 'only the acknowledged batch is handled');
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[b.id]]);
-  await f.handle(friday, both.syncBatches[1]!.messageId, [both.syncBatches[1]!.messageId]);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[b.id]]);
+  await f.handle(relay, both.syncBatches[1]!.messageId, [both.syncBatches[1]!.messageId]);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
 });
 
 test('concurrent inbox readers neither double-cut nor lose items', async () => {
   const f = await fixture();
   const sent = [];
-  for (let i = 0; i < 5; i++) { const m = f.sync('jarvis', { subject: `s${i}` }); sent.push(m.id); await f.send(m); }
-  const reads = await Promise.all(Array.from({ length: 6 }, () => f.bridge.inboxRead(friday)));
+  for (let i = 0; i < 5; i++) { const m = f.sync('atlas', { subject: `s${i}` }); sent.push(m.id); await f.send(m); }
+  const reads = await Promise.all(Array.from({ length: 6 }, () => f.bridge.inboxRead(relay)));
   for (const r of reads) assert.deepEqual(r, reads[0]);
   assert.equal(batchesIn(f.snapshot()).length, 1);
   assert.deepEqual(ids(reads[0]!.syncBatches).flat().sort(), sent.sort());
-  await Promise.all([f.handle(friday, reads[0]!.syncBatches[0]!.messageId, [reads[0]!.syncBatches[0]!.messageId]).catch(() => null),
-    f.bridge.inboxRead(friday), f.send(f.sync('jarvis', { subject: 'late' }))]);
-  const after = await f.bridge.inboxRead(friday);
+  await Promise.all([f.handle(relay, reads[0]!.syncBatches[0]!.messageId, [reads[0]!.syncBatches[0]!.messageId]).catch(() => null),
+    f.bridge.inboxRead(relay), f.send(f.sync('atlas', { subject: 'late' }))]);
+  const after = await f.bridge.inboxRead(relay);
   assert.equal(after.syncBatches.length, 1); assert.equal(after.syncBatches[0]!.items[0]!.subject, 'late');
 });
 
 test('an unacknowledged batch is reclaimed after its replay lifetime: live items are re-sent flagged late, expired ones end', async () => {
   const f = await fixture();
-  const a = f.sync('jarvis', { text: 'Short-lived status.' }); await f.send(a);  // expires at +6h
-  const d = f.sync('jarvis', { class: 'digest', text: 'Day-long digest.', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
-  const first = (await f.bridge.inboxRead(friday)).syncBatches[0];
+  const a = f.sync('atlas', { text: 'Short-lived status.' }); await f.send(a);  // expires at +6h
+  const d = f.sync('atlas', { class: 'digest', text: 'Day-long digest.', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  const first = (await f.bridge.inboxRead(relay)).syncBatches[0];
   assert.deepEqual(first!.items.map(i => i.messageId).sort(), [a.id, d.id].sort());
   f.advance(SYNC_BATCH_TTL_MS);
-  const next = (await f.bridge.inboxRead(friday)).syncBatches;
+  const next = (await f.bridge.inboxRead(relay)).syncBatches;
   assert.equal(next.length, 1); assert.notEqual(next[0]!.messageId, first!.messageId);
   assert.deepEqual(next[0]!.items.map(i => [i.messageId, i.expired, i.late, !!i.text]), [[d.id, false, true, true]]);
-  const status = await f.bridge.status(jarvis, { messageId: first!.messageId });
+  const status = await f.bridge.status(atlas, { messageId: first!.messageId });
   assert.equal(status.syncBatch!.reclaimed, true); assert.equal(status.syncBatch!.acknowledged, false);
-  assert.equal((await f.bridge.status(jarvis, { messageId: d.id })).sync!.redeliveries, 1);
+  assert.equal((await f.bridge.status(atlas, { messageId: d.id })).sync!.redeliveries, 1);
   // The expired item is not redelivered: terminal, with its live presentation recorded, and nothing fabricated.
-  const expired = await f.bridge.status(jarvis, { messageId: a.id });
+  const expired = await f.bridge.status(atlas, { messageId: a.id });
   assert.deepEqual([expired.sync!.state, expired.sync!.expiredAt, expired.sync!.presentedLive], ['expired', iso(start + SYNC_BATCH_TTL_MS), true]);
   assert.equal(expired.receiptCompleted, false); assert.equal(expired.ackMessageId, null);
-  await rejectsWith(f.bridge.claim(friday, { messageId: a.id }), 'sync_item_expired');
+  await rejectsWith(f.bridge.claim(relay, { messageId: a.id }), 'sync_item_expired');
   // The live item ends the same way at the next reclaim, after its own expiry.
   f.advance(SYNC_BATCH_TTL_MS);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   assert.equal(f.snapshot().messages[d.id]!.sync!.state, 'expired');
   assert.equal(acksIn(f.snapshot()).length, 0);
 });
@@ -283,13 +283,13 @@ test('Chicago even-hour boundaries and day lengths across both 2026 DST transiti
 test('scheduled flush: one webhook at the even hour, late runs still deliver, odd hours and duplicates send nothing', async () => {
   const f = await fixture();
   // Sender authority (token) expires before the flush; queued data still goes.
-  const a = f.sync('jarvis', { subject: 'A' }), b = f.sync('jarvis', { subject: 'B' });
-  await f.send(a, who('jarvis', start + 10 * MINUTE)); await f.send(b);
+  const a = f.sync('atlas', { subject: 'A' }), b = f.sync('atlas', { subject: 'B' });
+  await f.send(a, who('atlas', start + 10 * MINUTE)); await f.send(b);
   f.set(Date.UTC(2026, 9, 19, 16, 0, 5)); // 11:00 CDT
   assert.deepEqual(await f.bridge.flushSync(), { boundary: Date.UTC(2026, 9, 19, 15), results: [], dispatch: [] });
   f.set(noon + 40 * MINUTE); // 12:40 CDT: the 12:00 run arrives 40 minutes late
   const flushed = await f.bridge.flushSync();
-  assert.deepEqual(flushed.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 2 }]);
+  assert.deepEqual(flushed.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 2 }]);
   const batchId = flushed.dispatch[0], s = f.snapshot();
   assert.equal(Object.keys(s.jobs).length, 1, 'exactly one webhook for the whole batch');
   assert.deepEqual(JSON.parse(jobsFor(s, batchId!)[0]!.body), { event: EVENT_NAME, data: { messageId: batchId } });
@@ -306,41 +306,41 @@ test('a skipped even-hour run is caught up by the next hourly run instead of wai
   const a = f.sync(); await f.send(a);
   // The 12:00 CDT run never happens; 13:00 CDT delivers.
   f.set(Date.UTC(2026, 9, 19, 18, 0, 5));
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
   // Items that were queued but whose run was skipped long enough to expire are delivered, flagged late.
   const g = await fixture();
-  const late = g.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }); await g.send(late);
+  const late = g.sync('atlas', { expiresAt: iso(start + 3 * HOUR) }); await g.send(late);
   g.set(start + 4 * HOUR); // runs at 12:00 and 13:00 CDT both missed; item already expired
   const out = await g.bridge.flushSync();
   assert.equal(out.results[0]!.outcome, 'flushed');
-  const view = (await g.bridge.read(friday, { messageId: out.dispatch[0] })).syncBatches![0]!.items[0];
+  const view = (await g.bridge.read(relay, { messageId: out.dispatch[0] })).syncBatches![0]!.items[0];
   assert.deepEqual([view!.messageId, view!.expired, view!.late], [late.id, true, true]);
 });
 
 test('scheduled batches are only handled once their full items were presented by a read', async () => {
   const f = await fixture();
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
   f.set(noon + 5000);
   const batchId = (await f.bridge.flushSync()).dispatch[0];
-  const claim = await f.bridge.claim(friday, { messageId: batchId });
-  await assert.rejects(f.bridge.complete(friday, { messageId: batchId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }),
+  const claim = await f.bridge.claim(relay, { messageId: batchId });
+  await assert.rejects(f.bridge.complete(relay, { messageId: batchId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }),
     /sync_batch_not_presented/);
   assert.equal(f.snapshot().receipts[a.id], undefined);
-  const read = await f.bridge.read(friday, { messageId: batchId });
-  assert.equal(read.envelope.kind, 'status'); assert.equal(read.envelope.from, 'jarvis');
+  const read = await f.bridge.read(relay, { messageId: batchId });
+  assert.equal(read.envelope.kind, 'status'); assert.equal(read.envelope.from, 'atlas');
   assert.match(read.envelope.text!, new RegExp(a.id));
   assert.deepEqual(read.syncBatches![0]!.items.map(i => [i.messageId, i.text]), [[a.id, a.text]]);
-  const done = await f.bridge.complete(friday, { messageId: batchId, claimId: claim.claimId, hostedEventId: 'evt_1', hostedTurnId: null });
+  const done = await f.bridge.complete(relay, { messageId: batchId, claimId: claim.claimId, hostedEventId: 'evt_1', hostedTurnId: null });
   assert.equal('ackSuppressed' in done, false);
   const ack = f.snapshot().messages[done.ackMessageId!]!.envelope;
-  assert.deepEqual([ack.kind, ack.from, ack.to, ack.correlationId, ack.threadId], ['ack', 'friday', 'jarvis', batchId, batchId]);
-  const item = await f.bridge.status(jarvis, { messageId: a.id });
+  assert.deepEqual([ack.kind, ack.from, ack.to, ack.correlationId, ack.threadId], ['ack', 'relay', 'atlas', batchId, batchId]);
+  const item = await f.bridge.status(atlas, { messageId: a.id });
   assert.equal(item.receiptCompleted, true); assert.equal(item.sync!.via, 'flush'); assert.equal(item.sync!.batchMessageId, batchId);
   assert.equal(item.ackMessageId, null, 'no ACK per item'); assert.equal(item.batchAckMessageId, done.ackMessageId, 'covered by the batch ACK');
   assert.equal(f.snapshot().receipts[a.id]!.viaBatch, batchId);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   assert.deepEqual(Object.values(f.snapshot().jobs).map(j => [j.messageId, j.recipient]).sort(),
-    [[batchId, 'friday'], [done.ackMessageId, 'jarvis']].sort(), 'the batch wake plus one batch ACK');
+    [[batchId, 'relay'], [done.ackMessageId, 'atlas']].sort(), 'the batch wake plus one batch ACK');
 });
 
 // Hourly runs on time across a whole Chicago day, an item every 30 minutes:
@@ -354,7 +354,7 @@ for (const [name, y, m, d, flushes] of [['spring forward', 2026, 2, 8, 12], ['no
     const f = await fixture({ at: midnight + 10 * MINUTE });
     let count = 0;
     for (let t = midnight + 10 * MINUTE; t < end; t += 30 * MINUTE) {
-      f.set(t); await f.send(f.sync('jarvis', { text: iso(t) }));
+      f.set(t); await f.send(f.sync('atlas', { text: iso(t) }));
       const run = Math.ceil(t / HOUR) * HOUR;
       if (t + 30 * MINUTE > run) {
         f.set(run + 5000);
@@ -383,12 +383,12 @@ test('malformed recipient rollout fails closed and preserves queued SYNC data', 
   const sent = await f.send(urgent);
   assert.equal(sent.jobIds.length, 1, 'ordinary direct traffic keeps the v1 route');
   assert.equal('delivery' in sent, false);
-  const done = await f.handle(friday, urgent.id);
+  const done = await f.handle(relay, urgent.id);
   assert.ok(done.ackMessageId, 'ordinary terminal ACK remains available');
 });
 
 test('flush rechecks an invalidated rollout after the storage-lock wait before mutating queued SYNC', async () => {
-  let config = { valid: true, recipients: ['friday'] }, hold = false;
+  let config = { valid: true, recipients: ['relay'] }, hold = false;
   let entered!: () => void, release!: () => void;
   const enteredLockWait = new Promise<void>(resolve => { entered = resolve; });
   const lockReleased = new Promise<void>(resolve => { release = resolve; });
@@ -412,7 +412,7 @@ test('flush rechecks an invalidated rollout after the storage-lock wait before m
 });
 
 test('flush applies valid recipient removal observed after the storage-lock wait', async () => {
-  let config = { valid: true, recipients: ['friday'] }, hold = false;
+  let config = { valid: true, recipients: ['relay'] }, hold = false;
   let entered!: () => void, release!: () => void;
   const enteredLockWait = new Promise<void>(resolve => { entered = resolve; });
   const lockReleased = new Promise<void>(resolve => { release = resolve; });
@@ -431,7 +431,7 @@ test('flush applies valid recipient removal observed after the storage-lock wait
   config = { valid: true, recipients: [] };
   release!();
   const out = await flushing;
-  assert.deepEqual(out.results, [{ recipient: 'friday', outcome: 'native', items: 1 }]);
+  assert.deepEqual(out.results, [{ recipient: 'relay', outcome: 'native', items: 1 }]);
   assert.deepEqual(out.dispatch, [queued.id], 'the locked mutation uses rollback routing, not the stale enabled setting');
   assert.equal(f.snapshot().messages[queued.id]!.sync!.via, 'native');
 });
@@ -450,7 +450,7 @@ for (const [name, queuedAt, runs] of [
     for (const [at, reason] of runs) {
       f.set(at + 5000);
       const results = (await f.bridge.flushSync()).results;
-      assert.deepEqual(results, reason ? [{ recipient: 'friday', outcome: 'flushed', reason, items: 1 }] : [], iso(at));
+      assert.deepEqual(results, reason ? [{ recipient: 'relay', outcome: 'flushed', reason, items: 1 }] : [], iso(at));
       if (reason) assert.ok(at + 5000 - queuedAt <= WAKE_WINDOW_MS);
     }
   });
@@ -459,44 +459,44 @@ for (const [name, queuedAt, runs] of [
 test('daily cap: capped items wait (held, not dropped) and the next Chicago day resets the count', async () => {
   const f = await fixture();
   await f.send(f.sync());
-  await f.store.transaction(s => { Object.assign(s.syncQueues!.friday!, { flushDay: '2026-10-19', flushCount: SYNC_DAILY_FLUSH_CAP }); });
+  await f.store.transaction(s => { Object.assign(s.syncQueues!.relay!, { flushDay: '2026-10-19', flushCount: SYNC_DAILY_FLUSH_CAP }); });
   f.set(noon + 5000);
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'daily_cap' }]);
-  assert.equal(Object.keys(f.snapshot().syncQueues!.friday!.pending).length, 1);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'daily_cap' }]);
+  assert.equal(Object.keys(f.snapshot().syncQueues!.relay!.pending).length, 1);
   f.set(Date.UTC(2026, 9, 20, 5, 0, 5)); // 00:00 CDT next day
   assert.equal((await f.bridge.flushSync()).results[0]!.outcome, 'flushed');
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
 });
 
 test('undeliverable SYNC data is held past content retention instead of being purged', async () => {
-  const f = await fixture({ recipients: ['jarvis'] });
-  const m = f.sync('friday'); await f.send(m);
+  const f = await fixture({ recipients: ['atlas'] });
+  const m = f.sync('relay'); await f.send(m);
   await f.store.transaction(s => { for (const sub of Object.values(s.subscriptions)) sub.expiresAt = start + 1; });
   f.set(noon + 5000);
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'jarvis', outcome: 'no_destination' }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'atlas', outcome: 'no_destination' }]);
   f.advance(CONTENT_RETENTION_MS + HOUR);
   await f.bridge.flushSync();
   assert.ok(f.snapshot().messages[m.id], 'still held');
-  assert.equal((await f.bridge.status(friday, { messageId: m.id })).sync!.state, 'pending');
+  assert.equal((await f.bridge.status(relay, { messageId: m.id })).sync!.state, 'pending');
 });
 
 test('piggyback on WAKE: completing the read WAKE with its batch IDs acknowledges exactly those batches', async () => {
   const f = await fixture({ legacyCarriers: true });
-  const a = f.sync('jarvis', { subject: 'A' }), stale = f.sync('jarvis', { subject: 'Budget' });
+  const a = f.sync('atlas', { subject: 'A' }), stale = f.sync('atlas', { subject: 'Budget' });
   await f.send(a); await f.send(stale);
-  const wake = f.message('jarvis', { subject: 'budget', text: 'Budget decision needed now.' });
+  const wake = f.message('atlas', { subject: 'budget', text: 'Budget decision needed now.' });
   const sent = await f.send(wake);
   assert.equal(sent.delivery, 'immediate'); assert.equal(f.snapshot().messages[sent.messageId]!.syncBatchIds!.length, 1);
   assert.equal(Object.keys(f.snapshot().jobs).length, 1, 'only the WAKE webhook');
-  assert.equal((await f.bridge.status(jarvis, { messageId: stale.id })).sync!.supersededBy, wake.id);
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  assert.equal((await f.bridge.status(atlas, { messageId: stale.id })).sync!.supersededBy, wake.id);
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   assert.deepEqual(ids(read.syncBatches!), [[a.id]]);
-  assert.deepEqual((await f.bridge.read(friday, { messageId: wake.id })).syncBatches, read.syncBatches, 're-read is stable');
-  const done = await f.handle(friday, wake.id, read.syncBatches!.map(b => b.messageId));
+  assert.deepEqual((await f.bridge.read(relay, { messageId: wake.id })).syncBatches, read.syncBatches, 're-read is stable');
+  const done = await f.handle(relay, wake.id, read.syncBatches!.map(b => b.messageId));
   assert.deepEqual(done.syncBatchesAcked, [read.syncBatches![0]!.messageId]);
   assert.equal(f.snapshot().receipts[a.id]!.state, 'complete');
   assert.equal(f.snapshot().receipts[read.syncBatches![0]!.messageId]!.viaMessage, wake.id);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   f.set(noon + 5000);
   assert.deepEqual((await f.bridge.flushSync()).results, [], 'nothing is flushed again');
 });
@@ -507,50 +507,50 @@ test('completing a WAKE acknowledges no batch it does not name, and rejects name
   const wake = f.message(); await f.send(wake);
   const attached = f.snapshot().messages[wake.id]!.syncBatchIds![0];
   // Never read: the attached batch was never presented, so naming it is refused and nothing changes.
-  const claim = await f.bridge.claim(friday, { messageId: wake.id });
+  const claim = await f.bridge.claim(relay, { messageId: wake.id });
   for (const syncBatchIds of [[attached], [randomUUID()]]) {
-    await assert.rejects(f.bridge.complete(friday, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null,
+    await assert.rejects(f.bridge.complete(relay, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null,
       hostedTurnId: null, syncBatchIds }), /sync_batch_not_presented/);
   }
-  await assert.rejects(f.bridge.complete(friday, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null,
+  await assert.rejects(f.bridge.complete(relay, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: 'all' }), /invalid_params/);
   assert.equal(f.snapshot().receipts[wake.id]!.state, 'claimed');
   // Completing without naming batches (an unchanged receiver) acknowledges none.
-  const done = await f.bridge.complete(friday, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+  const done = await f.bridge.complete(relay, { messageId: wake.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   assert.equal(done.syncBatchesAcked, undefined);
   assert.equal(f.snapshot().receipts[a.id], undefined);
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[a.id]]);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[a.id]]);
 });
 
 test('race: a batch shown to reader B during reader A\'s claim is not acknowledged by A\'s completion', async () => {
   const f = await fixture({ legacyCarriers: true });
-  const p = f.sync('jarvis', { subject: 'P' }); await f.send(p);
+  const p = f.sync('atlas', { subject: 'P' }); await f.send(p);
   const wake = f.message(); await f.send(wake); // P rides the WAKE
   // Reader A reads W, then claims it (the fence) and starts handling.
-  const readA = await f.bridge.read(friday, { messageId: wake.id });
+  const readA = await f.bridge.read(relay, { messageId: wake.id });
   assert.deepEqual(ids(readA.syncBatches!), [[p.id]]);
-  const claimA = await f.bridge.claim(friday, { messageId: wake.id });
+  const claimA = await f.bridge.claim(relay, { messageId: wake.id });
   // New SYNC data X arrives; reader B reads W during A's claim and is shown X, then loses the response.
-  const x = f.sync('jarvis', { subject: 'X' }); await f.send(x);
-  const readB = await f.bridge.read(friday, { messageId: wake.id });
+  const x = f.sync('atlas', { subject: 'X' }); await f.send(x);
+  const readB = await f.bridge.read(relay, { messageId: wake.id });
   assert.deepEqual(ids(readB.syncBatches!), [[x.id]]);
   const batchX = readB.syncBatches![0]!.messageId;
   // A completes with exactly what A saw.
-  const doneA = await f.bridge.complete(friday, { messageId: wake.id, claimId: claimA.claimId, hostedEventId: null,
+  const doneA = await f.bridge.complete(relay, { messageId: wake.id, claimId: claimA.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: readA.syncBatches!.map(b => b.messageId) });
   assert.deepEqual(doneA.syncBatchesAcked, [readA.syncBatches![0]!.messageId]);
   assert.equal(f.snapshot().receipts[p.id]!.state, 'complete');
   assert.equal(f.snapshot().receipts[x.id], undefined, 'X was never handled by A');
   assert.equal(f.snapshot().receipts[batchX], undefined);
-  assert.equal((await f.bridge.status(jarvis, { messageId: batchX })).syncBatch!.acknowledged, false);
+  assert.equal((await f.bridge.status(atlas, { messageId: batchX })).syncBatch!.acknowledged, false);
   // X stays deliverable and is acknowledged by its own claim.
-  const replay = await f.bridge.inboxRead(friday);
+  const replay = await f.bridge.inboxRead(relay);
   assert.deepEqual(replay.syncBatches.map(b => b!.messageId), [batchX]);
-  const doneX = await f.handle(friday, batchX, [batchX]);
+  const doneX = await f.handle(relay, batchX, [batchX]);
   assert.deepEqual(doneX.syncBatchesAcked, [batchX]);
   assert.equal(doneX.completed, true);
   assert.equal(f.snapshot().receipts[x.id]!.state, 'complete');
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
 });
 
 test('direct batch: read B, claim B, complete B with syncBatchIds [B] acknowledges B exactly once', async () => {
@@ -559,11 +559,11 @@ test('direct batch: read B, claim B, complete B with syncBatchIds [B] acknowledg
   f.set(noon + 5000);
   const batchId = (await f.bridge.flushSync()).dispatch[0];
   await f.bridge.markSyncDispatched([batchId!]);
-  const read = await f.bridge.read(friday, { messageId: batchId });
+  const read = await f.bridge.read(relay, { messageId: batchId });
   assert.deepEqual(read.syncBatches!.map(b => b.messageId), [batchId], 'a direct read returns the batch itself');
-  const claim = await f.bridge.claim(friday, { messageId: batchId });
+  const claim = await f.bridge.claim(relay, { messageId: batchId });
   assert.equal(claim.syncBatchIds, undefined, 'nothing attached to hold');
-  const complete = () => f.bridge.complete(friday, { messageId: batchId, claimId: claim.claimId, hostedEventId: null,
+  const complete = () => f.bridge.complete(relay, { messageId: batchId, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: read.syncBatches!.map(b => b.messageId) });
   const done = await complete();
   assert.deepEqual(done.syncBatchesAcked, [batchId]);
@@ -573,7 +573,7 @@ test('direct batch: read B, claim B, complete B with syncBatchIds [B] acknowledg
   assert.equal(again.duplicate, true); assert.equal(again.syncBatchesAcked, undefined);
   assert.equal(f.snapshot().messages[batchId!]!.syncBatch!.ackedAt, ackedAt);
   assert.deepEqual(f.snapshot().receipts[a.id], receipt, 'acknowledged once');
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   // The documented helper flow gives the same result for a fresh batch.
   await f.send(f.sync());
   f.set(noon + 2 * HOUR + 5000);
@@ -586,13 +586,13 @@ test('direct batch: read B, claim B, complete B with syncBatchIds [B] acknowledg
 // gets B from bridge_inbox_read. B has one claim record shared by both paths.
 async function heldBatchFixture() {
   const f = await fixture({ legacyCarriers: true });
-  const a = f.sync('jarvis', { subject: 'A' }), x = f.sync('jarvis', { subject: 'X' });
+  const a = f.sync('atlas', { subject: 'A' }), x = f.sync('atlas', { subject: 'X' });
   await f.send(a); await f.send(x);
   const wake = f.message(); await f.send(wake);
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   const batch = read.syncBatches![0]!.messageId;
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches.map(b => b!.messageId), [batch]);
-  const complete = (id: string, claimId: string | undefined, syncBatchIds?: string[]) => f.bridge.complete(friday, { messageId: id, claimId, hostedEventId: null,
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches.map(b => b!.messageId), [batch]);
+  const complete = (id: string, claimId: string | undefined, syncBatchIds?: string[]) => f.bridge.complete(relay, { messageId: id, claimId, hostedEventId: null,
     hostedTurnId: null, ...(syncBatchIds ? { syncBatchIds } : {}) });
   return { f, a, x, wake, batch, complete };
 }
@@ -601,17 +601,17 @@ test('shared batch fence (a): handling B via its WAKE and handling B directly ar
   // W first: W's claim holds B, so the direct claim of B is refused.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     assert.deepEqual([claimW.syncBatchIds, claimW.syncBatchesHeldElsewhere], [[batch], []]);
-    await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_busy/);
+    await assert.rejects(f.bridge.claim(relay, { messageId: batch }), /receipt_busy/);
     assert.deepEqual((await complete(wake.id, claimW.claimId, [batch])).syncBatchesAcked, [batch]);
-    assert.equal((await f.bridge.claim(friday, { messageId: batch })).duplicate, true, 'already handled via W');
+    assert.equal((await f.bridge.claim(relay, { messageId: batch })).duplicate, true, 'already handled via W');
   }
   // B first: the direct claim holds B, so W's claim excludes it and W cannot acknowledge it.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
-    const claimB = await f.bridge.claim(friday, { messageId: batch });
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimB = await f.bridge.claim(relay, { messageId: batch });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     assert.deepEqual([claimW.syncBatchIds, claimW.syncBatchesHeldElsewhere], [[], [batch]]);
     await assert.rejects(complete(wake.id, claimW.claimId, [batch]), /sync_batch_not_held/);
     assert.equal(f.snapshot().receipts[wake.id]!.state, 'claimed', 'the rejected completion changed nothing');
@@ -620,7 +620,7 @@ test('shared batch fence (a): handling B via its WAKE and handling B directly ar
   // Simultaneous: exactly one path gets handling permission for B.
   for (let round = 0; round < 4; round++) {
     const { f, wake, batch } = await heldBatchFixture();
-    const order = [() => f.bridge.claim(friday, { messageId: wake.id }), () => f.bridge.claim(friday, { messageId: batch })];
+    const order = [() => f.bridge.claim(relay, { messageId: wake.id }), () => f.bridge.claim(relay, { messageId: batch })];
     if (round % 2) order.reverse();
     const settled = await Promise.allSettled(order.map(run => run()));
     const [viaW, direct] = round % 2 ? [settled[1], settled[0]] : settled;
@@ -634,7 +634,7 @@ test('shared batch fence (a): handling B via its WAKE and handling B directly ar
 
 test('shared batch fence (b): two simultaneous direct claims of a batch cannot both succeed', async () => {
   const { f, batch } = await heldBatchFixture();
-  const settled = await Promise.allSettled(Array.from({ length: 5 }, () => f.bridge.claim(friday, { messageId: batch })));
+  const settled = await Promise.allSettled(Array.from({ length: 5 }, () => f.bridge.claim(relay, { messageId: batch })));
   assert.equal(settled.filter(r => r.status === 'fulfilled').length, 1);
   for (const r of settled.filter(r => r.status === 'rejected')) assert.equal(r.reason.code, 'receipt_busy');
 });
@@ -643,9 +643,9 @@ test('shared batch fence (c): a completion never overwrites a receipt owned by a
   // W's completion against B held directly: B's receipt stays the direct claim's.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
-    const claimB = await f.bridge.claim(friday, { messageId: batch });
+    const claimB = await f.bridge.claim(relay, { messageId: batch });
     const heldB = f.snapshot().receipts[batch];
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     await assert.rejects(complete(wake.id, claimW.claimId, [batch]), /sync_batch_not_held/);
     await complete(wake.id, claimW.claimId);
     assert.deepEqual(f.snapshot().receipts[batch], heldB);
@@ -660,9 +660,9 @@ test('shared batch fence (c): a completion never overwrites a receipt owned by a
   // item claim left by older code keeps its receipt; W cannot take the batch.
   {
     const { f, a, x, wake, batch, complete } = await heldBatchFixture();
-    await assert.rejects(f.bridge.claim(friday, { messageId: x.id }), /sync_item_in_batch/);
+    await assert.rejects(f.bridge.claim(relay, { messageId: x.id }), /sync_item_in_batch/);
     const itemClaim = await legacyItemClaim(f, x.id, start + 60000);
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     assert.deepEqual(claimW.syncBatchesHeldElsewhere, [batch]);
     await assert.rejects(complete(wake.id, claimW.claimId, [batch]), /sync_batch_not_held/);
     assert.deepEqual(f.snapshot().receipts[x.id], itemClaim);
@@ -671,17 +671,17 @@ test('shared batch fence (c): a completion never overwrites a receipt owned by a
   // Releasing the attachment lease does not prove that no work ran.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     await complete(wake.id, claimW.claimId);
     assert.equal(f.snapshot().receipts[batch], undefined);
-    await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
+    await assert.rejects(f.bridge.claim(relay, { messageId: batch }), /receipt_reconciliation_required/);
   }
   // An expired W claim stops holding B; W then cannot complete or acknowledge anything.
   {
     const { f, wake, batch, complete } = await heldBatchFixture();
-    const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+    const claimW = await f.bridge.claim(relay, { messageId: wake.id });
     f.advance(60000);
-    await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
+    await assert.rejects(f.bridge.claim(relay, { messageId: batch }), /receipt_reconciliation_required/);
     await assert.rejects(complete(wake.id, claimW.claimId, [batch]), /stale_receipt_claim/);
     assert.equal(f.snapshot().receipts[batch]!.claimId, claimW.claimId);
   }
@@ -691,15 +691,15 @@ test('legacy state: bridge_read drained pending SYNC into a batch attached to an
   const f = await fixture({ legacyCarriers: true });
   const wake = f.message(); await f.send(wake);
   const a = f.sync(); await f.send(a);
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   assert.deepEqual(read.syncBatches!.map(b => [b.reason, b.items.map(i => i.messageId)]), [['read', [a.id]]]);
-  assert.deepEqual(await f.bridge.read(friday, { messageId: wake.id }), read);
-  await f.handle(friday, wake.id, read.syncBatches!.map(b => b.messageId));
+  assert.deepEqual(await f.bridge.read(relay, { messageId: wake.id }), read);
+  await f.handle(relay, wake.id, read.syncBatches!.map(b => b.messageId));
   const b = f.sync(); await f.send(b);
-  const later = await f.bridge.read(friday, { messageId: wake.id });
+  const later = await f.bridge.read(relay, { messageId: wake.id });
   assert.deepEqual(ids(later.syncBatches!), [[a.id]], 'a completed message collects nothing new');
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[b.id]]);
-  await assert.rejects(f.bridge.inboxRead(jarvis), /wake_sync_not_enabled/);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[b.id]]);
+  await assert.rejects(f.bridge.inboxRead(atlas), /wake_sync_not_enabled/);
 });
 
 test('bridge_read cannot strand pending SYNC on a carrier whose authorization has expired', async () => {
@@ -708,14 +708,14 @@ test('bridge_read cannot strand pending SYNC on a carrier whose authorization ha
   const pending = f.sync(); await f.send(pending);
   f.set(noon + 5000); // The WAKE authorization has expired; the SYNC item remains live and due.
 
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   assert.equal(read.expired, true);
   assert.equal('syncBatches' in read, false, 'an inactive carrier cannot collect pending data');
   assert.equal(batchesIn(f.snapshot()).length, 0, 'read does not create a presented-but-unclaimable batch');
-  await assert.rejects(f.bridge.claim(friday, { messageId: wake.id }), /message_authorization_inactive/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: wake.id }), /message_authorization_inactive/);
 
   const flushed = await f.bridge.flushSync();
-  assert.deepEqual(flushed.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
+  assert.deepEqual(flushed.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
   assert.equal(flushed.dispatch.length, 1);
   const batch = f.snapshot().messages[flushed.dispatch[0]!];
   assert.deepEqual(batch!.syncBatch!.itemIds, [pending.id], 'the still-pending item remains available to scheduled recovery');
@@ -730,16 +730,16 @@ test('bridge_read cannot present and strand an attached batch on an expired carr
   assert.equal(f.snapshot().messages[batchId]!.syncBatch!.presentedAt, undefined);
   f.set(noon + 5000);
 
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   assert.equal(read.expired, true);
   assert.equal('syncBatches' in read, false, 'an inactive carrier cannot present its attached batch');
   assert.equal(f.snapshot().messages[batchId]!.syncBatch!.presentedAt, undefined);
-  await assert.rejects(f.bridge.claim(friday, { messageId: wake.id }), /message_authorization_inactive/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: wake.id }), /message_authorization_inactive/);
 
   const flushed = await f.bridge.flushSync();
   assert.deepEqual(flushed.dispatch, [batchId], 'the unpresented batch is recovered by the scheduled flush');
   assert.deepEqual(flushed.results,
-    [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 0, rehomedBatches: 1 }]);
+    [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 0, rehomedBatches: 1 }]);
 });
 
 test('bridge_read cannot present an attached batch while its carrier policy is withdrawn', async () => {
@@ -747,61 +747,61 @@ test('bridge_read cannot present an attached batch while its carrier policy is w
   const pending = f.sync(); await f.send(pending);
   const wake = f.message(); await f.send(wake);
   const batchId = f.snapshot().messages[wake.id]!.syncBatchIds![0];
-  (f.bridge.messagePolicyIds as Record<string, string>).jarvis = 'd'.repeat(64);
+  (f.bridge.messagePolicyIds as Record<string, string>).atlas = 'd'.repeat(64);
 
-  const read = await f.bridge.read(friday, { messageId: wake.id });
+  const read = await f.bridge.read(relay, { messageId: wake.id });
   assert.equal('syncBatches' in read, false);
   assert.equal(f.snapshot().messages[batchId!]!.syncBatch!.presentedAt, undefined);
-  await assert.rejects(f.bridge.claim(friday, { messageId: wake.id }), /message_authorization_inactive/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: wake.id }), /message_authorization_inactive/);
 
-  (f.bridge.messagePolicyIds as Record<string, string>).jarvis = policy;
+  (f.bridge.messagePolicyIds as Record<string, string>).atlas = policy;
   f.set(noon + 5000);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [batchId],
     'restoring the policy leaves the unpresented batch recoverable');
 });
 
 test('ACKs are not suppressed: an enabled recipient\'s direct messages get an immediate correlated ACK at completion', async () => {
-  const f = await fixture({ recipients: ['friday'] });
-  const fromFriday = f.message('friday'); await f.send(fromFriday);
+  const f = await fixture({ recipients: ['relay'] });
+  const fromRelay = f.message('relay'); await f.send(fromRelay);
   const before = f.snapshot();
   assert.equal(Object.values(before.messages).some(m => m.envelope.kind === 'ack'), false, 'no ACK at send or enqueue time');
-  const done = await f.handle(jarvis, fromFriday.id);
+  const done = await f.handle(atlas, fromRelay.id);
   assert.equal('ackSuppressed' in done, false);
   const ack = f.snapshot().messages[done.ackMessageId!];
-  assert.deepEqual([ack!.envelope.kind, ack!.envelope.to, ack!.envelope.correlationId], ['ack', 'friday', fromFriday.id]);
+  assert.deepEqual([ack!.envelope.kind, ack!.envelope.to, ack!.envelope.correlationId], ['ack', 'relay', fromRelay.id]);
   assert.deepEqual(done.jobIds, ack!.jobIds); assert.equal(ack!.jobIds.length, 1, 'delivered at once, never batched');
-  assert.equal(f.snapshot().syncQueues?.friday, undefined, 'an ACK is never queued as SYNC');
-  const status = await f.bridge.status(friday, { messageId: fromFriday.id });
+  assert.equal(f.snapshot().syncQueues?.relay, undefined, 'an ACK is never queued as SYNC');
+  const status = await f.bridge.status(relay, { messageId: fromRelay.id });
   assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, done.ackMessageId);
   // Completing the ACK itself (it is terminal) creates nothing.
-  const terminal = await f.handle(friday, done.ackMessageId!);
+  const terminal = await f.handle(relay, done.ackMessageId!);
   assert.equal(terminal.ackMessageId, null); assert.deepEqual(terminal.jobIds, []);
-  const fromJarvis = f.message('jarvis'); await f.send(fromJarvis);
-  assert.ok((await f.handle(friday, fromJarvis.id)).ackMessageId);
+  const fromAtlas = f.message('atlas'); await f.send(fromAtlas);
+  assert.ok((await f.handle(relay, fromAtlas.id)).ackMessageId);
 });
 
 test('both recipients enabled: the v1 return-path rule applies again to direct messages in both directions', async () => {
-  const f = await fixture({ recipients: ['friday', 'jarvis'] });
-  const ok = f.message('jarvis'); await f.send(ok);
+  const f = await fixture({ recipients: ['relay', 'atlas'] });
+  const ok = f.message('atlas'); await f.send(ok);
   await f.store.transaction(s => { for (const sub of Object.values(s.subscriptions)) sub.expiresAt = start - 1; });
-  await assert.rejects(f.send(f.message('jarvis')), /return_subscription_required/, 'an ACK will be sent, so its path is required');
-  await assert.rejects(f.bridge.claim(friday, { messageId: ok.id }), /return_subscription_required/);
-  await assert.rejects(f.send(f.sync('friday')), /recipient_subscription_required/);
+  await assert.rejects(f.send(f.message('atlas')), /return_subscription_required/, 'an ACK will be sent, so its path is required');
+  await assert.rejects(f.bridge.claim(relay, { messageId: ok.id }), /return_subscription_required/);
+  await assert.rejects(f.send(f.sync('relay')), /recipient_subscription_required/);
 });
 
 test('flag unset = v1: every wake carries the native message ID, ACKs are created, no sync state exists', async () => {
   for (const options of [{ wakeSync: false }, { recipients: [] }]) {
     const f = await fixture(options);
-    const plain = f.message(), classed = f.sync('jarvis', { subject: 'S', dueAt: iso(start + 86400000) });
+    const plain = f.message(), classed = f.sync('atlas', { subject: 'S', dueAt: iso(start + 86400000) });
     assert.deepEqual(await f.send(plain), { messageId: plain.id, queued: true, duplicate: false, jobIds: jobsFor(f.snapshot(), plain.id).map(j => j.id) });
     assert.equal((await f.send(classed)).jobIds.length, 1);
-    const read = await f.bridge.read(friday, { messageId: plain.id });
+    const read = await f.bridge.read(relay, { messageId: plain.id });
     assert.equal('syncBatches' in read, false);
-    assert.ok((await f.handle(friday, plain.id)).ackMessageId);
+    assert.ok((await f.handle(relay, plain.id)).ackMessageId);
     const s = f.snapshot();
     assert.equal(s.syncQueues, undefined);
-    const fridayJobs = Object.values(s.jobs).filter(j => j.recipient === 'friday');
-    assert.deepEqual(fridayJobs.map(j => JSON.parse(j.body).data.messageId).sort(), [plain.id, classed.id].sort());
+    const relayJobs = Object.values(s.jobs).filter(j => j.recipient === 'relay');
+    assert.deepEqual(relayJobs.map(j => JSON.parse(j.body).data.messageId).sort(), [plain.id, classed.id].sort());
     for (const m of Object.values(s.messages)) assert.deepEqual(Object.keys(m).sort(), ['authorization', 'envelope', 'hash', 'jobIds', 'retainUntil', 'storedAt']);
     f.set(noon + 5000);
     assert.deepEqual(await f.bridge.flushSync(), { boundary: noon, results: [], dispatch: [] });
@@ -809,7 +809,7 @@ test('flag unset = v1: every wake carries the native message ID, ACKs are create
 });
 
 test('unclassified messages to an enabled recipient store exactly the v1 record (WAKE)', async () => {
-  const off = await fixture({ wakeSync: false }), on = await fixture({ recipients: ['friday'] });
+  const off = await fixture({ wakeSync: false }), on = await fixture({ recipients: ['relay'] });
   const m = off.message();
   const a = await off.send(m), b = await on.send(m);
   assert.deepEqual(b, { ...a, class: 'wake', delivery: 'immediate' });
@@ -819,15 +819,15 @@ test('unclassified messages to an enabled recipient store exactly the v1 record 
 
 test('rollback: leftovers are re-sent under their own message IDs where v1 authority allows, otherwise in one batch', async () => {
   const f = await fixture();
-  const native = f.sync('jarvis', { text: 'Native item.' }); await f.send(native);
-  const expiredAuthority = f.sync('jarvis', { text: 'Expired-authority item.' }); await f.send(expiredAuthority, who('jarvis', start + 10 * MINUTE));
+  const native = f.sync('atlas', { text: 'Native item.' }); await f.send(native);
+  const expiredAuthority = f.sync('atlas', { text: 'Expired-authority item.' }); await f.send(expiredAuthority, who('atlas', start + 10 * MINUTE));
   f.enabled.recipients = [];
   const after = f.sync(); assert.equal((await f.send(after)).jobIds.length, 1, 'new SYNC is WAKE once rolled back');
-  assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: after.id }), false);
+  assert.equal('syncBatches' in await f.bridge.read(relay, { messageId: after.id }), false);
   f.set(start + 30 * MINUTE); // any run, no need to wait for an even hour
   const out = await f.bridge.flushSync();
-  assert.deepEqual(out.results, [{ recipient: 'friday', outcome: 'native', items: 1 },
-    { recipient: 'friday', outcome: 'flushed', reason: 'rollback', items: 1 }]);
+  assert.deepEqual(out.results, [{ recipient: 'relay', outcome: 'native', items: 1 },
+    { recipient: 'relay', outcome: 'flushed', reason: 'rollback', items: 1 }]);
   const s = f.snapshot();
   assert.deepEqual(JSON.parse(jobsFor(s, native.id)[0]!.body), { event: EVENT_NAME, data: { messageId: native.id } });
   assert.ok(out.dispatch.includes(native.id));
@@ -836,11 +836,11 @@ test('rollback: leftovers are re-sent under their own message IDs where v1 autho
   assert.match(batch!.envelope.text!, new RegExp(expiredAuthority.id), 'unchanged receivers see the native ID in the text');
   // An unchanged receiver reads, claims and completes it as an ordinary status
   // message, without syncBatchIds; a direct completion still acknowledges itself.
-  await f.bridge.read(friday, { messageId: batch!.envelope.id });
-  assert.deepEqual((await f.handle(friday, batch!.envelope.id)).syncBatchesAcked, [batch!.envelope.id]);
+  await f.bridge.read(relay, { messageId: batch!.envelope.id });
+  assert.deepEqual((await f.handle(relay, batch!.envelope.id)).syncBatchesAcked, [batch!.envelope.id]);
   assert.equal(f.snapshot().receipts[expiredAuthority.id]!.state, 'complete');
   // And handles the natively re-sent item exactly like any v1 message (ACK included).
-  assert.ok((await f.handle(friday, native.id)).ackMessageId);
+  assert.ok((await f.handle(relay, native.id)).ackMessageId);
 });
 
 // --- Round 4: item vs batch fence, newest-first reclaim, native rollback recovery ---
@@ -852,7 +852,7 @@ const rejectsWith = async (promise: Promise<unknown>, code: string, details?: ob
 // Simulates a live item claim written by the pre-fix code (independent item claims are now refused).
 function legacyItemClaim(f: Fx, id: string, leaseUntil: number) {
   return f.store.transaction(s => {
-    s.receipts[id] = { state: 'claimed', owner: friday.principalKey, claimId: randomUUID(), leaseUntil };
+    s.receipts[id] = { state: 'claimed', owner: relay.principalKey, claimId: randomUUID(), leaseUntil };
     return s.receipts[id];
   });
 }
@@ -860,65 +860,65 @@ function legacyItemClaim(f: Fx, id: string, leaseUntil: number) {
 test('item fence: a batch-owned or pending SYNC item cannot be claimed on its own; the error names its batch', async () => {
   const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
-  await rejectsWith(f.bridge.claim(friday, { messageId: x.id }), 'sync_item_not_delivered');
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  await rejectsWith(f.bridge.claim(relay, { messageId: x.id }), 'sync_item_not_delivered');
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   // Unclaimed batch, batch claimed directly, and both raced together: the item never gets its own claim.
-  await rejectsWith(f.bridge.claim(friday, { messageId: x.id }), 'sync_item_in_batch', { batchMessageId: batch });
-  const settled = await Promise.allSettled([f.bridge.claim(friday, { messageId: x.id }), f.bridge.claim(friday, { messageId: batch })]);
+  await rejectsWith(f.bridge.claim(relay, { messageId: x.id }), 'sync_item_in_batch', { batchMessageId: batch });
+  const settled = await Promise.allSettled([f.bridge.claim(relay, { messageId: x.id }), f.bridge.claim(relay, { messageId: batch })]);
   assert.equal(settled[0].status, 'rejected'); assert.equal(settled[0].reason.code, 'sync_item_in_batch');
   assert.equal(settled[1].status, 'fulfilled');
   assert.equal(f.snapshot().receipts[x.id], undefined, 'no receipt was written for the item');
   // Reading the item by ID is still allowed (data only).
-  assert.equal((await f.bridge.read(friday, { messageId: x.id })).envelope.id, x.id);
+  assert.equal((await f.bridge.read(relay, { messageId: x.id })).envelope.id, x.id);
   // Held through a parent WAKE: same refusal.
   const g = await fixture({ legacyCarriers: true });
   const y = g.sync(); await g.send(y);
   const wake = g.message(); await g.send(wake);
-  await g.bridge.read(friday, { messageId: wake.id });
-  const claimW = await g.bridge.claim(friday, { messageId: wake.id });
-  await rejectsWith(g.bridge.claim(friday, { messageId: y.id }), 'sync_item_in_batch', { batchMessageId: claimW.syncBatchIds![0] });
+  await g.bridge.read(relay, { messageId: wake.id });
+  const claimW = await g.bridge.claim(relay, { messageId: wake.id });
+  await rejectsWith(g.bridge.claim(relay, { messageId: y.id }), 'sync_item_in_batch', { batchMessageId: claimW.syncBatchIds![0] });
 });
 
 test('item fence: a live pre-existing item claim blocks batch claim and completion instead of a silent partial ack', async () => {
   const f = await fixture();
-  const x = f.sync('jarvis', { subject: 'X' }), z = f.sync('jarvis', { subject: 'Z' });
+  const x = f.sync('atlas', { subject: 'X' }), z = f.sync('atlas', { subject: 'Z' });
   await f.send(x); await f.send(z);
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  const claimB = await f.bridge.claim(friday, { messageId: batch });
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  const claimB = await f.bridge.claim(relay, { messageId: batch });
   const itemClaim = await legacyItemClaim(f, x.id, start + 60000);
   const before = f.snapshot();
-  await rejectsWith(f.bridge.complete(friday, { messageId: batch, claimId: claimB.claimId, hostedEventId: null, hostedTurnId: null,
+  await rejectsWith(f.bridge.complete(relay, { messageId: batch, claimId: claimB.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [batch] }), 'sync_batch_item_busy', { itemIds: [x.id] });
   assert.deepEqual(f.snapshot().receipts, before.receipts, 'nothing completed, nothing overwritten');
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.ackedAt, undefined, 'batch not finalized');
   // A new direct claim of the batch is refused too, and a parent WAKE claim does not hold it.
   f.advance(60000); // the batch claim lapses; the item claim was written with the same lease end
   await legacyItemClaim(f, x.id, f.clock() + 60000);
-  await rejectsWith(f.bridge.claim(friday, { messageId: batch }), 'sync_batch_item_busy', { itemIds: [x.id] });
+  await rejectsWith(f.bridge.claim(relay, { messageId: batch }), 'sync_batch_item_busy', { itemIds: [x.id] });
   // No automatic replay after a claim. Explicit reconciliation still uses the exact ID.
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   // Neither expired claim can be overwritten by a new callback.
   f.advance(60000);
-  await assert.rejects(f.handle(friday, batch, [batch]), /receipt_reconciliation_required/);
+  await assert.rejects(f.handle(relay, batch, [batch]), /receipt_reconciliation_required/);
   assert.equal(f.snapshot().receipts[batch]!.claimId, claimB.claimId);
   assert.equal(f.snapshot().receipts[z.id], undefined);
   // An item completed by its own legacy claim counts as covered.
   const g = await fixture();
-  const y = g.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }), z2 = g.sync('jarvis', { subject: 'still live' });
+  const y = g.sync('atlas', { expiresAt: iso(start + 3 * HOUR) }), z2 = g.sync('atlas', { subject: 'still live' });
   await g.send(y); await g.send(z2);
-  const gb = (await g.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const gb = (await g.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   await g.store.transaction(s => {
-    s.receipts[y.id] = { state: 'complete', owner: friday.principalKey, claimId: randomUUID(), completedAt: start };
+    s.receipts[y.id] = { state: 'complete', owner: relay.principalKey, claimId: randomUUID(), completedAt: start };
     s.messages[y.id]!.envelope.attachmentIds = [randomUUID()]; // Synthetic legacy metadata only.
   });
   const prior = g.snapshot().receipts[y.id];
   for (const at of [start, start + 3 * HOUR]) {
     g.set(at);
-    const items = (await g.bridge.read(friday, { messageId: gb })).syncBatches![0]!.items;
+    const items = (await g.bridge.read(relay, { messageId: gb })).syncBatches![0]!.items;
     assert.deepEqual(items.map(i => [i.messageId, i.disposition, i.text]), [[y.id, 'handled', ''], [z2.id, 'pending', z2.text]]);
     assert.equal('attachmentIds' in items[0]!, false, 'already handled bytes are never offered for re-execution');
   }
-  const covered = await g.handle(friday, gb, [gb]);
+  const covered = await g.handle(relay, gb, [gb]);
   assert.deepEqual(covered.syncBatchesAcked, [gb]);
   assert.deepEqual(covered.syncBatchOutcomes![0]!.items, [{ messageId: y.id, disposition: 'handled' }, { messageId: z2.id, disposition: 'handled' }]);
   assert.deepEqual(g.snapshot().receipts[y.id], prior);
@@ -929,33 +929,33 @@ test('item fence: a parent WAKE claim excludes a batch whose item has a live ind
   const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
   const wake = f.message(); await f.send(wake);
-  const batch = (await f.bridge.read(friday, { messageId: wake.id })).syncBatches![0]!.messageId;
+  const batch = (await f.bridge.read(relay, { messageId: wake.id })).syncBatches![0]!.messageId;
   await legacyItemClaim(f, x.id, start + 60000);
-  const claimW = await f.bridge.claim(friday, { messageId: wake.id });
+  const claimW = await f.bridge.claim(relay, { messageId: wake.id });
   assert.deepEqual([claimW.syncBatchIds, claimW.syncBatchesHeldElsewhere], [[], [batch]]);
-  await rejectsWith(f.bridge.complete(friday, { messageId: wake.id, claimId: claimW.claimId, hostedEventId: null, hostedTurnId: null,
+  await rejectsWith(f.bridge.complete(relay, { messageId: wake.id, claimId: claimW.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [batch] }), 'sync_batch_not_held');
 });
 
 test('item fence: reclaimed batches redirect item claims to the replacement batch', async () => {
   const f = await fixture();
-  const x = f.sync('jarvis', { class: 'digest', expiresAt: iso(start + 20 * HOUR) }); await f.send(x);
-  const first = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const x = f.sync('atlas', { class: 'digest', expiresAt: iso(start + 20 * HOUR) }); await f.send(x);
+  const first = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   f.advance(SYNC_BATCH_TTL_MS);
-  const second = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const second = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   assert.notEqual(second, first);
-  await rejectsWith(f.bridge.claim(friday, { messageId: x.id }), 'sync_item_in_batch', { batchMessageId: second });
-  await rejectsWith(f.bridge.claim(friday, { messageId: first }), 'message_authorization_inactive');
+  await rejectsWith(f.bridge.claim(relay, { messageId: x.id }), 'sync_item_in_batch', { batchMessageId: second });
+  await rejectsWith(f.bridge.claim(relay, { messageId: first }), 'message_authorization_inactive');
   assert.equal(f.snapshot().messages[x.id]!.sync!.livePresentedAt, start, 'presentation evidence survives reclaim');
   // Even after the old batch is pruned, do not infer that its previously live
   // item was never handled. Once it expires, the current batch needs a disposition.
   await f.store.transaction(s => { delete s.messages[first]; });
   f.set(start + 21 * HOUR);
-  assert.equal((await f.bridge.read(friday, { messageId: second })).syncBatches![0]!.items[0]!.disposition, 'requires_disposition');
-  const claim = await f.bridge.claim(friday, { messageId: second });
+  assert.equal((await f.bridge.read(relay, { messageId: second })).syncBatches![0]!.items[0]!.disposition, 'requires_disposition');
+  const claim = await f.bridge.claim(relay, { messageId: second });
   const params = { messageId: second, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [second] };
-  await assert.rejects(f.bridge.complete(friday, params), /sync_batch_disposition_required/);
-  assert.deepEqual((await f.bridge.complete(friday, { ...params, syncItemDispositions: [
+  await assert.rejects(f.bridge.complete(relay, params), /sync_batch_disposition_required/);
+  assert.deepEqual((await f.bridge.complete(relay, { ...params, syncItemDispositions: [
     { batchMessageId: second, messageId: x.id, disposition: 'skipped_expired' }] })).syncBatchesAcked, [second]);
   assert.equal(f.snapshot().receipts[x.id], undefined, 'reclaim does not revive an expired original receipt');
   assert.deepEqual(f.snapshot().messages[second]!.syncBatch!.outcome!.items, [{ messageId: x.id, disposition: 'skipped_expired' }]);
@@ -963,30 +963,30 @@ test('item fence: reclaimed batches redirect item claims to the replacement batc
 
 // Items still live at a 12h batch reclaim (a 24h digest item): reclaim requeues
 // only live items; expired ones end as 'expired' (see the reclaim tests above).
-const long = (f: Fx, extra: Record<string, unknown> = {}) => f.sync('jarvis', { class: 'digest', expiresAt: iso(f.clock() + 24 * HOUR), ...extra });
+const long = (f: Fx, extra: Record<string, unknown> = {}) => f.sync('atlas', { class: 'digest', expiresAt: iso(f.clock() + 24 * HOUR), ...extra });
 test('reclaim keeps the newest same-subject update when successive batches both expire', async () => {
   const f = await fixture();
   const v1 = long(f, { subject: 'Deploy', text: 'v1' }); await f.send(v1);
-  const b1 = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const b1 = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   f.advance(HOUR);
   const v2 = long(f, { subject: 'Deploy', text: 'v2' }); await f.send(v2);
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[v1.id], [v2.id]]);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[v1.id], [v2.id]]);
   f.advance(13 * HOUR);
-  const replay = await f.bridge.inboxRead(friday);
+  const replay = await f.bridge.inboxRead(relay);
   assert.deepEqual(ids(replay.syncBatches), [[v2.id]], 'v2 replays, v1 does not');
-  assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.supersededBy, v2.id);
+  assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.supersededBy, v2.id);
   assert.notEqual(replay.syncBatches[0]!.messageId, b1);
   // A newer update already acknowledged also keeps the older one from replaying.
   const g = await fixture();
   const o1 = long(g, { subject: 'Owner' }); await g.send(o1);
-  await g.bridge.inboxRead(friday);
+  await g.bridge.inboxRead(relay);
   g.advance(HOUR);
   const o2 = long(g, { subject: 'Owner' }); await g.send(o2);
-  const both = (await g.bridge.inboxRead(friday)).syncBatches;
-  await g.handle(friday, both[1]!.messageId, [both[1]!.messageId]);
+  const both = (await g.bridge.inboxRead(relay)).syncBatches;
+  await g.handle(relay, both[1]!.messageId, [both[1]!.messageId]);
   g.advance(13 * HOUR);
-  assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches, []);
-  assert.equal((await g.bridge.status(jarvis, { messageId: o1.id })).sync!.supersededBy, o2.id);
+  assert.deepEqual((await g.bridge.inboxRead(relay)).syncBatches, []);
+  assert.equal((await g.bridge.status(atlas, { messageId: o1.id })).sync!.supersededBy, o2.id);
 });
 
 // Same-millisecond admissions: storedAt ties, so order must come from the
@@ -1005,9 +1005,9 @@ test('same-millisecond updates: a newer acknowledged batch keeps the older one f
   for (const [legacy, reverse] of [[false, false], [false, true], [true, false], [true, true]] as [boolean, boolean][]) {
     const f = await fixture();
     const v1 = long(f, { subject: 'same-ms', text: 'v1' }); await f.send(v1);
-    await f.bridge.inboxRead(friday);
+    await f.bridge.inboxRead(relay);
     const v2 = long(f, { subject: 'same-ms', text: 'v2' }); await f.send(v2); // no clock advance
-    const both = (await f.bridge.inboxRead(friday)).syncBatches;
+    const both = (await f.bridge.inboxRead(relay)).syncBatches;
     // Two batches cut in the same millisecond: display order is by ID only.
     assert.deepEqual(ids(both).sort(), [[v1.id], [v2.id]].sort());
     assert.equal(f.snapshot().messages[v1.id]!.storedAt, f.snapshot().messages[v2.id]!.storedAt);
@@ -1016,10 +1016,10 @@ test('same-millisecond updates: a newer acknowledged batch keeps the older one f
     assert.deepEqual((await f.receive(b2)).syncBatchesAcked, [b2]);
     await reorder(f, reverse);
     f.advance(13 * HOUR);
-    const replay = (await f.bridge.inboxRead(friday)).syncBatches;
+    const replay = (await f.bridge.inboxRead(relay)).syncBatches;
     if (!legacy) {
       assert.deepEqual(replay, [], `sequenced, ${reverse ? 'reversed' : 'sorted'} keys`);
-      assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.supersededBy, v2.id);
+      assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.supersededBy, v2.id);
     } else {
       // No recorded order: v1 may be the newest, so it is kept (flagged), not discarded.
       assert.deepEqual(replay.map(b => b!.items.map(i => [i.messageId, i.orderUnknown])), [[[v1.id, true]]]);
@@ -1031,17 +1031,17 @@ test('same-millisecond updates: a newer update in a still-live batch supersedes 
   for (const [legacy, reverse] of [[false, false], [false, true], [true, false]] as [boolean, boolean][]) {
     const f = await fixture();
     const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
-    await f.bridge.inboxRead(friday);                    // B1 at t0 carries v1
+    await f.bridge.inboxRead(relay);                    // B1 at t0 carries v1
     const v2 = long(f, { subject: 'same-ms' }); await f.send(v2); // same millisecond, stays pending
     if (legacy) await unstamp(f);
     f.advance(HOUR);
-    const b2 = (await f.bridge.inboxRead(friday)).syncBatches.find(b => b!.items.some(i => i.messageId === v2.id))!.messageId;
+    const b2 = (await f.bridge.inboxRead(relay)).syncBatches.find(b => b!.items.some(i => i.messageId === v2.id))!.messageId;
     await reorder(f, reverse);
     f.advance(SYNC_BATCH_TTL_MS - HOUR);                 // B1 expired, B2 still live
-    const replay = (await f.bridge.inboxRead(friday)).syncBatches;
+    const replay = (await f.bridge.inboxRead(relay)).syncBatches;
     if (!legacy) {
       assert.deepEqual(replay.map(b => b!.messageId), [b2], `sequenced, ${reverse ? 'reversed' : 'sorted'} keys`);
-      assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.supersededBy, v2.id);
+      assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.supersededBy, v2.id);
     } else {
       // Unknown order: both survive; v1 is re-sent flagged, v2 stays in its live batch.
       assert.equal(replay.length, 2); assert.equal(replay[0]!.messageId, b2);
@@ -1053,31 +1053,31 @@ test('same-millisecond updates: a newer update in a still-live batch supersedes 
 test('same-millisecond updates: a WAKE with the same subject is the newer update', async () => {
   const f = await fixture();
   const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
-  await f.bridge.inboxRead(friday);
-  const wake = f.message('jarvis', { subject: 'same-ms', text: 'decided' }); await f.send(wake);
-  await f.handle(friday, wake.id);
+  await f.bridge.inboxRead(relay);
+  const wake = f.message('atlas', { subject: 'same-ms', text: 'decided' }); await f.send(wake);
+  await f.handle(relay, wake.id);
   f.advance(13 * HOUR);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
-  assert.equal((await f.bridge.status(jarvis, { messageId: v1.id })).sync!.supersededBy, wake.id);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
+  assert.equal((await f.bridge.status(atlas, { messageId: v1.id })).sync!.supersededBy, wake.id);
   // A sequenced WAKE admitted before a same-millisecond SYNC update does not hide it.
   const g = await fixture();
-  const first = g.message('jarvis', { subject: 'same-ms' }); await g.send(first);
+  const first = g.message('atlas', { subject: 'same-ms' }); await g.send(first);
   const later = long(g, { subject: 'same-ms' }); await g.send(later);
-  await g.bridge.inboxRead(friday);
+  await g.bridge.inboxRead(relay);
   g.advance(13 * HOUR);
-  assert.deepEqual(ids((await g.bridge.inboxRead(friday)).syncBatches), [[later.id]]);
+  assert.deepEqual(ids((await g.bridge.inboxRead(relay)).syncBatches), [[later.id]]);
 });
 
 test('same-millisecond updates: native recovery keeps only the newest of tied re-sends', async () => {
   for (const legacy of [false, true]) {
     const f = await fixture();
-    const v1 = f.sync('jarvis', { subject: 'same-ms', text: 'v1' }), v2 = f.sync('jarvis', { subject: 'same-ms', text: 'v2' });
-    await f.send(v1, who('jarvis', start + 60000));
+    const v1 = f.sync('atlas', { subject: 'same-ms', text: 'v1' }), v2 = f.sync('atlas', { subject: 'same-ms', text: 'v2' });
+    await f.send(v1, who('atlas', start + 60000));
     // v1 is still pending when v2 arrives, so v2 supersedes it at admission; recover v2 only.
-    await f.send(v2, who('jarvis', start + 60000));
+    await f.send(v2, who('atlas', start + 60000));
     if (legacy) await unstamp(f);
     f.enabled.recipients = [];
-    assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'native', items: 1 }]);
+    assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'native', items: 1 }]);
     f.advance(2 * 60000);
     const out = await f.bridge.flushSync();
     const batch = batchesIn(f.snapshot()).find(b => out.dispatch.includes(b.envelope.id));
@@ -1090,12 +1090,12 @@ test('same-millisecond legacy ties with no recorded order keep both updates, wha
   for (const reverse of [false, true]) {
     const f = await fixture();
     const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
-    await f.bridge.inboxRead(friday);
+    await f.bridge.inboxRead(relay);
     const v2 = long(f, { subject: 'same-ms' }); await f.send(v2);
-    await f.bridge.inboxRead(friday);
+    await f.bridge.inboxRead(relay);
     await unstamp(f); await reorder(f, reverse);
     f.advance(13 * HOUR);
-    const replay = (await f.bridge.inboxRead(friday)).syncBatches;
+    const replay = (await f.bridge.inboxRead(relay)).syncBatches;
     assert.equal(replay.length, 1, 'one new batch');
     const got = replay[0]!.items.map(i => [i.messageId, i.orderUnknown]).sort();
     assert.deepEqual(got, [[v1.id, true], [v2.id, true]].sort(), `neither is discarded (${reverse ? 'reversed' : 'sorted'} keys)`);
@@ -1107,12 +1107,12 @@ test('sequenced same-millisecond updates resolve identically under any key order
   for (const reverse of [false, true]) {
     const f = await fixture();
     const v1 = long(f, { subject: 'same-ms' }); await f.send(v1);
-    await f.bridge.inboxRead(friday);
+    await f.bridge.inboxRead(relay);
     const v2 = long(f, { subject: 'same-ms' }); await f.send(v2);
-    await f.bridge.inboxRead(friday);
+    await f.bridge.inboxRead(relay);
     await reorder(f, reverse);
     f.advance(13 * HOUR);
-    const replay = (await f.bridge.inboxRead(friday)).syncBatches;
+    const replay = (await f.bridge.inboxRead(relay)).syncBatches;
     assert.deepEqual(replay.map(b => b!.items.map(i => [i.messageId, i.orderUnknown])), [[[v2.id, false]]]);
     assert.equal(f.snapshot().messages[v1.id]!.sync!.supersededBy, v2.id);
   }
@@ -1120,15 +1120,15 @@ test('sequenced same-millisecond updates resolve identically under any key order
 
 test('rollback only regroups native work that never left the sender', async () => {
   const f = await fixture();
-  const x = f.sync(); await f.send(x, who('jarvis', start + 60000));
+  const x = f.sync(); await f.send(x, who('atlas', start + 60000));
   f.enabled.recipients = [];
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'native', items: 1 }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'native', items: 1 }]);
   await f.bridge.markSyncDispatched([x.id]);
-  await f.bridge.claim(friday, { messageId: x.id }).then(c => assert.ok(c.claimId), () => assert.fail('native item is claimable directly'));
+  await f.bridge.claim(relay, { messageId: x.id }).then(c => assert.ok(c.claimId), () => assert.fail('native item is claimable directly'));
   f.advance(2 * 60000); // sender token expired: the native job can no longer deliver, nor the item be claimed natively
-  await rejectsWith(f.bridge.claim(friday, { messageId: x.id }), 'message_authorization_inactive');
+  await rejectsWith(f.bridge.claim(relay, { messageId: x.id }), 'message_authorization_inactive');
   assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
-  assert.equal((await f.bridge.status(jarvis, { messageId: x.id })).deliveryState, 'uncertain');
+  assert.equal((await f.bridge.status(atlas, { messageId: x.id })).deliveryState, 'uncertain');
   // Dead native jobs with still-valid authority also fall back to a batch (not native again).
   const g = await fixture();
   const y = g.sync(); await g.send(y);
@@ -1136,15 +1136,15 @@ test('rollback only regroups native work that never left the sender', async () =
   await g.bridge.flushSync();
   await g.store.transaction(s => { for (const id of s.messages[y.id]!.jobIds) s.jobs[id]!.state = 'dead'; });
   g.advance(HOUR);
-  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'rollback', items: 1 }]);
+  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'rollback', items: 1 }]);
   // An uncompleted native item is held past content retention until it is recovered.
   const h = await fixture();
-  const w = h.sync(); await h.send(w, who('jarvis', start + 60000));
+  const w = h.sync(); await h.send(w, who('atlas', start + 60000));
   h.enabled.recipients = [];
   await h.bridge.flushSync();
   h.advance(CONTENT_RETENTION_MS + HOUR);
-  await h.bridge.inboxRead(friday).catch(() => null); // any storage transition runs retention
-  await h.bridge.status(friday, { messageId: w.id }).catch(() => null);
+  await h.bridge.inboxRead(relay).catch(() => null); // any storage transition runs retention
+  await h.bridge.status(relay, { messageId: w.id }).catch(() => null);
   assert.ok(h.snapshot().messages[w.id], 'held');
   assert.equal((await h.bridge.flushSync()).results[0]!.reason, 'rollback');
 });
@@ -1161,7 +1161,7 @@ test('repository wiring: no Vercel cron and no GitHub Actions communication work
   }
   const catchAll = new RegExp('^' + config.rewrites[0].source + '$');
   assert.equal(catchAll.test('/api/cron'), false); assert.equal(catchAll.test('/api/queue'), false);
-  assert.equal(catchAll.test('/bridge/friday/mcp'), true);
+  assert.equal(catchAll.test('/bridge/relay/mcp'), true);
   assert.ok(config.functions['api/cron.ts']);
 });
 
@@ -1187,16 +1187,16 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}, 
   const env = { BRIDGE_OAUTH_ISSUER: ISSUER, BRIDGE_OAUTH_CONTRACT_VERIFIED: 'true', BRIDGE_ALLOWED_SUBJECT: 'fixture', BRIDGE_DELIVERY_ENABLED: 'true',
     BRIDGE_SUBSCRIPTIONS_ENABLED: 'true', BRIDGE_SUBSCRIPTION_STORAGE_KEY: randomBytes(32).toString('base64'),
     DATABASE_URL: 'postgresql://fixture.neon.tech/neondb?sslmode=require',
-    BRIDGE_RECEIVER_POLICY: 'inbox-v1', FRIDAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
-    FRIDAY_RECEIVER_ID: 'jarvis-friday-bridge-inbox', FRIDAY_WEBHOOK_URL: 'https://receiver.example.test/event', FRIDAY_WEBHOOK_KEY: 'FIXTURE_ONLY',
-    BRIDGE_WAKE_SYNC_RECIPIENTS: 'friday', CRON_SECRET: 'fixture-cron-secret-value', ...changes } as Record<string, string | undefined>;
+    BRIDGE_RECEIVER_POLICY: 'inbox-v1', RELAY_WEBHOOK_CONTRACT_VERIFIED: 'true',
+    RELAY_RECEIVER_ID: 'atlas-relay-bridge-inbox', RELAY_WEBHOOK_URL: 'https://receiver.example.test/event', RELAY_WEBHOOK_KEY: 'FIXTURE_ONLY',
+    BRIDGE_WAKE_SYNC_RECIPIENTS: 'relay', CRON_SECRET: 'fixture-cron-secret-value', ...changes } as Record<string, string | undefined>;
   const rt = createRuntime({ env, Pool: Pool as unknown as RuntimePoolConstructor, keyResolver: publicKey, clock: () => now,
     queueClient: { async send(...args: SendArgs) { if (faults.send?.(args)) throw Error('FIXTURE_QUEUE_FAULT'); sends.push(args); },
       handleCallback(fn: Consumer) { consumer = fn; return fn; } } as unknown as RuntimeQueueClient, // Captures the consumer.
     transportFactory: () => async (_url: string, req: TransportRequest): Promise<TransportResponse> => { const body = JSON.parse(req.body); posts.push(body);
       return { status: 200, body: JSON.stringify({ challenge: body.challenge }) }; } });
   const tokens: Record<string, string> = {};
-  for (const role of ['jarvis', 'friday']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
+  for (const role of ['atlas', 'relay']) tokens[role] = await new SignJWT({ scope: Object.values(SCOPES[role]!).join(' ') })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(ISSUER).setSubject('fixture').setAudience(resourceFor(role)).setIssuedAt().setExpirationTime('30d').sign(privateKey);
   const rpc = async (role: string, method: string, params?: object): Promise<{ status: number; body: RtBody }> => {
     const response = await rt.handler(role)(new Request(resourceFor(role), { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens[role] },
@@ -1211,41 +1211,41 @@ async function runtimeFixture(changes: Record<string, string | undefined> = {}, 
     if (wakeCounts) wakes.push(wakeCounts);
     return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
   };
-  await rpc('jarvis', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: null,
+  await rpc('atlas', 'events/subscribe', { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/events', secret: 'whsec_' + randomBytes(32).toString('base64') } });
   return { rt, env, rpc, call, cron, wakes, sends, posts, faults, document: () => document, set: (ms: number) => { now = ms; },
     async consume(payload: unknown) { rt.queueHandler(); return consumer(payload, { topicName: TOPIC, region: 'iad1', deliveryCount: 1 }); },
-    message: (extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(now),
+    message: (extra: Record<string, unknown> = {}): Draft => ({ protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'status', sentAt: iso(now),
       expiresAt: iso(now + 6 * HOUR), threadId: randomUUID(), route: 'inbox', text: 'Fixture runtime status', class: 'sync', ...extra }) };
 }
 
 test('runtime: tool schemas, readiness and inbox tool follow the per-recipient flag', async () => {
   const f = await runtimeFixture();
   const tools = (role: string) => f.rpc(role, 'tools/list', {}).then(r => r.body.result.tools);
-  const fridayTools = await tools('friday'), jarvisTools = await tools('jarvis');
-  assert.ok(fridayTools.some(t => t.name === 'bridge_inbox_read'));
-  assert.equal(jarvisTools.some(t => t.name === 'bridge_inbox_read'), false);
-  const schema = jarvisTools.find(t => t.name === 'bridge_message_send')!.inputSchema;
+  const relayTools = await tools('relay'), atlasTools = await tools('atlas');
+  assert.ok(relayTools.some(t => t.name === 'bridge_inbox_read'));
+  assert.equal(atlasTools.some(t => t.name === 'bridge_inbox_read'), false);
+  const schema = atlasTools.find(t => t.name === 'bridge_message_send')!.inputSchema;
   for (const field of ['class', 'subject', 'effectiveAt', 'dueAt']) {
     assert.ok(schema.properties[field], field); assert.equal(schema.required!.includes(field), false);
   }
   assert.deepEqual(schema.properties.class!.enum, ['wake', 'sync', 'digest']);
-  const complete = fridayTools.find(t => t.name === 'bridge_receipt_complete')!.inputSchema;
+  const complete = relayTools.find(t => t.name === 'bridge_receipt_complete')!.inputSchema;
   assert.equal(complete.properties.syncBatchIds!.type, 'array'); assert.equal(complete.required!.includes('syncBatchIds'), false);
   assert.deepEqual(complete.required, ['messageId', 'claimId', 'hostedEventId', 'hostedTurnId']);
-  const health = await f.call('friday', 'bridge_health', {});
-  assert.deepEqual(health.structuredContent.readiness.wakeSync, { valid: true, recipients: ['friday'], flushScheduleConfigured: true });
+  const health = await f.call('relay', 'bridge_health', {});
+  assert.deepEqual(health.structuredContent.readiness.wakeSync, { valid: true, recipients: ['relay'], flushScheduleConfigured: true });
   const off = await runtimeFixture({ BRIDGE_WAKE_SYNC_RECIPIENTS: undefined });
-  assert.equal((await off.call('friday', 'bridge_health', {})).structuredContent.readiness.wakeSync, undefined);
-  assert.equal((await off.rpc('friday', 'tools/list', {})).body.result.tools.some(t => t.name === 'bridge_inbox_read'), false);
+  assert.equal((await off.call('relay', 'bridge_health', {})).structuredContent.readiness.wakeSync, undefined);
+  assert.equal((await off.rpc('relay', 'tools/list', {})).body.result.tools.some(t => t.name === 'bridge_inbox_read'), false);
 });
 
 test('runtime: malformed recipient rollout holds queued data while v1 direct delivery and ACKs continue', async () => {
   const f = await runtimeFixture();
   const queued = f.message({ subject: 'held' });
-  assert.equal((await f.call('jarvis', 'bridge_message_send', queued)).structuredContent.delivery, 'batched');
-  f.env.BRIDGE_WAKE_SYNC_RECIPIENTS = 'friday,bogus';
-  const health = await f.call('friday', 'bridge_health', {});
+  assert.equal((await f.call('atlas', 'bridge_message_send', queued)).structuredContent.delivery, 'batched');
+  f.env.BRIDGE_WAKE_SYNC_RECIPIENTS = 'relay,bogus';
+  const health = await f.call('relay', 'bridge_health', {});
   assert.deepEqual(health.structuredContent.readiness.wakeSync, { valid: false, recipients: [], flushScheduleConfigured: true });
   const before = structuredClone(f.document());
   f.set(noon + 5000);
@@ -1254,10 +1254,10 @@ test('runtime: malformed recipient rollout holds queued data while v1 direct del
   assert.deepEqual(f.document(), before, 'invalid configuration cannot turn queued SYNC into rollback wakes');
 
   const direct = f.message({ expiresAt: iso(noon + HOUR) }); delete direct.class;
-  const sent = (await f.call('jarvis', 'bridge_message_send', direct)).structuredContent;
+  const sent = (await f.call('atlas', 'bridge_message_send', direct)).structuredContent;
   assert.equal('delivery' in sent, false); assert.equal(f.document().messages[direct.id]!.jobIds.length, 1);
-  const claim = (await f.call('friday', 'bridge_receipt_claim', { messageId: direct.id })).structuredContent;
-  const done = (await f.call('friday', 'bridge_receipt_complete', { messageId: direct.id, claimId: claim.claimId,
+  const claim = (await f.call('relay', 'bridge_receipt_claim', { messageId: direct.id })).structuredContent;
+  const done = (await f.call('relay', 'bridge_receipt_complete', { messageId: direct.id, claimId: claim.claimId,
     hostedEventId: null, hostedTurnId: null })).structuredContent;
   assert.ok(done.ackMessageId, 'ordinary terminal ACK remains enabled');
 });
@@ -1285,7 +1285,7 @@ const idle = (boundary: string) => ({ status: 'ok', boundary, flushed: 0, capped
 test('runtime cron: odd hour is a no-op; even-hour (late) POST flushes one v1-shaped webhook; the receiver reads and acknowledges', async () => {
   const f = await runtimeFixture();
   const a = f.message({ subject: 'A' }), b = f.message({ subject: 'B' });
-  for (const m of [a, b]) assert.equal((await f.call('jarvis', 'bridge_message_send', m)).structuredContent.delivery, 'batched');
+  for (const m of [a, b]) assert.equal((await f.call('atlas', 'bridge_message_send', m)).structuredContent.delivery, 'batched');
   f.set(Date.UTC(2026, 9, 19, 16, 0, 5)); // 11:00 CDT
   assert.deepEqual(await (await f.cron(auth)).json(), idle('2026-10-19T15:00:00.000Z'));
   f.set(noon + 25 * MINUTE); // 12:25 CDT: late run
@@ -1298,20 +1298,20 @@ test('runtime cron: odd hour is a no-op; even-hour (late) POST flushes one v1-sh
   await f.consume(dispatch);
   assert.deepEqual(f.posts.filter(p => p.event === EVENT_NAME), [{ event: EVENT_NAME, data: { messageId: batchId } }]);
   // Flagged receiver contract: read the woken message (full syncBatches), then claim and complete it.
-  const read = (await f.call('friday', 'bridge_read', { messageId: batchId })).structuredContent;
+  const read = (await f.call('relay', 'bridge_read', { messageId: batchId })).structuredContent;
   assert.deepEqual(read.syncBatches[0]!.items.map(i => i.subject), ['A', 'B']);
-  assert.deepEqual((await f.call('friday', 'bridge_inbox_read', {})).structuredContent.syncBatches.map(x => x.messageId), [batchId],
+  assert.deepEqual((await f.call('relay', 'bridge_inbox_read', {})).structuredContent.syncBatches.map(x => x.messageId), [batchId],
     'unacknowledged batch replays');
-  const claim = (await f.call('friday', 'bridge_receipt_claim', { messageId: batchId })).structuredContent;
-  const done = (await f.call('friday', 'bridge_receipt_complete', { messageId: batchId, claimId: claim.claimId,
+  const claim = (await f.call('relay', 'bridge_receipt_claim', { messageId: batchId })).structuredContent;
+  const done = (await f.call('relay', 'bridge_receipt_complete', { messageId: batchId, claimId: claim.claimId,
     hostedEventId: null, hostedTurnId: null, syncBatchIds: read.syncBatches.map(x => x.messageId) })).structuredContent;
   assert.ok(done.ackMessageId, 'the batch gets one ACK'); assert.deepEqual(done.syncBatchesAcked, [batchId]);
   // Pre-armed before the commit: the receipt dispatch for the batch resolves to its ACK.
   assert.ok(f.sends.some(args => args[1].dispatchReceiptOf === batchId));
-  const itemStatus = (await f.call('jarvis', 'bridge_status', { messageId: a.id })).structuredContent;
+  const itemStatus = (await f.call('atlas', 'bridge_status', { messageId: a.id })).structuredContent;
   assert.equal(itemStatus.receiptCompleted, true); assert.equal(itemStatus.batchAckMessageId, done.ackMessageId);
-  assert.deepEqual((await f.call('friday', 'bridge_inbox_read', {})).structuredContent, { syncBatches: [] });
-  assert.deepEqual(f.wakes.at(-1), { '2026-10-19': { friday: { batch: 1 } } }, 'one counted batch wake, on its Chicago day');
+  assert.deepEqual((await f.call('relay', 'bridge_inbox_read', {})).structuredContent, { syncBatches: [] });
+  assert.deepEqual(f.wakes.at(-1), { '2026-10-19': { relay: { batch: 1 } } }, 'one counted batch wake, on its Chicago day');
 });
 
 // [UTC run time, expected batches flushed by that run].
@@ -1331,7 +1331,7 @@ for (const [name, queuedAt, runs] of [
 ] as [string, number, [number, number][]][]) {
   test(`runtime cron across DST (${name}): one flush within 2 elapsed hours`, async () => {
     const f = await runtimeFixture({}, queuedAt);
-    assert.equal((await f.call('jarvis', 'bridge_message_send', f.message())).structuredContent.delivery, 'batched');
+    assert.equal((await f.call('atlas', 'bridge_message_send', f.message())).structuredContent.delivery, 'batched');
     for (const [at, expected] of runs) {
       f.set(at);
       const body = await (await f.cron(auth)).json() as CronReport;
@@ -1345,19 +1345,19 @@ for (const [name, queuedAt, runs] of [
 test('runtime: an item claim redirect reaches the receiver as tool-error fields naming the batch', async () => {
   const f = await runtimeFixture();
   const x = f.message({ subject: 'X' });
-  await f.call('jarvis', 'bridge_message_send', x);
-  const pending = await f.call('friday', 'bridge_receipt_claim', { messageId: x.id });
+  await f.call('atlas', 'bridge_message_send', x);
+  const pending = await f.call('relay', 'bridge_receipt_claim', { messageId: x.id });
   assert.equal(pending.isError, true); assert.deepEqual(pending.structuredContent, { error: 'sync_item_not_delivered' });
-  const batch = (await f.call('friday', 'bridge_inbox_read', {})).structuredContent.syncBatches[0]!.messageId;
-  const redirect = await f.call('friday', 'bridge_receipt_claim', { messageId: x.id });
+  const batch = (await f.call('relay', 'bridge_inbox_read', {})).structuredContent.syncBatches[0]!.messageId;
+  const redirect = await f.call('relay', 'bridge_receipt_claim', { messageId: x.id });
   assert.equal(redirect.isError, true);
   assert.deepEqual(redirect.structuredContent, { error: 'sync_item_in_batch', batchMessageId: batch });
   assert.deepEqual(JSON.parse(redirect.content[0]!.text), redirect.structuredContent);
-  const claim = (await f.call('friday', 'bridge_receipt_claim', { messageId: batch })).structuredContent;
-  const done = (await f.call('friday', 'bridge_receipt_complete', { messageId: batch, claimId: claim.claimId,
+  const claim = (await f.call('relay', 'bridge_receipt_claim', { messageId: batch })).structuredContent;
+  const done = (await f.call('relay', 'bridge_receipt_complete', { messageId: batch, claimId: claim.claimId,
     hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] })).structuredContent;
   assert.deepEqual(done.syncBatchesAcked, [batch]);
-  assert.equal((await f.call('friday', 'bridge_receipt_claim', { messageId: x.id })).structuredContent.duplicate, true,
+  assert.equal((await f.call('relay', 'bridge_receipt_claim', { messageId: x.id })).structuredContent.duplicate, true,
     'a handled item reports its completed receipt');
 });
 
@@ -1367,7 +1367,7 @@ const batchIdsOf = (f: { document: () => BridgeState }) => Object.values(f.docum
 test('runtime cron: a queue outage after the flush commits is HTTP 503 until the same batch is published', async () => {
   const f = await runtimeFixture();
   const x = f.message({ subject: 'X' });
-  assert.equal((await f.call('jarvis', 'bridge_message_send', x)).structuredContent.delivery, 'batched');
+  assert.equal((await f.call('atlas', 'bridge_message_send', x)).structuredContent.delivery, 'batched');
   f.set(noon + 5000);
   f.faults.send = () => true; // queue down after admission
   const failed = await f.cron(auth);
@@ -1375,8 +1375,8 @@ test('runtime cron: a queue outage after the flush commits is HTTP 503 until the
   assert.deepEqual(await failed.json(), { status: 'dispatch_pending', boundary: iso(noon), flushed: 1, capped: 0,
     redeliveredNative: 0, dispatched: 0, dispatchPending: 1 });
   const [batch] = batchIdsOf(f);
-  assert.deepEqual(f.document().syncQueues!.friday!.undispatched, [batch], 'committed batch kept for publication');
-  assert.equal(f.document().syncQueues!.friday!.flushCount, 1);
+  assert.deepEqual(f.document().syncQueues!.relay!.undispatched, [batch], 'committed batch kept for publication');
+  assert.equal(f.document().syncQueues!.relay!.flushCount, 1);
   // Still down on the curl retry: same batch, no re-cut, no extra cap slot.
   assert.equal((await f.cron(auth)).status, 503);
   // Queue recovers: the retry publishes the same batch once.
@@ -1385,8 +1385,8 @@ test('runtime cron: a queue outage after the flush commits is HTTP 503 until the
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), { status: 'ok', boundary: iso(noon), flushed: 0, capped: 0, redeliveredNative: 0,
     dispatched: 1, dispatchPending: 0 });
-  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.friday!.flushCount, 1);
-  assert.deepEqual(f.document().syncQueues!.friday!.undispatched, []);
+  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.relay!.flushCount, 1);
+  assert.deepEqual(f.document().syncQueues!.relay!.undispatched, []);
   const payload = f.sends.map(args => args[1]).find(p => p.dispatchMessageId === batch);
   await f.consume(payload);
   assert.deepEqual(f.posts.filter(p => p.event === EVENT_NAME), [{ event: EVENT_NAME, data: { messageId: batch } }]);
@@ -1394,31 +1394,31 @@ test('runtime cron: a queue outage after the flush commits is HTTP 503 until the
 });
 
 test('runtime cron: partial publication marks what was published and is still a retryable 503', async () => {
-  const f = await runtimeFixture({ BRIDGE_WAKE_SYNC_RECIPIENTS: 'friday,jarvis' });
-  await f.call('jarvis', 'bridge_message_send', f.message({ subject: 'to friday' }));
-  await f.call('friday', 'bridge_message_send', f.message({ from: 'friday', to: 'jarvis', subject: 'to jarvis' }));
+  const f = await runtimeFixture({ BRIDGE_WAKE_SYNC_RECIPIENTS: 'relay,atlas' });
+  await f.call('atlas', 'bridge_message_send', f.message({ subject: 'to relay' }));
+  await f.call('relay', 'bridge_message_send', f.message({ from: 'relay', to: 'atlas', subject: 'to atlas' }));
   f.set(noon + 5000);
-  const toFriday = (args: SendArgs) => { const id = args[1].dispatchMessageId || args[1].cleanupMessageId; return f.document().messages[id as string]?.envelope.to === 'friday'; };
-  f.faults.send = toFriday;
+  const toRelay = (args: SendArgs) => { const id = args[1].dispatchMessageId || args[1].cleanupMessageId; return f.document().messages[id as string]?.envelope.to === 'relay'; };
+  f.faults.send = toRelay;
   const partial = await f.cron(auth);
   assert.equal(partial.status, 503);
   assert.deepEqual(await partial.json(), { status: 'dispatch_pending', boundary: iso(noon), flushed: 2, capped: 0,
     redeliveredNative: 0, dispatched: 1, dispatchPending: 1 });
   const queues = f.document().syncQueues;
-  assert.equal(queues!.jarvis!.undispatched!.length, 0, 'the published batch is marked');
-  assert.equal(queues!.friday!.undispatched!.length, 1, 'the unpublished batch is kept');
+  assert.equal(queues!.atlas!.undispatched!.length, 0, 'the published batch is marked');
+  assert.equal(queues!.relay!.undispatched!.length, 1, 'the unpublished batch is kept');
   f.faults.send = null;
   const ok = await f.cron(auth);
   assert.equal(ok.status, 200); assert.deepEqual(await ok.json(), { ...idle(iso(noon)), dispatched: 1 });
   assert.equal(batchIdsOf(f).length, 2, 'no re-cut');
-  assert.deepEqual([queues!.friday!.flushCount, queues!.jarvis!.flushCount], [1, 1]);
-  assert.deepEqual([f.document().syncQueues!.friday!.flushCount, f.document().syncQueues!.jarvis!.flushCount], [1, 1]);
+  assert.deepEqual([queues!.relay!.flushCount, queues!.atlas!.flushCount], [1, 1]);
+  assert.deepEqual([f.document().syncQueues!.relay!.flushCount, f.document().syncQueues!.atlas!.flushCount], [1, 1]);
   assert.equal(new Set(dispatchIds(f)).size, dispatchIds(f).length, 'each batch published once');
 });
 
 test('runtime cron: a failed dispatch bookkeeping write is a 503; the retry republishes harmlessly and wakes once', async () => {
   const f = await runtimeFixture();
-  await f.call('jarvis', 'bridge_message_send', f.message({ subject: 'X' }));
+  await f.call('atlas', 'bridge_message_send', f.message({ subject: 'X' }));
   f.set(noon + 5000);
   let updates = 0;
   f.faults.update = () => ++updates === 2; // 1st commit = flush, 2nd = marking it published
@@ -1427,7 +1427,7 @@ test('runtime cron: a failed dispatch bookkeeping write is a 503; the retry repu
   assert.deepEqual(await unconfirmed.json(), { status: 'dispatch_unconfirmed', boundary: iso(noon), flushed: 1, capped: 0,
     redeliveredNative: 0, dispatched: 1, dispatchPending: 1 });
   const [batch] = batchIdsOf(f);
-  assert.deepEqual(f.document().syncQueues!.friday!.undispatched, [batch], 'not lost: still offered for publication');
+  assert.deepEqual(f.document().syncQueues!.relay!.undispatched, [batch], 'not lost: still offered for publication');
   f.faults.update = null;
   assert.equal((await f.cron(auth)).status, 200);
   assert.deepEqual(dispatchIds(f).filter(id => id === batch).length, 2, 'published again (idempotent dispatch)');
@@ -1439,7 +1439,7 @@ test('runtime cron: a failed dispatch bookkeeping write is a 503; the retry repu
 test('runtime cron: a failed flush commit is a 503 that loses and duplicates nothing', async () => {
   const f = await runtimeFixture();
   const x = f.message({ subject: 'X' });
-  await f.call('jarvis', 'bridge_message_send', x);
+  await f.call('atlas', 'bridge_message_send', x);
   f.set(noon + 5000);
   const sendsBefore = f.sends.length;
   f.faults.update = () => true;
@@ -1456,7 +1456,7 @@ test('runtime cron: a failed flush commit is a 503 that loses and duplicates not
 test('runtime cron: a flush COMMIT whose response is lost is a 503; the retry finds the committed batch and wakes once', async () => {
   const f = await runtimeFixture();
   const x = f.message({ subject: 'X' });
-  await f.call('jarvis', 'bridge_message_send', x);
+  await f.call('atlas', 'bridge_message_send', x);
   f.set(noon + 5000);
   const sendsBefore = f.sends.length;
   let commits = 0;
@@ -1466,21 +1466,21 @@ test('runtime cron: a flush COMMIT whose response is lost is a 503; the retry fi
   // Durably committed despite the error: one batch, counted once, waiting to be published.
   const [batch] = batchIdsOf(f);
   assert.ok(batch);
-  assert.deepEqual(f.document().syncQueues!.friday!.undispatched, [batch]);
-  assert.equal(f.document().syncQueues!.friday!.flushCount, 1);
+  assert.deepEqual(f.document().syncQueues!.relay!.undispatched, [batch]);
+  assert.equal(f.document().syncQueues!.relay!.flushCount, 1);
   assert.equal(f.sends.length, sendsBefore, 'this call published nothing');
   f.faults.commit = null;
   const retry = await f.cron(auth);
   assert.equal(retry.status, 200);
   assert.deepEqual(await retry.json(), { ...idle(iso(noon)), dispatched: 1 }, 'same batch published; nothing re-cut');
-  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.friday!.flushCount, 1);
+  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.relay!.flushCount, 1);
   for (const payload of f.sends.map(args => args[1]).filter(p => p.dispatchMessageId === batch)) await f.consume(payload);
   assert.deepEqual(f.posts.filter(p => p.event === EVENT_NAME), [{ event: EVENT_NAME, data: { messageId: batch } }]);
 });
 
 test('runtime cron: a lost COMMIT response while recording publication is a 503 with no duplicate wake', async () => {
   const f = await runtimeFixture();
-  await f.call('jarvis', 'bridge_message_send', f.message({ subject: 'X' }));
+  await f.call('atlas', 'bridge_message_send', f.message({ subject: 'X' }));
   f.set(noon + 5000);
   let commits = 0;
   f.faults.commit = () => ++commits === 2; // 1st = flush, 2nd = recording publication (applied, response lost)
@@ -1488,10 +1488,10 @@ test('runtime cron: a lost COMMIT response while recording publication is a 503 
   assert.equal(unconfirmed.status, 503);
   assert.equal((await unconfirmed.json() as CronReport).status, 'dispatch_unconfirmed');
   const [batch] = batchIdsOf(f);
-  assert.deepEqual(f.document().syncQueues!.friday!.undispatched, [], 'the recording did commit');
+  assert.deepEqual(f.document().syncQueues!.relay!.undispatched, [], 'the recording did commit');
   f.faults.commit = null;
   assert.deepEqual(await (await f.cron(auth)).json(), idle(iso(noon)), 'retry: nothing left, nothing re-cut');
-  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.friday!.flushCount, 1);
+  assert.deepEqual(batchIdsOf(f), [batch]); assert.equal(f.document().syncQueues!.relay!.flushCount, 1);
   for (const payload of f.sends.map(args => args[1]).filter(p => p.dispatchMessageId === batch)) await f.consume(payload);
   assert.equal(f.posts.filter(p => p.event === EVENT_NAME).length, 1);
 });
@@ -1499,22 +1499,22 @@ test('runtime cron: a lost COMMIT response while recording publication is a 503 
 // --- Unread piggyback batches whose carrier cannot deliver them -------------
 test('carrier loss (repro): an unread piggyback batch whose WAKE cannot be delivered goes out at the next due flush', async () => {
   const f = await fixture({ legacyCarriers: true });
-  const x = f.sync('jarvis', { subject: 'carrier-loss' }); await f.send(x);
-  const w = f.message(); await f.send(w, who('jarvis', start + 30000));
+  const x = f.sync('atlas', { subject: 'carrier-loss' }); await f.send(x);
+  const w = f.message(); await f.send(w, who('atlas', start + 30000));
   const batch = f.snapshot().messages[w.id]!.syncBatchIds![0];
   assert.deepEqual(f.snapshot().messages[batch!]!.jobIds, []);
   f.advance(60000);
-  await assert.rejects(f.bridge.claim(friday, { messageId: w.id }), /message_authorization_inactive/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: w.id }), /message_authorization_inactive/);
   f.set(noon + 5000);
   const out = await f.bridge.flushSync();
   assert.ok(out.dispatch.includes(batch!), 'the same batch is dispatched on its own');
-  assert.deepEqual(out.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 0, rehomedBatches: 1 }]);
+  assert.deepEqual(out.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 0, rehomedBatches: 1 }]);
   assert.equal(f.snapshot().messages[batch!]!.jobIds.length, 1);
   assert.deepEqual(JSON.parse(jobsFor(f.snapshot(), batch!)[0]!.body), { event: EVENT_NAME, data: { messageId: batch } });
   // The receiver handles it directly, like any batch.
   assert.deepEqual((await f.receive(batch!)).syncBatchesAcked, [batch]);
   assert.equal(f.snapshot().receipts[x.id]!.viaBatch, batch);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
 });
 
 // Carrier W (sent 11:30 CDT, valid until 12:30) whose webhook jobs all died,
@@ -1522,7 +1522,7 @@ test('carrier loss (repro): an unread piggyback batch whose WAKE cannot be deliv
 async function deadCarrier(extra = {}) {
   const f = await fixture({ ...extra, legacyCarriers: true });
   f.set(start + HOUR);
-  const x = f.sync('jarvis', { subject: 'X' }); await f.send(x);
+  const x = f.sync('atlas', { subject: 'X' }); await f.send(x);
   const w = f.message(); await f.send(w);
   const batch = f.snapshot().messages[w.id]!.syncBatchIds![0];
   await f.store.transaction(s => { for (const id of s.messages[w.id]!.jobIds) s.jobs[id]!.state = 'dead'; });
@@ -1531,22 +1531,22 @@ async function deadCarrier(extra = {}) {
 
 test('carrier loss: with new data due, the flush batch carries the stranded batch (one wake, batch identity kept)', async () => {
   const { f, x, batch } = await deadCarrier();
-  const y = f.sync('jarvis', { subject: 'Y' }); await f.send(y);
+  const y = f.sync('atlas', { subject: 'Y' }); await f.send(y);
   f.set(noon + 5000);
   const out = await f.bridge.flushSync();
-  assert.deepEqual(out.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1, rehomedBatches: 1 }]);
+  assert.deepEqual(out.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1, rehomedBatches: 1 }]);
   assert.equal(out.dispatch.length, 1, 'one webhook');
   const carrier = out.dispatch[0];
   assert.notEqual(carrier, batch); assert.deepEqual(f.snapshot().messages[batch!]!.jobIds, [], 'B keeps no jobs of its own');
-  const read = await f.bridge.read(friday, { messageId: carrier });
+  const read = await f.bridge.read(relay, { messageId: carrier });
   assert.deepEqual(ids(read.syncBatches!), [[y.id], [x.id]]);
-  const claim = await f.bridge.claim(friday, { messageId: carrier });
+  const claim = await f.bridge.claim(relay, { messageId: carrier });
   assert.deepEqual(claim.syncBatchIds, [batch], 'the shared fence holds B for this claim');
-  const done = await f.bridge.complete(friday, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
+  const done = await f.bridge.complete(relay, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [carrier, batch] });
   assert.deepEqual(done.syncBatchesAcked!.sort(), [carrier, batch].sort());
   for (const id of [x.id, y.id]) assert.equal(f.snapshot().receipts[id]!.state, 'complete');
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
 });
 
 test('carrier loss: the original carrier and the new one share the batch fence', async () => {
@@ -1554,13 +1554,13 @@ test('carrier loss: the original carrier and the new one share the batch fence',
   f.set(noon + 5000);
   await f.bridge.flushSync();
   // W is still readable; reading it presents B, and W's claim takes B first.
-  const readW = await f.bridge.read(friday, { messageId: w.id });
+  const readW = await f.bridge.read(relay, { messageId: w.id });
   assert.deepEqual(readW.syncBatches!.map(b => b.messageId), [batch]);
-  const claimW = await f.bridge.claim(friday, { messageId: w.id });
+  const claimW = await f.bridge.claim(relay, { messageId: w.id });
   assert.deepEqual(claimW.syncBatchIds, [batch]);
-  await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_busy/);
-  await f.bridge.complete(friday, { messageId: w.id, claimId: claimW.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] });
-  assert.equal((await f.bridge.claim(friday, { messageId: batch })).duplicate, true, 'acknowledged once');
+  await assert.rejects(f.bridge.claim(relay, { messageId: batch }), /receipt_busy/);
+  await f.bridge.complete(relay, { messageId: w.id, claimId: claimW.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] });
+  assert.equal((await f.bridge.claim(relay, { messageId: batch })).duplicate, true, 'acknowledged once');
 });
 
 test('carrier loss: an accepted unread carrier recovers the same batch before carrier expiry; original evidence is unchanged', async () => {
@@ -1588,8 +1588,8 @@ test('carrier loss: an accepted unread carrier recovers the same batch before ca
 test('carrier loss: a lost carrier read is offered again until a claim holds it', async () => {
   const f = await fixture({ legacyCarriers: true });
   const x = f.sync(); await f.send(x);
-  const w = f.message(); await f.send(w, who('jarvis', start + 30000));
-  const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
+  const w = f.message(); await f.send(w, who('atlas', start + 30000));
+  const batch = (await f.bridge.read(relay, { messageId: w.id })).syncBatches![0]!.messageId;
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.presentedAt, undefined);
   f.set(noon + 5000);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
@@ -1602,27 +1602,27 @@ test('carrier loss: a lost carrier read is offered again until a claim holds it'
 
 test('carrier loss: daily cap and missing destination keep the stranded batch waiting, then deliver it once', async () => {
   const { f, batch } = await deadCarrier();
-  await f.store.transaction(s => { Object.assign(s.syncQueues!.friday!, { flushDay: '2026-10-19', flushCount: SYNC_DAILY_FLUSH_CAP }); });
+  await f.store.transaction(s => { Object.assign(s.syncQueues!.relay!, { flushDay: '2026-10-19', flushCount: SYNC_DAILY_FLUSH_CAP }); });
   f.set(noon + 5000);
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'daily_cap' }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'daily_cap' }]);
   assert.deepEqual(f.snapshot().messages[batch!]!.jobIds, []);
   // The cap lifts (as on the next Chicago day) before the batch's 12 h replay lifetime ends.
-  await f.store.transaction(s => { s.syncQueues!.friday!.flushDay = '2026-10-18'; });
+  await f.store.transaction(s => { s.syncQueues!.relay!.flushDay = '2026-10-18'; });
   f.set(noon + 2 * HOUR + 5000);
   const out = await f.bridge.flushSync();
   assert.deepEqual(out.dispatch, [batch]);
   await f.bridge.markSyncDispatched(out.dispatch);
   f.set(noon + 4 * HOUR + 5000);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [], 'not rehomed twice');
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
   // Events-peer recipient without an active subscription: nothing changes until one exists.
-  const g = await fixture({ legacyCarriers: true, recipients: ['jarvis'] });
-  const y = g.sync('friday'); await g.send(y);
-  const wy = g.message('friday'); await g.send(wy, who('friday', start + 30000));
+  const g = await fixture({ legacyCarriers: true, recipients: ['atlas'] });
+  const y = g.sync('relay'); await g.send(y);
+  const wy = g.message('relay'); await g.send(wy, who('relay', start + 30000));
   const gb = g.snapshot().messages[wy.id]!.syncBatchIds![0];
   await g.store.transaction(s => { for (const sub of Object.values(s.subscriptions)) sub.expiresAt = start + 1; });
   g.set(noon + 5000);
-  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'jarvis', outcome: 'no_destination' }]);
+  assert.deepEqual((await g.bridge.flushSync()).results, [{ recipient: 'atlas', outcome: 'no_destination' }]);
   assert.deepEqual(g.snapshot().messages[gb!]!.jobIds, []); assert.equal(g.snapshot().messages[gb!]!.syncBatch!.rehomedTo, undefined);
 });
 
@@ -1634,14 +1634,14 @@ test('carrier loss: repeated flushes in the same hour re-offer the same batch wi
   assert.deepEqual([first.dispatch, again.dispatch], [[batch], [batch]]);
   assert.deepEqual(again.results, []);
   assert.equal(f.snapshot().messages[batch!]!.jobIds.length, 1);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
 });
 
 test('carrier loss: two stranded batches plus new data due together cost one wake and one cap slot', async () => {
   const f = await fixture({ legacyCarriers: true });
   f.set(start + HOUR); // 11:30 CDT
   const strand = async (subject: string) => {
-    const x = f.sync('jarvis', { subject }); await f.send(x);
+    const x = f.sync('atlas', { subject }); await f.send(x);
     const w = f.message(); await f.send(w);
     await f.store.transaction(s => { for (const id of s.messages[w.id]!.jobIds) s.jobs[id]!.state = 'dead'; });
     return { x, w, batch: f.snapshot().messages[w.id]!.syncBatchIds![0] };
@@ -1649,10 +1649,10 @@ test('carrier loss: two stranded batches plus new data due together cost one wak
   const one = await strand('one'), two = await strand('two'), held = await strand('held');
   // A receiver read and claimed the third carrier just before the run: its batch is held through that claim.
   f.set(noon - 30000);
-  await f.bridge.read(friday, { messageId: held.w.id });
-  const claimHeld = await f.bridge.claim(friday, { messageId: held.w.id });
+  await f.bridge.read(relay, { messageId: held.w.id });
+  const claimHeld = await f.bridge.claim(relay, { messageId: held.w.id });
   assert.deepEqual(claimHeld.syncBatchIds, [held.batch]);
-  const z = f.sync('jarvis', { subject: 'new' }); await f.send(z); // newly pending at the due run
+  const z = f.sync('atlas', { subject: 'new' }); await f.send(z); // newly pending at the due run
   const holdBefore = f.snapshot().receipts[held.batch!];
   const jobsBefore = Object.keys(f.snapshot().jobs).length;
   f.set(noon + 5000);
@@ -1660,12 +1660,12 @@ test('carrier loss: two stranded batches plus new data due together cost one wak
   const runs = await Promise.all([f.bridge.flushSync(), f.bridge.flushSync()]);
   const retry = await f.bridge.flushSync();
   const flushed = [...runs, retry].flatMap(r => r.results);
-  assert.deepEqual(flushed, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1, rehomedBatches: 2 }],
+  assert.deepEqual(flushed, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1, rehomedBatches: 2 }],
     'scheduled once across all runs');
   const carrier = runs[0].dispatch[0];
   for (const r of [...runs, retry]) assert.deepEqual(r.dispatch, [carrier], 'one wake for everything due');
   assert.equal(Object.keys(f.snapshot().jobs).length, jobsBefore + 1, 'one new delivery job, none per item or per batch');
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1, 'same daily-cap accounting as a fresh flush');
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1, 'same daily-cap accounting as a fresh flush');
   // Batch identity is reused: the stranded batches ride the flush batch; the held one is untouched.
   assert.deepEqual([...f.snapshot().messages[carrier!]!.syncBatchIds!].sort(), [one.batch, two.batch].sort());
   for (const b of [one.batch, two.batch]) {
@@ -1674,20 +1674,20 @@ test('carrier loss: two stranded batches plus new data due together cost one wak
   assert.equal(f.snapshot().messages[held.batch!]!.syncBatch!.rehomedTo, undefined);
   assert.deepEqual(f.snapshot().receipts[held.batch!], holdBefore, 'the carrier-held receipt is not invalidated');
   // The new carrier's claim takes the two re-homed batches; the old IDs stay the only claim records for them.
-  const read = await f.bridge.read(friday, { messageId: carrier });
+  const read = await f.bridge.read(relay, { messageId: carrier });
   assert.deepEqual(read.syncBatches!.map(b => b.messageId).sort(), [carrier, one.batch, two.batch].sort());
-  const claim = await f.bridge.claim(friday, { messageId: carrier });
+  const claim = await f.bridge.claim(relay, { messageId: carrier });
   assert.deepEqual(claim.syncBatchIds!.sort(), [one.batch, two.batch].sort());
-  for (const b of [one.batch, two.batch]) await assert.rejects(f.bridge.claim(friday, { messageId: b }), /receipt_busy/);
+  for (const b of [one.batch, two.batch]) await assert.rejects(f.bridge.claim(relay, { messageId: b }), /receipt_busy/);
   // The old carrier is still valid and claimable, but it cannot take the batch the new carrier holds.
-  const oldCarrier = await f.bridge.claim(friday, { messageId: one.w.id });
+  const oldCarrier = await f.bridge.claim(relay, { messageId: one.w.id });
   assert.deepEqual([oldCarrier.syncBatchIds, oldCarrier.syncBatchesHeldElsewhere], [[], [one.batch]]);
-  const done = await f.bridge.complete(friday, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
+  const done = await f.bridge.complete(relay, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [carrier, one.batch, two.batch] });
   assert.deepEqual(done.syncBatchesAcked!.sort(), [carrier, one.batch, two.batch].sort());
   for (const id of [one.x.id, two.x.id, z.id]) assert.equal(f.snapshot().receipts[id]!.state, 'complete');
   // The held batch is still completed through its own carrier's claim.
-  const heldDone = await f.bridge.complete(friday, { messageId: held.w.id, claimId: claimHeld.claimId, hostedEventId: null,
+  const heldDone = await f.bridge.complete(relay, { messageId: held.w.id, claimId: claimHeld.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [held.batch] });
   assert.deepEqual(heldDone.syncBatchesAcked, [held.batch]);
   assert.equal(f.snapshot().receipts[held.x.id]!.state, 'complete');
@@ -1698,11 +1698,11 @@ test('carrier loss after rollback: a stranded batch is delivered on the next run
   f.enabled.recipients = [];
   f.set(start + 30 * MINUTE); // any run
   const out = await f.bridge.flushSync();
-  assert.deepEqual(out.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'rollback', items: 0, rehomedBatches: 1 }]);
+  assert.deepEqual(out.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'rollback', items: 0, rehomedBatches: 1 }]);
   assert.deepEqual(out.dispatch, [batch]);
   // An unchanged receiver reads, claims and completes it as a v1 status message.
-  await f.bridge.read(friday, { messageId: batch });
-  assert.deepEqual((await f.handle(friday, batch!)).syncBatchesAcked, [batch]);
+  await f.bridge.read(relay, { messageId: batch });
+  assert.deepEqual((await f.handle(relay, batch!)).syncBatchesAcked, [batch]);
 });
 
 // --- Completion capacity: at most 32 syncBatchIds per completion ------------
@@ -1711,8 +1711,8 @@ test('carrier loss after rollback: a stranded batch is delivered on the next run
 async function strandMany(f: Fx, n: number) {
   const out = [];
   for (let i = 0; i < n; i++) {
-    const x = f.sync('jarvis', { subject: `s${i}` }); await f.send(x);
-    const w = f.message(); await f.send(w, who('jarvis', f.clock() + 30000));
+    const x = f.sync('atlas', { subject: `s${i}` }); await f.send(x);
+    const w = f.message(); await f.send(w, who('atlas', f.clock() + 30000));
     out.push({ x, w, batch: f.snapshot().messages[w.id]!.syncBatchIds![0] });
     f.advance(60000); // stays under the 10-per-minute admission limit
   }
@@ -1723,7 +1723,7 @@ test('a full 100-item flush leaves stranded batches unmarked for the next run', 
   const [stranded] = await strandMany(f, 1);
   for (let i = 0; i < 100; i++) {
     if (i && i % 10 === 0) f.advance(MINUTE + 1);
-    await f.send(f.sync('jarvis', { subject: 'fresh' + i }));
+    await f.send(f.sync('atlas', { subject: 'fresh' + i }));
   }
   f.set(noon + 5000);
   const { dispatch } = await f.bridge.flushSync(), carrier = dispatch[0]!;
@@ -1754,7 +1754,7 @@ for (const [n, withNew] of [[31, false], [32, false], [33, false], [31, true], [
   test(`completion capacity: ${n} stranded batches${withNew ? ' plus new data' : ''} -> carrier fits 32, overflow follows`, async () => {
     const f = await fixture({ legacyCarriers: true });
     const stranded = await strandMany(f, n);
-    if (withNew) await f.send(f.sync('jarvis', { subject: 'new' }));
+    if (withNew) await f.send(f.sync('atlas', { subject: 'new' }));
     f.set(noon + 5000);
     const out = await f.bridge.flushSync();
     assert.equal(out.dispatch.length, 1);
@@ -1780,7 +1780,7 @@ for (const [n, withNew] of [[31, false], [32, false], [33, false], [31, true], [
     assert.deepEqual(next.dispatch, [left[0]!.batch]);
     assert.deepEqual((await f.receive(left[0]!.batch!)).syncBatchesAcked, [left[0]!.batch]);
     for (const t of stranded) assert.equal(f.snapshot().receipts[t.x.id]!.state, 'complete');
-    assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 2);
+    assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 2);
   });
 }
 
@@ -1789,20 +1789,20 @@ test('completion capacity: data arriving between flush and read is not collected
   await strandMany(f, 32);
   f.set(noon + 5000);
   const carrier = (await f.bridge.flushSync()).dispatch[0];
-  const z = f.sync('jarvis', { subject: 'late' }); await f.send(z);
-  const read = await f.bridge.read(friday, { messageId: carrier });
+  const z = f.sync('atlas', { subject: 'late' }); await f.send(z);
+  const read = await f.bridge.read(relay, { messageId: carrier });
   assert.equal(read.syncBatches!.length, 32, 'own + 31 attached; nothing collected');
   assert.equal(f.snapshot().messages[z.id]!.sync!.state, 'pending');
   assert.equal((await f.receive(carrier!)).syncBatchesAcked!.length, 32);
-  assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), [[z.id]]);
+  assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), [[z.id]]);
 });
 
 test('completion capacity: repeated reads of one message stop collecting at 32 batches', async () => {
   const f = await fixture({ legacyCarriers: true });
   const w = f.message(); await f.send(w);
   for (let i = 0; i < 34; i++) {
-    await f.send(f.sync('jarvis', { subject: `r${i}` }));
-    await f.bridge.read(friday, { messageId: w.id });
+    await f.send(f.sync('atlas', { subject: `r${i}` }));
+    await f.bridge.read(relay, { messageId: w.id });
     f.advance(30000);
   }
   assert.equal(f.snapshot().messages[w.id]!.syncBatchIds!.length, 32);
@@ -1820,14 +1820,14 @@ test('completion capacity: concurrent and retried flushes leave the overflow for
   const carrier = runs[0]!.dispatch[0];
   for (const r of runs) assert.deepEqual(r.dispatch, [carrier]);
   await f.bridge.markSyncDispatched([carrier!]);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
   const overflow = stranded.at(-1)!.batch;
   assert.equal(f.snapshot().messages[overflow!]!.syncBatch!.rehomedTo, undefined);
   f.set(noon + HOUR + 5000);
   const next = [...await Promise.all([f.bridge.flushSync(), f.bridge.flushSync()])];
   assert.equal(next.flatMap(r => r.results).length, 1);
   for (const r of next) assert.deepEqual(r.dispatch, [overflow]);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 2);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 2);
 });
 
 test('completion capacity: an oversized existing carrier holds 32 and defers the rest, which stay claimable directly', async () => {
@@ -1841,19 +1841,19 @@ test('completion capacity: an oversized existing carrier holds 32 and defers the
     s.messages[carrier!]!.syncBatchIds!.push(overflow!);
     Object.assign(s.messages[overflow!]!.syncBatch!, { rehomedTo: carrier, rehomedAt: noon + 5000 });
   });
-  const read = await f.bridge.read(friday, { messageId: carrier });
+  const read = await f.bridge.read(relay, { messageId: carrier });
   assert.equal(read.syncBatches!.length, 33, 'everything stays readable');
-  const claim = await f.bridge.claim(friday, { messageId: carrier });
+  const claim = await f.bridge.claim(relay, { messageId: carrier });
   assert.equal(claim.syncBatchIds!.length, 31); assert.deepEqual(claim.syncBatchesDeferred, [overflow]);
   // The deferred batch is not held by the carrier: it can be claimed directly at the same time.
-  const direct = await f.bridge.claim(friday, { messageId: overflow });
-  await assert.rejects(f.bridge.complete(friday, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
+  const direct = await f.bridge.claim(relay, { messageId: overflow });
+  await assert.rejects(f.bridge.complete(relay, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [carrier, overflow] }), /sync_batch_not_held/);
-  const done = await f.bridge.complete(friday, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
+  const done = await f.bridge.complete(relay, { messageId: carrier, claimId: claim.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [carrier, ...claim.syncBatchIds!] });
   assert.equal(done.syncBatchesAcked!.length, 32);
   assert.equal(f.snapshot().receipts[stranded.at(-1)!.x.id], undefined, 'deferred items not handled by the carrier');
-  assert.deepEqual((await f.bridge.complete(friday, { messageId: overflow, claimId: direct.claimId, hostedEventId: null,
+  assert.deepEqual((await f.bridge.complete(relay, { messageId: overflow, claimId: direct.claimId, hostedEventId: null,
     hostedTurnId: null, syncBatchIds: [overflow] })).syncBatchesAcked, [overflow]);
   for (const t of stranded) assert.equal(f.snapshot().receipts[t.x.id]!.state, 'complete');
 });
@@ -1874,41 +1874,41 @@ function prepareSpy(get: () => BridgeState | undefined) {
 test('ACK (direct/urgent): a promoted WAKE is ACKed at completion only; an omitted piggyback batch gets no ACK until handled', async () => {
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
   f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
-  const urgent = f.sync('jarvis', { subject: 'Now', dueAt: iso(start + HOUR) });
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
+  const urgent = f.sync('atlas', { subject: 'Now', dueAt: iso(start + HOUR) });
   const sent = await f.send(urgent);
   assert.equal(sent.class, 'wake'); assert.equal(f.snapshot().messages[sent.messageId]!.syncBatchIds!.length, 1);
   assert.deepEqual(acksIn(f.snapshot()), [], 'no ACK at send time');
-  const read = await f.bridge.read(friday, { messageId: urgent.id });
+  const read = await f.bridge.read(relay, { messageId: urgent.id });
   const batch = read.syncBatches![0]!.messageId;
-  const claim = await f.bridge.claim(friday, { messageId: urgent.id });
+  const claim = await f.bridge.claim(relay, { messageId: urgent.id });
   assert.deepEqual(claim.syncBatchIds, [batch]);
   assert.deepEqual(acksIn(f.snapshot()), [], 'no ACK at claim time');
-  const done = await f.bridge.complete(friday, { messageId: urgent.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+  const done = await f.bridge.complete(relay, { messageId: urgent.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   assert.deepEqual(spy.calls, [{ id: urgent.id, committed: false }], 'only the message ACK is pre-armed: the batch was not named');
   assert.deepEqual(ackOf(f.snapshot(), urgent.id).map(m => m.envelope.id), [done.ackMessageId]);
   assert.equal('syncBatchAcks' in done, false); assert.equal('syncBatchesAcked' in done, false);
   assert.deepEqual(ackOf(f.snapshot(), batch), [], 'omitted batch: no ACK');
   assert.equal(f.snapshot().receipts[batch], undefined, 'hold released, not acknowledged');
   // Omitting a batch is not proof of rejection.
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
-  assert.equal((await f.bridge.status(jarvis, { messageId: a.id })).reconciliation, 'batch');
-  await assert.rejects(f.handle(friday, batch, [batch]), /receipt_reconciliation_required/);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
+  assert.equal((await f.bridge.status(atlas, { messageId: a.id })).reconciliation, 'batch');
+  await assert.rejects(f.handle(relay, batch, [batch]), /receipt_reconciliation_required/);
   assert.equal(acksIn(f.snapshot()).length, 1);
 });
 
 test('ACK (piggyback): the carrier ACK plus one separate ACK per handled attached batch; items share their batch ACK', async () => {
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
   f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
-  const a = f.sync('jarvis', { subject: 'A' }), a2 = f.sync('jarvis', { subject: 'A2' }); await f.send(a); await f.send(a2);
+  const a = f.sync('atlas', { subject: 'A' }), a2 = f.sync('atlas', { subject: 'A2' }); await f.send(a); await f.send(a2);
   const w = f.message(); await f.send(w); // piggybacks batch 1 (a, a2)
-  const b = f.sync('jarvis', { subject: 'B' }); await f.send(b);
-  const read = await f.bridge.read(friday, { messageId: w.id }); // collects batch 2 (b)
+  const b = f.sync('atlas', { subject: 'B' }); await f.send(b);
+  const read = await f.bridge.read(relay, { messageId: w.id }); // collects batch 2 (b)
   assert.deepEqual(ids(read.syncBatches!), [[a.id, a2.id], [b.id]]);
   const [b1, b2] = read.syncBatches!.map(x => x.messageId);
-  const claim = await f.bridge.claim(friday, { messageId: w.id });
+  const claim = await f.bridge.claim(relay, { messageId: w.id });
   assert.deepEqual(claim.syncBatchIds, [b1, b2]);
-  const done = await f.bridge.complete(friday, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
+  const done = await f.bridge.complete(relay, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [b1, b2] });
   assert.deepEqual(spy.calls, [w.id, b1, b2].map(id => ({ id, committed: false })), 'every ACK pre-armed before the commit');
   const s = f.snapshot();
@@ -1917,7 +1917,7 @@ test('ACK (piggyback): the carrier ACK plus one separate ACK per handled attache
   const all = [done.ackMessageId, ...done.syncBatchAcks!.map(x => x.ackMessageId)];
   assert.equal(new Set(all).size, 3, 'three distinct ACKs; the carrier ACK is never reused');
   assert.deepEqual(all.map(id => s.messages[id!]!.envelope.correlationId), [w.id, b1, b2]);
-  for (const id of all) assert.deepEqual([s.messages[id!]!.envelope.from, s.messages[id!]!.envelope.to], ['friday', 'jarvis']);
+  for (const id of all) assert.deepEqual([s.messages[id!]!.envelope.from, s.messages[id!]!.envelope.to], ['relay', 'atlas']);
   // Each batch receipt links its own ACK (what queue dispatchReceiptOf resolves).
   assert.equal(s.receipts[w.id]!.ackMessageId, done.ackMessageId);
   for (const x of done.syncBatchAcks!) {
@@ -1932,7 +1932,7 @@ test('ACK (piggyback): the carrier ACK plus one separate ACK per handled attache
   }
   assert.deepEqual(done.jobIds!.sort(), all.flatMap(id => s.messages[id!]!.jobIds).sort());
   // ACK -> no ACK: the original sender completing a batch ACK creates nothing.
-  const back = await f.handle(jarvis, done.syncBatchAcks![0]!.ackMessageId!);
+  const back = await f.handle(atlas, done.syncBatchAcks![0]!.ackMessageId!);
   assert.equal(back.ackMessageId, null); assert.deepEqual(back.jobIds, []);
   assert.equal(acksIn(f.snapshot()).length, 3);
 });
@@ -1945,26 +1945,26 @@ test('ACK dedup: a lost completion response, retries and re-claims never duplica
     return out;
   } });
   const f = await fixture({ legacyCarriers: true, wrapStore });
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
-  const read = await f.bridge.read(friday, { messageId: w.id }), batch = read.syncBatches![0]!.messageId;
-  const claim = await f.bridge.claim(friday, { messageId: w.id });
+  const read = await f.bridge.read(relay, { messageId: w.id }), batch = read.syncBatches![0]!.messageId;
+  const claim = await f.bridge.claim(relay, { messageId: w.id });
   const params = { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] };
   const before = f.snapshot();
   lose = true;
-  await assert.rejects(f.bridge.complete(friday, params), /FIXTURE_COMMIT_RESPONSE_LOST/);
+  await assert.rejects(f.bridge.complete(relay, params), /FIXTURE_COMMIT_RESPONSE_LOST/);
   const committed = f.snapshot();
   assert.equal(acksIn(committed).length, 2, 'committed despite the lost response');
-  const retry = await f.bridge.complete(friday, params);
+  const retry = await f.bridge.complete(relay, params);
   assert.equal(retry.duplicate, true);
   assert.equal(retry.ackMessageId, committed.receipts[w.id]!.ackMessageId);
   assert.deepEqual(retry.syncBatchAcks, [{ batchMessageId: batch, ackMessageId: committed.receipts[batch]!.ackMessageId }]);
   assert.deepEqual(retry.syncBatchesAcked, [batch]);
   // Further retries, a direct re-claim of the batch, and a re-read change nothing.
-  await f.bridge.complete(friday, params);
-  assert.deepEqual(await f.bridge.claim(friday, { messageId: batch }), { duplicate: true, completed: true,
+  await f.bridge.complete(relay, params);
+  assert.deepEqual(await f.bridge.claim(relay, { messageId: batch }), { duplicate: true, completed: true,
     ackMessageId: committed.receipts[batch]!.ackMessageId });
-  await f.bridge.read(friday, { messageId: w.id });
+  await f.bridge.read(relay, { messageId: w.id });
   const after = f.snapshot();
   assert.equal(acksIn(after).length, 2);
   assert.deepEqual(after.probeAdmissions, before.probeAdmissions, 'ACKs never spend send admission quota');
@@ -1981,20 +1981,20 @@ test('ACK lost commit: a failed completion commit leaves the pre-armed dispatch 
   }) });
   let f!: Fx; const spy = prepareSpy(() => f.snapshot());
   f = await fixture({ legacyCarriers: true, wrapStore, bridgeOptions: { prepareReceipt: id => spy.prepareReceipt(id) } });
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
-  const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
-  const claim = await f.bridge.claim(friday, { messageId: w.id });
+  const batch = (await f.bridge.read(relay, { messageId: w.id })).syncBatches![0]!.messageId;
+  const claim = await f.bridge.claim(relay, { messageId: w.id });
   const params = { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] };
   failCommit = true;
-  await assert.rejects(f.bridge.complete(friday, params), /FIXTURE_COMMIT_FAILED/);
+  await assert.rejects(f.bridge.complete(relay, params), /FIXTURE_COMMIT_FAILED/);
   assert.deepEqual(spy.calls.map(c => c.id), [w.id, batch], 'both ACK dispatches were armed before the failed commit');
   const rolled = f.snapshot();
   assert.deepEqual(acksIn(rolled), []);
   assert.equal(rolled.receipts[w.id]!.state, 'claimed'); assert.equal(rolled.messages[batch]!.syncBatch!.ackedAt, undefined);
   // What the queue's dispatchReceiptOf resolves now: nothing (no ACK, no spawned work).
   assert.equal(rolled.receipts[batch]!.ackMessageId, undefined);
-  const done = await f.bridge.complete(friday, params);
+  const done = await f.bridge.complete(relay, params);
   const s = f.snapshot();
   assert.equal(acksIn(s).length, 2);
   // And after the retry: each armed receipt resolves to its own ACK's jobs.
@@ -2005,19 +2005,19 @@ test('ACK lost commit: a failed completion commit leaves the pre-armed dispatch 
 test('ACK is terminal (repro): reading, claiming or completing an ACK collects no SYNC and the pending queue stays pending', async () => {
   // A legacy ACK created with the flag off...
   const f = await fixture({ recipients: [] });
-  const m = f.message('jarvis'); await f.send(m);
-  const ackId = (await f.handle(friday, m.id)).ackMessageId;
+  const m = f.message('atlas'); await f.send(m);
+  const ackId = (await f.handle(relay, m.id)).ackMessageId;
   assert.ok(ackId);
   // ...then batching is enabled for the ACK's recipient and SYNC is queued to it.
-  f.enabled.recipients = ['jarvis'];
-  const pending = f.sync('friday', { subject: 'queued for jarvis' }); await f.send(pending);
+  f.enabled.recipients = ['atlas'];
+  const pending = f.sync('relay', { subject: 'queued for atlas' }); await f.send(pending);
   const before = f.snapshot();
   assert.equal(before.messages[pending.id]!.sync!.state, 'pending');
-  const read = await f.bridge.read(jarvis, { messageId: ackId });
+  const read = await f.bridge.read(atlas, { messageId: ackId });
   assert.equal('syncBatches' in read, false, 'an ACK read presents nothing');
-  const claim = await f.bridge.claim(jarvis, { messageId: ackId });
+  const claim = await f.bridge.claim(atlas, { messageId: ackId });
   assert.equal('syncBatchIds' in claim, false);
-  const done = await f.bridge.complete(jarvis, { messageId: ackId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+  const done = await f.bridge.complete(atlas, { messageId: ackId, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   assert.deepEqual([done.ackMessageId, done.jobIds, 'syncBatchAcks' in done], [null, [], false]);
   const after = f.snapshot();
   assert.equal(after.messages[pending.id]!.sync!.state, 'pending', 'still queued');
@@ -2026,91 +2026,91 @@ test('ACK is terminal (repro): reading, claiming or completing an ACK collects n
   assert.deepEqual(acksIn(after).map(x => x.envelope.id), [ackId], 'no reciprocal ACK');
   assert.deepEqual(after.jobs, before.jobs);
   // The data is intact for the next real read.
-  assert.deepEqual(ids((await f.bridge.inboxRead(jarvis)).syncBatches), [[pending.id]]);
+  assert.deepEqual(ids((await f.bridge.inboxRead(atlas)).syncBatches), [[pending.id]]);
 });
 
 test('ACK return path (repro): a batch ACK needs only a usable return window, not the batch\'s 12 h synthetic authority', async () => {
   const f = await fixture();
   const setSub = (until: number) => f.store.transaction(s => { for (const sub of Object.values(s.subscriptions)) sub.expiresAt = until; });
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   assert.equal(Date.parse(f.snapshot().messages[batch]!.envelope.expiresAt!), start + SYNC_BATCH_TTL_MS);
   // 30 minutes of return subscription: unobtainable under a 12 h coverage rule, enough for a <= 1 h ACK.
   await setSub(start + 30 * MINUTE);
   // The v1 rule still applies to a real message whose authority outlasts the path.
   await assert.rejects(f.send(f.message()), /return_subscription_required/);
-  const claim = await f.bridge.claim(friday, { messageId: batch });
+  const claim = await f.bridge.claim(relay, { messageId: batch });
   // Revoked between claim and completion: refused, nothing changes.
   await setSub(start - 1);
   const params = { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] };
   const held = f.snapshot();
-  await assert.rejects(f.bridge.complete(friday, params), /return_subscription_required/);
+  await assert.rejects(f.bridge.complete(relay, params), /return_subscription_required/);
   assert.deepEqual(f.snapshot(), held);
   await setSub(start + 30 * MINUTE);
-  const done = await f.bridge.complete(friday, params);
+  const done = await f.bridge.complete(relay, params);
   const ack = f.snapshot().messages[done.ackMessageId!];
   assert.equal(Date.parse(ack!.envelope.expiresAt!), start + 30 * MINUTE, 'ACK lifetime capped to the return window');
   assert.ok(ack!.authorization.expiresAt <= start + 30 * MINUTE);
   // Too short a window (under 5 min past the lease) is refused at claim, with no state change.
   // (Sending a SYNC item keeps the strict v1 rule: after a rollback it is ACKed natively.)
   await setSub(start + 6 * HOUR);
-  const b = f.sync('jarvis', { subject: 'B' }); await f.send(b);
-  const next = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const b = f.sync('atlas', { subject: 'B' }); await f.send(b);
+  const next = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   await setSub(start + 5 * MINUTE);
   const before = f.snapshot();
-  await assert.rejects(f.bridge.claim(friday, { messageId: next }), /return_subscription_required/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: next }), /return_subscription_required/);
   assert.deepEqual(f.snapshot(), before);
   // A durable denial of the return path's owner closes it the same way.
   await setSub(start + 30 * MINUTE);
-  await f.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; });
-  await assert.rejects(f.bridge.claim(friday, { messageId: next }), /message_authorization_inactive|return_subscription_required/);
+  await f.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; });
+  await assert.rejects(f.bridge.claim(relay, { messageId: next }), /message_authorization_inactive|return_subscription_required/);
   assert.deepEqual(ackOf(f.snapshot(), next), []);
 });
 
 test('ACK return path: an attached batch without a usable return path is deferred at claim and cannot be ACKed by the carrier', async () => {
   const f = await fixture({ legacyCarriers: true });
-  const a = f.sync('jarvis', { subject: 'A' }); await f.send(a);
+  const a = f.sync('atlas', { subject: 'A' }); await f.send(a);
   const w = f.message(); await f.send(w);
-  const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
+  const batch = (await f.bridge.read(relay, { messageId: w.id })).syncBatches![0]!.messageId;
   // A batch owned by a principal that has no return subscription (e.g. a rotated key).
   await f.store.transaction(s => { s.messages[batch]!.authorization.owner = 'd'.repeat(64); });
-  const claim = await f.bridge.claim(friday, { messageId: w.id });
+  const claim = await f.bridge.claim(relay, { messageId: w.id });
   assert.deepEqual([claim.syncBatchIds, claim.syncBatchesDeferred], [[], [batch]]);
-  await assert.rejects(f.bridge.complete(friday, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
+  await assert.rejects(f.bridge.complete(relay, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [batch] }), /sync_batch_not_held/);
-  const done = await f.bridge.complete(friday, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
+  const done = await f.bridge.complete(relay, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   assert.ok(done.ackMessageId); assert.deepEqual(ackOf(f.snapshot(), batch), []);
 });
 
 test('ACK: expired items are skipped without completing their original receipts; policy fences remain', async () => {
   const f = await fixture();
-  const a = f.sync('jarvis', { subject: 'A', expiresAt: iso(start + 3 * HOUR) }); await f.send(a);
+  const a = f.sync('atlas', { subject: 'A', expiresAt: iso(start + 3 * HOUR) }); await f.send(a);
   f.set(start + 4 * HOUR);
-  const read = await f.bridge.inboxRead(friday), batch = read.syncBatches[0]!.messageId;
+  const read = await f.bridge.inboxRead(relay), batch = read.syncBatches[0]!.messageId;
   assert.equal(read.syncBatches[0]!.items[0]!.expired, true);
-  const done = await f.handle(friday, batch, [batch]);
+  const done = await f.handle(relay, batch, [batch]);
   assert.equal(f.snapshot().receipts[a.id], undefined, 'an expired v1 receipt is never completed through a batch');
   assert.deepEqual(ackOf(f.snapshot(), batch).map(m => m.envelope.id), [done.ackMessageId]);
   // A policy change closes the batch: no claim, no ACK.
   const g = await fixture();
-  await g.send(g.sync('jarvis', { subject: 'P' }));
-  const gb = (await g.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  (g.bridge.messagePolicyIds as Record<string, string>).jarvis = 'e'.repeat(64);
-  await assert.rejects(g.bridge.claim(friday, { messageId: gb }), /message_authorization_inactive/);
+  await g.send(g.sync('atlas', { subject: 'P' }));
+  const gb = (await g.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  (g.bridge.messagePolicyIds as Record<string, string>).atlas = 'e'.repeat(64);
+  await assert.rejects(g.bridge.claim(relay, { messageId: gb }), /message_authorization_inactive/);
   // A durable denial of the batch's sender after the claim refuses the completion.
   const h = await fixture();
-  await h.send(h.sync('jarvis', { subject: 'D' }));
-  const hb = (await h.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  const claim = await h.bridge.claim(friday, { messageId: hb });
-  await h.store.transaction(s => { s.resourceDenials = { [jarvis.principalKey]: {} as ResourceDenial }; });
-  await assert.rejects(h.bridge.complete(friday, { messageId: hb, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
+  await h.send(h.sync('atlas', { subject: 'D' }));
+  const hb = (await h.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  const claim = await h.bridge.claim(relay, { messageId: hb });
+  await h.store.transaction(s => { s.resourceDenials = { [atlas.principalKey]: {} as ResourceDenial }; });
+  await assert.rejects(h.bridge.complete(relay, { messageId: hb, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [hb] }), /message_authorization_inactive/);
   for (const x of [g, h]) assert.deepEqual(acksIn(x.snapshot()), []);
 });
 
 test('ACK (stranded fallback): a re-homed batch on a flush carrier gets its own ACK, and its old carrier does not repeat it', async () => {
   const { f, x, w, batch } = await deadCarrier();
-  const y = f.sync('jarvis', { subject: 'Y' }); await f.send(y);
+  const y = f.sync('atlas', { subject: 'Y' }); await f.send(y);
   f.set(noon + 5000);
   const carrier = (await f.bridge.flushSync()).dispatch[0];
   assert.notEqual(carrier, batch);
@@ -2146,14 +2146,14 @@ test('ACK capacity: a 32-ID completion creates and pre-arms 32 distinct batch AC
 
 test('ACK with the flag turned off: an outstanding batch still gets exactly one ACK; v1 messages keep theirs', async () => {
   const f = await fixture();
-  await f.send(f.sync('jarvis', { subject: 'A' }));
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  await f.send(f.sync('atlas', { subject: 'A' }));
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   f.enabled.recipients = [];
-  const done = await f.handle(friday, batch, [batch]);
+  const done = await f.handle(relay, batch, [batch]);
   assert.deepEqual(ackOf(f.snapshot(), batch).map(m => m.envelope.id), [done.ackMessageId]);
   const m = f.message(); await f.send(m);
-  assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: m.id }), false);
-  assert.ok((await f.handle(friday, m.id)).ackMessageId);
+  assert.equal('syncBatches' in await f.bridge.read(relay, { messageId: m.id }), false);
+  assert.ok((await f.handle(relay, m.id)).ackMessageId);
   assert.equal(acksIn(f.snapshot()).length, 2);
 });
 
@@ -2167,19 +2167,19 @@ test('ACK: an empty flush creates no batch and no ACK', async () => {
 // --- ACK targets keep their own current authority -----------------------------
 const OTHER_POLICY = 'd'.repeat(64);
 const whoWith = (role: string, { policyId = policy, key }: { policyId?: string; key?: string } = {}) => Object.defineProperty<Principal>({ role, scopes: Object.values(SCOPES[role]!),
-  principalKey: key || (role === 'jarvis' ? 'a' : 'b').repeat(64) }, VERIFIED_AUTHORIZATION,
+  principalKey: key || (role === 'atlas' ? 'a' : 'b').repeat(64) }, VERIFIED_AUTHORIZATION,
 { value: { policyId, expiresAt: start + 7 * 86400000 } }) as VerifiedPrincipal;
 // An old-policy batch stranded on its old carrier, then a policy rotation and
 // new SYNC data: the noon flush makes a fresh (new-policy) carrier that
 // attaches the old batch (normal carrier-loss fallback).
 async function freshCarrierOldBatch(sender: string) {
-  const recipient = sender === 'jarvis' ? 'friday' : 'jarvis';
+  const recipient = sender === 'atlas' ? 'relay' : 'atlas';
   const f = await fixture({ legacyCarriers: true, recipients: [recipient] });
   const old = f.sync(sender, { subject: 'old' }); await f.send(old);
   const w = f.message(sender); await f.send(w);
   const oldBatch = f.snapshot().messages[w.id]!.syncBatchIds![0];
   (f.bridge.messagePolicyIds as Record<string, string>)[sender] = OTHER_POLICY;
-  if (sender === 'jarvis') {
+  if (sender === 'atlas') {
     // The events peer re-subscribes under the new policy (its return path).
     await f.store.transaction(s => { for (const sub of Object.values(s.subscriptions)) sub.authorization!.policyId = OTHER_POLICY; });
   }
@@ -2189,7 +2189,7 @@ async function freshCarrierOldBatch(sender: string) {
   assert.deepEqual(f.snapshot().messages[carrier!]!.syncBatchIds, [oldBatch], 'old batch attached to the fresh carrier');
   return { f, recipient, old, fresh, oldBatch, carrier, as: whoWith(recipient) };
 }
-for (const sender of ['friday', 'jarvis']) {
+for (const sender of ['relay', 'atlas']) {
   test(`ACK target authority (${sender} -> peer): a fresh carrier never holds or ACKs a batch whose policy was withdrawn`, async () => {
     const { f, old, fresh, oldBatch, carrier, as } = await freshCarrierOldBatch(sender);
     const read = await f.bridge.read(as, { messageId: carrier });
@@ -2211,48 +2211,48 @@ for (const sender of ['friday', 'jarvis']) {
   });
 }
 
-test('ACK target authority mid-await (friday -> jarvis): a batch denied between pre-arm and commit refuses the whole completion', async () => {
+test('ACK target authority mid-await (relay -> atlas): a batch denied between pre-arm and commit refuses the whole completion', async () => {
   let f!: Fx, deny = false;
   const itemOwner = 'f'.repeat(64);
-  f = await fixture({ legacyCarriers: true, recipients: ['jarvis'], bridgeOptions: { prepareReceipt: async () => {
+  f = await fixture({ legacyCarriers: true, recipients: ['atlas'], bridgeOptions: { prepareReceipt: async () => {
     if (deny) await f.store.transaction(s => { s.resourceDenials = { [itemOwner]: {} as ResourceDenial }; });
   } } });
   // Items admitted by one principal, the carrier by another (same role and policy).
-  const item = f.sync('friday', { subject: 'I' }); await f.send(item, whoWith('friday', { key: itemOwner }));
-  const w = f.message('friday'); await f.send(w);
-  const batch = (await f.bridge.read(jarvis, { messageId: w.id })).syncBatches![0]!.messageId;
-  const claim = await f.bridge.claim(jarvis, { messageId: w.id });
+  const item = f.sync('relay', { subject: 'I' }); await f.send(item, whoWith('relay', { key: itemOwner }));
+  const w = f.message('relay'); await f.send(w);
+  const batch = (await f.bridge.read(atlas, { messageId: w.id })).syncBatches![0]!.messageId;
+  const claim = await f.bridge.claim(atlas, { messageId: w.id });
   assert.deepEqual(claim.syncBatchIds, [batch]);
   const params = { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch] };
   const before = f.snapshot();
   deny = true;
-  await assert.rejects(f.bridge.complete(jarvis, params), (e: BridgeError) => e.code === 'sync_batch_authorization_inactive' &&
+  await assert.rejects(f.bridge.complete(atlas, params), (e: BridgeError) => e.code === 'sync_batch_authorization_inactive' &&
     e.details?.batchMessageId === batch);
   deny = false;
   const after = f.snapshot();
   assert.deepEqual(acksIn(after), []); assert.deepEqual(after.receipts, before.receipts, 'nothing committed');
   // The carrier alone still completes; the withdrawn batch gets no ACK.
-  const done = await f.bridge.complete(jarvis, { ...params, syncBatchIds: [] });
+  const done = await f.bridge.complete(atlas, { ...params, syncBatchIds: [] });
   assert.ok(done.ackMessageId); assert.deepEqual(ackOf(f.snapshot(), batch), []);
 });
 
-test('ACK target authority mid-await (jarvis -> friday): a policy rotation between pre-arm and commit creates no ACK at all', async () => {
+test('ACK target authority mid-await (atlas -> relay): a policy rotation between pre-arm and commit creates no ACK at all', async () => {
   let f!: Fx, rotate = false;
-  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: async () => { if (rotate) (f.bridge.messagePolicyIds as Record<string, string>).jarvis = OTHER_POLICY; } } });
-  await f.send(f.sync('jarvis', { subject: 'I' }));
+  f = await fixture({ legacyCarriers: true, bridgeOptions: { prepareReceipt: async () => { if (rotate) (f.bridge.messagePolicyIds as Record<string, string>).atlas = OTHER_POLICY; } } });
+  await f.send(f.sync('atlas', { subject: 'I' }));
   const w = f.message(); await f.send(w);
-  const batch = (await f.bridge.read(friday, { messageId: w.id })).syncBatches![0]!.messageId;
-  const claim = await f.bridge.claim(friday, { messageId: w.id });
+  const batch = (await f.bridge.read(relay, { messageId: w.id })).syncBatches![0]!.messageId;
+  const claim = await f.bridge.claim(relay, { messageId: w.id });
   const before = f.snapshot();
   rotate = true;
-  await assert.rejects(f.bridge.complete(friday, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
+  await assert.rejects(f.bridge.complete(relay, { messageId: w.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null,
     syncBatchIds: [batch] }), /message_authorization_inactive/);
   assert.deepEqual(acksIn(f.snapshot()), []); assert.deepEqual(f.snapshot().receipts, before.receipts);
 });
 
-for (const direction of ['jarvis', 'friday']) test(`batch dispositions (${direction}): mixed live/expired, ACK read and lost-response replay are durable`, async () => {
-  const f = await fixture({ recipients: ['jarvis', 'friday'] });
-  const recipient = f.principal(direction === 'jarvis' ? 'friday' : 'jarvis');
+for (const direction of ['atlas', 'relay']) test(`batch dispositions (${direction}): mixed live/expired, ACK read and lost-response replay are durable`, async () => {
+  const f = await fixture({ recipients: ['atlas', 'relay'] });
+  const recipient = f.principal(direction === 'atlas' ? 'relay' : 'atlas');
   const expired = f.sync(direction, { expiresAt: iso(start + 3 * HOUR) });
   const live = f.sync(direction, { subject: 'live' });
   await f.send(expired); await f.send(live);
@@ -2282,80 +2282,80 @@ for (const direction of ['jarvis', 'friday']) test(`batch dispositions (${direct
 
 test('batch dispositions: expiry crossing during a claim is skipped at commit, attached batches are exact and atomic', async () => {
   const f = await fixture({ legacyCarriers: true });
-  const x = f.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
+  const x = f.sync('atlas', { expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
   f.set(start + 3 * HOUR - 20);
   const wake = f.message(); await f.send(wake);
-  const read = await f.bridge.read(friday, { messageId: wake.id }), batch = read.syncBatches![0]!;
+  const read = await f.bridge.read(relay, { messageId: wake.id }), batch = read.syncBatches![0]!;
   assert.equal(batch.items[0]!.disposition, 'pending');
-  const claim = await f.bridge.claim(friday, { messageId: wake.id });
+  const claim = await f.bridge.claim(relay, { messageId: wake.id });
   f.advance(20); // exact inclusive expiry, but the carrier and its 60 s claim are live
   const params = { messageId: wake.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null, syncBatchIds: [batch.messageId] };
-  await assert.rejects(f.bridge.complete(friday, { ...params, syncBatchDispositions: [] }), /invalid_params/);
+  await assert.rejects(f.bridge.complete(relay, { ...params, syncBatchDispositions: [] }), /invalid_params/);
   assert.equal(acksIn(f.snapshot()).length, 0, 'a caller cannot invent dispositions or skip live items');
-  await assert.rejects(f.bridge.complete(friday, params), /sync_batch_disposition_required/);
+  await assert.rejects(f.bridge.complete(relay, params), /sync_batch_disposition_required/);
   assert.equal(acksIn(f.snapshot()).length, 0);
-  await assert.rejects(f.bridge.complete(friday, { ...params, syncItemDispositions: [
+  await assert.rejects(f.bridge.complete(relay, { ...params, syncItemDispositions: [
     { batchMessageId: batch.messageId, messageId: randomUUID(), disposition: 'skipped_expired' }] }), /invalid_sync_item_disposition/);
-  await assert.rejects(f.bridge.complete(friday, { ...params, syncItemDispositions: [
+  await assert.rejects(f.bridge.complete(relay, { ...params, syncItemDispositions: [
     { batchMessageId: randomUUID(), messageId: x.id, disposition: 'skipped_expired' }] }), /invalid_sync_item_disposition/);
   const explicit = { ...params, syncItemDispositions: [{ batchMessageId: batch.messageId, messageId: x.id, disposition: 'skipped_expired' }] };
-  const done = await f.bridge.complete(friday, explicit);
+  const done = await f.bridge.complete(relay, explicit);
   assert.deepEqual(done.syncBatchOutcomes, [{ batchMessageId: batch.messageId, items: [{ messageId: x.id, disposition: 'skipped_expired' }],
     handledCount: 0, skippedExpiredCount: 1 }]);
   assert.equal(f.snapshot().receipts[x.id], undefined);
   assert.equal(acksIn(f.snapshot()).length, 2, 'carrier ACK and truthful batch ACK, no per-item ACK');
   const ack = done.syncBatchAcks![0]!.ackMessageId!;
-  assert.deepEqual((await f.bridge.read(jarvis, { messageId: ack })).syncBatchOutcome, done.syncBatchOutcomes![0]);
-  assert.equal((await f.handle(jarvis, ack)).ackMessageId, null, 'ACK stays terminal');
-  assert.deepEqual((await f.bridge.complete(friday, params)).syncBatchOutcomes, done.syncBatchOutcomes);
+  assert.deepEqual((await f.bridge.read(atlas, { messageId: ack })).syncBatchOutcome, done.syncBatchOutcomes![0]);
+  assert.equal((await f.handle(atlas, ack)).ackMessageId, null, 'ACK stays terminal');
+  assert.deepEqual((await f.bridge.complete(relay, params)).syncBatchOutcomes, done.syncBatchOutcomes);
 });
 
 for (const disposition of ['handled', 'skipped_expired'] as const) test(`expiry crossing: explicit ${disposition} report, no expired v1 completion, stable post-ACK views`, async () => {
   const f = await fixture();
-  const x = f.sync('jarvis', { expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
+  const x = f.sync('atlas', { expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
   f.set(start + 3 * HOUR - 30);
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  const claim = await f.bridge.claim(friday, { messageId: batch });
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  const claim = await f.bridge.claim(relay, { messageId: batch });
   const params = { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null };
   // Cannot drop a still-live item using an expiry disposition.
-  await assert.rejects(f.bridge.complete(friday, { ...params, syncItemDispositions: [
+  await assert.rejects(f.bridge.complete(relay, { ...params, syncItemDispositions: [
     { batchMessageId: batch, messageId: x.id, disposition: 'skipped_expired' }] }), /invalid_sync_item_disposition/);
   const handledAt = iso(f.clock() + 10);
   f.advance(30);
-  await assert.rejects(f.bridge.complete(friday, params), /sync_batch_disposition_required/);
+  await assert.rejects(f.bridge.complete(relay, params), /sync_batch_disposition_required/);
   assert.equal(acksIn(f.snapshot()).length, 0);
   // A refresh must not erase evidence that live text was already presented.
-  assert.equal((await f.bridge.read(friday, { messageId: batch })).syncBatches![0]!.items[0]!.disposition, 'requires_disposition');
+  assert.equal((await f.bridge.read(relay, { messageId: batch })).syncBatches![0]!.items[0]!.disposition, 'requires_disposition');
   for (const invalidAt of [iso(start + 3 * HOUR), iso(start), iso(f.clock() + 1)]) {
-    await assert.rejects(f.bridge.complete(friday, { ...params, syncItemDispositions: [
+    await assert.rejects(f.bridge.complete(relay, { ...params, syncItemDispositions: [
       { batchMessageId: batch, messageId: x.id, disposition: 'handled', handledAt: invalidAt }] }), /invalid_sync_item_disposition/);
   }
   const attestation = { batchMessageId: batch, messageId: x.id, disposition, ...(disposition === 'handled' ? { handledAt } : {}) };
-  const done = await f.bridge.complete(friday, { ...params, syncItemDispositions: [attestation] });
+  const done = await f.bridge.complete(relay, { ...params, syncItemDispositions: [attestation] });
   const outcome = done.syncBatchOutcomes![0]!;
   assert.deepEqual(outcome.items, [{ messageId: x.id, disposition, ...(disposition === 'handled' ? { handledAt } : {}) }]);
   assert.equal(f.snapshot().receipts[x.id], undefined);
-  await assert.rejects(f.bridge.claim(friday, { messageId: x.id }));
-  const status = await f.bridge.status(jarvis, { messageId: x.id });
+  await assert.rejects(f.bridge.claim(relay, { messageId: x.id }));
+  const status = await f.bridge.status(atlas, { messageId: x.id });
   assert.equal(status.receiptCompleted, false);
   assert.equal(status.deliveryState, disposition === 'handled' ? 'receiver_confirmed' : 'expired_unacknowledged');
   assert.equal(status.batchAckMessageId, disposition === 'handled' ? done.ackMessageId : undefined);
   assert.equal(!!f.snapshot().senderOutbox?.[x.id], disposition !== 'handled');
   f.advance(MINUTE);
-  const read = await f.bridge.read(friday, { messageId: batch });
+  const read = await f.bridge.read(relay, { messageId: batch });
   assert.equal(read.syncBatches![0]!.items[0]!.disposition, disposition);
   assert.deepEqual(read.syncBatches![0]!.outcome, outcome);
-  assert.deepEqual((await f.bridge.read(jarvis, { messageId: done.ackMessageId })).syncBatchOutcome, outcome);
-  assert.deepEqual((await f.bridge.complete(friday, params)).syncBatchOutcomes, [outcome]);
+  assert.deepEqual((await f.bridge.read(atlas, { messageId: done.ackMessageId })).syncBatchOutcome, outcome);
+  assert.deepEqual((await f.bridge.complete(relay, params)).syncBatchOutcomes, [outcome]);
   f.advance(SYNC_BATCH_TTL_MS);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, [], 'a skipped closure never requeues');
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, [], 'a skipped closure never requeues');
 });
 
 test('legacy body-bearing batch read is redacted without changing immutable hash/envelope/outbox; missing items fail closed', async () => {
   const f = await fixture();
   const secretBody = 'SYNTHETIC_EXPIRED_BODY', attachmentId = randomUUID();
-  const x = f.sync('jarvis', { text: secretBody, expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const x = f.sync('atlas', { text: secretBody, expiresAt: iso(start + 3 * HOUR) }); await f.send(x);
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   await f.store.transaction(s => {
     // Seed a pre-change stored envelope exactly as an older deployment could retain it.
     s.messages[batch]!.envelope.text = `${secretBody} attachmentIds ${attachmentId}`;
@@ -2364,7 +2364,7 @@ test('legacy body-bearing batch read is redacted without changing immutable hash
   });
   const before = f.snapshot();
   f.set(start + 3 * HOUR);
-  const read = await f.bridge.read(friday, { messageId: batch });
+  const read = await f.bridge.read(relay, { messageId: batch });
   assert.equal(JSON.stringify(read).includes(secretBody), false);
   assert.equal(JSON.stringify(read).includes(attachmentId), false);
   assert.equal(read.syncBatches![0]!.items[0]!.disposition, 'requires_disposition', 'legacy full live presentation remains ambiguous');
@@ -2372,13 +2372,13 @@ test('legacy body-bearing batch read is redacted without changing immutable hash
   assert.deepEqual(after.messages[batch]!.envelope, before.messages[batch]!.envelope);
   assert.equal(after.messages[batch]!.hash, before.messages[batch]!.hash);
   assert.deepEqual(after.jobs, before.jobs);
-  const claim = await f.bridge.claim(friday, { messageId: batch });
+  const claim = await f.bridge.claim(relay, { messageId: batch });
   const params = { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null };
-  await assert.rejects(f.bridge.complete(friday, params), /sync_batch_disposition_required/);
+  await assert.rejects(f.bridge.complete(relay, params), /sync_batch_disposition_required/);
   await f.store.transaction(s => { delete s.messages[x.id]; });
   const missing = f.snapshot();
-  await assert.rejects(f.bridge.read(friday, { messageId: batch }), /sync_batch_item_missing/);
-  await assert.rejects(f.bridge.complete(friday, params), /sync_batch_item_missing/);
+  await assert.rejects(f.bridge.read(relay, { messageId: batch }), /sync_batch_item_missing/);
+  await assert.rejects(f.bridge.complete(relay, params), /sync_batch_item_missing/);
   assert.deepEqual(f.snapshot(), missing, 'no ACK or partial completion commits');
 });
 
@@ -2392,9 +2392,9 @@ for (const scenario of ['accepted_without_read','omitted_attached_batch','crash_
     await f.bridge.markSyncDispatched([batch]);
   } else {
     const carrier = f.message(); await f.send(carrier);
-    batch = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches![0]!.messageId;
-    const claim = await f.bridge.claim(friday, { messageId: carrier.id });
-    if (scenario === 'omitted_attached_batch') await f.bridge.complete(friday, {
+    batch = (await f.bridge.read(relay, { messageId: carrier.id })).syncBatches![0]!.messageId;
+    const claim = await f.bridge.claim(relay, { messageId: carrier.id });
+    if (scenario === 'omitted_attached_batch') await f.bridge.complete(relay, {
       messageId: carrier.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null });
   }
   // Synthetic successful HTTP delivery, not a real receiver or provider test.
@@ -2407,7 +2407,7 @@ for (const scenario of ['accepted_without_read','omitted_attached_batch','crash_
   const recovered = await f.bridge.flushSync();
   if (scenario !== 'accepted_without_read') {
     assert.deepEqual(recovered.dispatch, []);
-    assert.equal((await f.bridge.status(jarvis, { messageId: batch })).deliveryState, 'uncertain');
+    assert.equal((await f.bridge.status(atlas, { messageId: batch })).deliveryState, 'uncertain');
     return;
   }
   assert.deepEqual(recovered.dispatch, [batch], 'native recovery keeps the canonical batch messageId');
@@ -2419,22 +2419,22 @@ for (const scenario of ['accepted_without_read','omitted_attached_batch','crash_
   assert.equal(newJobs[0]!.maxAttempts, 1);
   assert.equal(JSON.parse(newJobs[0]!.body).data.messageId, batch);
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery!.generation, 1);
-  assert.equal((await f.bridge.read(friday, { messageId: batch })).syncBatches![0]!.messageId, batch);
-  const receipt = await f.bridge.claim(friday, { messageId: batch });
-  const done = await f.bridge.complete(friday, { messageId: batch, claimId: receipt.claimId, hostedEventId: null, hostedTurnId: null });
+  assert.equal((await f.bridge.read(relay, { messageId: batch })).syncBatches![0]!.messageId, batch);
+  const receipt = await f.bridge.claim(relay, { messageId: batch });
+  const done = await f.bridge.complete(relay, { messageId: batch, claimId: receipt.claimId, hostedEventId: null, hostedTurnId: null });
   assert.ok(done.ackMessageId);
-  assert.deepEqual((await f.bridge.complete(friday, { messageId: batch, claimId: receipt.claimId, hostedEventId: null, hostedTurnId: null })).syncBatchOutcomes, done.syncBatchOutcomes);
+  assert.deepEqual((await f.bridge.complete(relay, { messageId: batch, claimId: receipt.claimId, hostedEventId: null, hostedTurnId: null })).syncBatchOutcomes, done.syncBatchOutcomes);
 });
 
 function recoveryWorker(f: Fx, observed: { eventId: string; messageId: string }[], store: Store = f.store) {
   return new DeliveryWorker({ store, clock: f.clock, enabled: true, policyId: policy,
-    messagePolicyIds: { jarvis: policy, friday: policy }, protector: f.events.protector,
+    messagePolicyIds: { atlas: policy, relay: policy }, protector: f.events.protector,
     accessAllowed: async () => true,
     webhookSender: async job => { observed.push({ eventId: job.eventId, messageId: job.messageId }); return { status: 200, [DELIVERY_TRANSPORT_OUTCOME]: { terminal: false } }; },
     transport: async (_url, req) => { const event = JSON.parse(req.body); observed.push({ eventId: event.eventId, messageId: event.data.messageId }); return { status: 200 }; } });
 }
-async function recoveryFixture(from = 'jarvis', options: FixtureOptions = {}) {
-  const f = await fixture({ ...options, recipients: [from === 'jarvis' ? 'friday' : 'jarvis'] });
+async function recoveryFixture(from = 'atlas', options: FixtureOptions = {}) {
+  const f = await fixture({ ...options, recipients: [from === 'atlas' ? 'relay' : 'atlas'] });
   const item = f.sync(from); await f.send(item); f.set(noon);
   const batch = (await f.bridge.flushSync()).dispatch[0]!;
   await f.bridge.markSyncDispatched([batch]);
@@ -2442,7 +2442,7 @@ async function recoveryFixture(from = 'jarvis', options: FixtureOptions = {}) {
   for (const id of f.snapshot().messages[batch]!.jobIds) await worker.run(id);
   return { f, item, batch, observed, worker };
 }
-for (const from of ['jarvis', 'friday']) test(`receipt recovery (${from}): conservative backoff, fresh event IDs, immutable first HTTP evidence and bounded exhaustion`, async () => {
+for (const from of ['atlas', 'relay']) test(`receipt recovery (${from}): conservative backoff, fresh event IDs, immutable first HTTP evidence and bounded exhaustion`, async () => {
   const { f, batch, observed, worker } = await recoveryFixture(from);
   const initial = f.snapshot(), originalId = initial.messages[batch]!.jobIds[0]!;
   const original = initial.jobs[originalId];
@@ -2458,7 +2458,7 @@ for (const from of ['jarvis', 'friday']) test(`receipt recovery (${from}): conse
     assert.equal((await worker.run(ids[0]!)).attempted, false, 'duplicate queue callback is not another send');
     await f.bridge.markSyncDispatched([batch]);
     assert.deepEqual(f.snapshot().jobs[originalId], original, 'original attempts/first outcome/body are never reset');
-    assert.equal(f.snapshot().syncQueues![from === 'jarvis' ? 'friday' : 'jarvis']!.flushCount, generation + 1);
+    assert.equal(f.snapshot().syncQueues![from === 'atlas' ? 'relay' : 'atlas']!.flushCount, generation + 1);
     next = s.messages[batch]!.syncBatch!.recovery!.nextAt;
   }
   f.set(next + HOUR);
@@ -2471,26 +2471,26 @@ for (const from of ['jarvis', 'friday']) test(`receipt recovery (${from}): conse
 test('receipt recovery: live batch/item holds defer; completion, expiry and withdrawal suppress reserved recovery jobs', async () => {
   const { f, batch, item, worker, observed } = await recoveryFixture();
   f.set(noon + SYNC_RECEIPT_RECOVERY_MS - 1);
-  await f.bridge.read(friday, { messageId: batch });
-  const claim = await f.bridge.claim(friday, { messageId: batch });
+  await f.bridge.read(relay, { messageId: batch });
+  const claim = await f.bridge.claim(relay, { messageId: batch });
   f.advance(1); assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
   f.advance(60000); assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
-  assert.equal((await f.bridge.status(jarvis, { messageId: item.id })).reconciliation, 'batch');
-  await assert.rejects(f.bridge.claim(friday, { messageId: batch }), /receipt_reconciliation_required/);
-  await assert.rejects(f.bridge.complete(friday, { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }), /stale_receipt_claim/);
+  assert.equal((await f.bridge.status(atlas, { messageId: item.id })).reconciliation, 'batch');
+  await assert.rejects(f.bridge.claim(relay, { messageId: batch }), /receipt_reconciliation_required/);
+  await assert.rejects(f.bridge.complete(relay, { messageId: batch, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null }), /stale_receipt_claim/);
   assert.equal(observed.length, 1);
   assert.equal(f.snapshot().receipts[item.id], undefined);
   await f.bridge.markSyncDispatched([batch]); f.advance(HOUR);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
   // Independent legacy item holds also fence generation reservation.
   const g = await recoveryFixture(); g.f.set(noon + SYNC_RECEIPT_RECOVERY_MS);
-  await g.f.store.transaction(s => { s.receipts[g.item.id] = { state:'claimed', claimId:randomUUID(), owner:friday.principalKey, leaseUntil:g.f.clock()+60000 }; });
+  await g.f.store.transaction(s => { s.receipts[g.item.id] = { state:'claimed', claimId:randomUUID(), owner:relay.principalKey, leaseUntil:g.f.clock()+60000 }; });
   assert.deepEqual((await g.f.bridge.flushSync()).dispatch, []);
   g.f.advance(60000); assert.deepEqual((await g.f.bridge.flushSync()).dispatch, []);
   await g.f.store.transaction(s => { delete s.receipts[g.item.id]; }); // Separate withdrawal case.
   assert.deepEqual((await g.f.bridge.flushSync()).dispatch, [g.batch]);
   const gid = g.f.snapshot().messages[g.batch]!.jobIds.at(-1)!;
-  (g.f.bridge.messagePolicyIds as Record<string,string>).jarvis = 'd'.repeat(64);
+  (g.f.bridge.messagePolicyIds as Record<string,string>).atlas = 'd'.repeat(64);
   assert.deepEqual((await g.f.bridge.flushSync()).results, [], 'withdrawn source is not re-notified');
   const denied = new DeliveryWorker({ store:g.f.store, enabled:true, clock:g.f.clock, messagePolicyIds:g.f.bridge.messagePolicyIds!,
     accessAllowed:async()=>true, webhookSender:async()=>{ throw Error('must not send'); } });
@@ -2509,11 +2509,11 @@ test('receipt recovery: concurrent ticks and a lost enqueue response preserve on
   assert.equal(all.flatMap(r => r.results).filter(r => r.outcome === 'receipt_recovery').length, 1);
   assert.ok(all.every(r => r.dispatch.includes(batch)));
   const s = f.snapshot(), ids = s.messages[batch]!.jobIds.filter(id => !before.jobs[id]);
-  assert.equal(ids.length, 1); assert.equal(s.syncQueues!.friday!.flushCount, 2);
+  assert.equal(ids.length, 1); assert.equal(s.syncQueues!.relay!.flushCount, 2);
   // Commit survived the process; its first enqueue failed/response was lost.
   const restarted = new MemoryStore(JSON.parse(JSON.stringify(s)) as BridgeState);
   const bridge = new Bridge({ store:restarted, clock:f.clock, dailyEnabled:true,
-    messagePolicyIds:{jarvis:policy,friday:policy}, wakeSync:()=>[] }); // rollback retains existing batches
+    messagePolicyIds:{atlas:policy,relay:policy}, wakeSync:()=>[] }); // rollback retains existing batches
   assert.deepEqual((await bridge.flushSync()).dispatch, [batch]);
   const failedEnqueue = await reofferOverdueJobs(restarted, () => { throw Error('synthetic enqueue failed'); }, f.clock(), { pendingGraceMs:10*MINUTE });
   assert.equal(failedEnqueue.failed, 1, 'recovery pending jobs do not wait the ordinary dispatch grace again');
@@ -2531,7 +2531,7 @@ for (const afterCommit of [false, true]) test(`receipt recovery: ${afterCommit ?
   let armed = false;
   const isRecovery = (value: unknown): boolean => !!value && typeof value === 'object' && 'results' in value && Array.isArray(value.results) &&
     value.results.some((r:unknown) => !!r && typeof r === 'object' && 'outcome' in r && r.outcome === 'receipt_recovery');
-  const setup = await recoveryFixture('jarvis', { wrapStore: store => ({ transaction: async fn => {
+  const setup = await recoveryFixture('atlas', { wrapStore: store => ({ transaction: async fn => {
     const output = await store.transaction(s => { const result = fn(s); if (armed && !afterCommit && isRecovery(result)) { armed=false; throw Error('synthetic commit failure'); } return result; });
     if (armed && afterCommit && isRecovery(output)) { armed=false; throw Error('synthetic lost commit response'); }
     return output;
@@ -2541,20 +2541,20 @@ for (const afterCommit of [false, true]) test(`receipt recovery: ${afterCommit ?
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery?.generation ?? 0, afterCommit ? 1 : 0);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery!.generation, 1);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 2);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 2);
 });
 
 test('receipt recovery: shared day cap defers without broadening; urgent retries are independent of batching', async () => {
   const { f, batch } = await recoveryFixture(); f.set(noon + SYNC_RECEIPT_RECOVERY_MS);
-  await f.store.transaction(s => { s.syncQueues!.friday!.flushCount = SYNC_DAILY_FLUSH_CAP; });
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient:'friday', outcome:'recovery_daily_cap' }]);
+  await f.store.transaction(s => { s.syncQueues!.relay!.flushCount = SYNC_DAILY_FLUSH_CAP; });
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient:'relay', outcome:'recovery_daily_cap' }]);
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery, undefined);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, SYNC_DAILY_FLUSH_CAP);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, SYNC_DAILY_FLUSH_CAP);
   // A slot is available (as after reset); rollback does not disable existing receipts.
-  await f.store.transaction(s => { s.syncQueues!.friday!.flushCount = SYNC_DAILY_FLUSH_CAP - 1; });
+  await f.store.transaction(s => { s.syncQueues!.relay!.flushCount = SYNC_DAILY_FLUSH_CAP - 1; });
   f.enabled.recipients = [];
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, SYNC_DAILY_FLUSH_CAP);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, SYNC_DAILY_FLUSH_CAP);
   const legacy = await fixture({ wakeSync:false }); const m = legacy.message(); await legacy.send(m);
   await legacy.store.transaction(s => { for(const job of Object.values(s.jobs)) job.state='accepted'; });
   const before = legacy.snapshot(); legacy.advance(SYNC_RECEIPT_RECOVERY_MS);
@@ -2566,7 +2566,7 @@ test('receipt recovery: each generation has one transport attempt; receipt hold 
   const { f, batch } = await recoveryFixture(); f.set(noon + SYNC_RECEIPT_RECOVERY_MS);
   await f.bridge.flushSync(); const id = f.snapshot().messages[batch]!.jobIds.at(-1)!;
   let sends = 0;
-  const failed = new DeliveryWorker({ store:f.store, clock:f.clock, enabled:true, messagePolicyIds:{jarvis:policy,friday:policy},
+  const failed = new DeliveryWorker({ store:f.store, clock:f.clock, enabled:true, messagePolicyIds:{atlas:policy,relay:policy},
     accessAllowed:async()=>true, webhookSender:async()=>{ sends++; return {status:503,[DELIVERY_TRANSPORT_OUTCOME]:{terminal:false}}; } });
   await failed.run(id); assert.equal(f.snapshot().jobs[id]!.state, 'dead');
   assert.equal(f.snapshot().jobs[id]!.attempts, 1); assert.equal((await failed.run(id)).attempted, false); assert.equal(sends,1);
@@ -2574,8 +2574,8 @@ test('receipt recovery: each generation has one transport attempt; receipt hold 
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [], 'transport failure does not bypass recovery backoff');
   const g = await recoveryFixture(); g.f.set(noon + SYNC_RECEIPT_RECOVERY_MS); await g.f.bridge.flushSync();
   const gid = g.f.snapshot().messages[g.batch]!.jobIds.at(-1)!;
-  const racing = new DeliveryWorker({ store:g.f.store, clock:g.f.clock, enabled:true, messagePolicyIds:{jarvis:policy,friday:policy},
-    accessAllowed:async()=>{ await g.f.bridge.read(friday,{messageId:g.batch}); await g.f.bridge.claim(friday,{messageId:g.batch}); return true; },
+  const racing = new DeliveryWorker({ store:g.f.store, clock:g.f.clock, enabled:true, messagePolicyIds:{atlas:policy,relay:policy},
+    accessAllowed:async()=>{ await g.f.bridge.read(relay,{messageId:g.batch}); await g.f.bridge.claim(relay,{messageId:g.batch}); return true; },
     webhookSender:async()=>{ throw Error('active receipt must fence this send'); } });
   const result = await racing.run(gid);
   assert.equal(result.transportAccepted, false);
@@ -2585,103 +2585,103 @@ test('receipt recovery: each generation has one transport attempt; receipt hold 
 
 test('receipt recovery: newly due data takes the last shared wake slot before an old recovery', async () => {
   const { f, batch } = await recoveryFixture();
-  f.set(noon + HOUR); const next = f.sync('jarvis', {subject:'new data'}); await f.send(next);
-  await f.store.transaction(s => { s.syncQueues!.friday!.flushCount = SYNC_DAILY_FLUSH_CAP - 1; });
+  f.set(noon + HOUR); const next = f.sync('atlas', {subject:'new data'}); await f.send(next);
+  await f.store.transaction(s => { s.syncQueues!.relay!.flushCount = SYNC_DAILY_FLUSH_CAP - 1; });
   f.set(noon + 2 * HOUR);
   const flushed = await f.bridge.flushSync();
   assert.equal(flushed.dispatch.length, 1); assert.notEqual(flushed.dispatch[0], batch);
   assert.deepEqual(f.snapshot().messages[flushed.dispatch[0]!]!.syncBatch!.itemIds, [next.id]);
   assert.equal(f.snapshot().messages[batch]!.syncBatch!.recovery, undefined);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, SYNC_DAILY_FLUSH_CAP);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, SYNC_DAILY_FLUSH_CAP);
   assert.equal(flushed.results.at(-1)!.outcome, 'recovery_daily_cap');
 });
 
 // --- Quiet ACKs to the webhook peer ---------------------------------------------
 const ackJobs = (s: BridgeState, ackMessageId: string | null | undefined) => jobsFor(s, ackMessageId as string);
-test('quiet ACKs: urgent and handoff ACKs still wake Friday', async () => {
+test('quiet ACKs: urgent and handoff ACKs still wake Relay', async () => {
   const f = await fixture({ bridgeOptions: { quietAcks: () => true } });
-  const jarvis = f.principal('jarvis');
-  const plain = f.message('friday'); await f.send(plain);
-  const done = await f.handle(jarvis, plain.id);
+  const atlas = f.principal('atlas');
+  const plain = f.message('relay'); await f.send(plain);
+  const done = await f.handle(atlas, plain.id);
   assert.ok(done.ackMessageId); assert.equal(ackJobs(f.snapshot(), done.ackMessageId).length, 1);
-  const status = await f.bridge.status(f.principal('friday'), { messageId: plain.id });
+  const status = await f.bridge.status(f.principal('relay'), { messageId: plain.id });
   assert.equal(status.receiptCompleted, true); assert.equal(status.ackMessageId, done.ackMessageId, 'the sender can still see the ACK');
-  const handoff = f.message('friday', { kind: 'handoff_request' }); await f.send(handoff);
-  const handed = await f.handle(jarvis, handoff.id);
-  assert.equal(ackJobs(f.snapshot(), handed.ackMessageId).length, 1, 'ACK of her own handoff_request still wakes friday');
+  const handoff = f.message('relay', { kind: 'handoff_request' }); await f.send(handoff);
+  const handed = await f.handle(atlas, handoff.id);
+  assert.equal(ackJobs(f.snapshot(), handed.ackMessageId).length, 1, 'ACK of her own handoff_request still wakes relay');
   // ACKs to the events peer are never quiet.
-  const toFriday = f.message('jarvis'); await f.send(toFriday);
-  const back = await f.handle(f.principal('friday'), toFriday.id);
+  const toRelay = f.message('atlas'); await f.send(toRelay);
+  const back = await f.handle(f.principal('relay'), toRelay.id);
   assert.equal(ackJobs(f.snapshot(), back.ackMessageId).length, 1);
-  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.friday, { message: 1, ack: 2 }, 'urgent and handoff ACKs both wake Friday');
-  const probe = { id: randomUUID(), testId: 'RN-JARVIS-FRIDAY-SYNTHETIC', from: 'friday', to: 'jarvis', kind: 'probe', sentAt: iso(start), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
-  await f.bridge.send(f.principal('friday'), probe);
-  assert.equal((await f.handle(jarvis, probe.id)).jobIds!.length, 1, 'a probe ACK is never quiet');
+  assert.deepEqual(wakeCounts(f.snapshot(), start)['2026-10-19']!.relay, { message: 1, ack: 2 }, 'urgent and handoff ACKs both wake Relay');
+  const probe = { id: randomUUID(), testId: 'AGENT-BRIDGE-SYNTHETIC', from: 'relay', to: 'atlas', kind: 'probe', sentAt: iso(start), marker: 'RN-SYNTHETIC-NO-ACTIONS' };
+  await f.bridge.send(f.principal('relay'), probe);
+  assert.equal((await f.handle(atlas, probe.id)).jobIds!.length, 1, 'a probe ACK is never quiet');
 });
-test('quiet ACKs: a batch ACK to friday is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
-  const quiet = await fixture({ legacyCarriers: true, recipients: ['jarvis'], bridgeOptions: { quietAcks: () => true } });
-  const item = quiet.sync('friday', { subject: 'S' }); await quiet.send(item);
-  const carrier = quiet.message('friday'); await quiet.send(carrier);
-  const done = await quiet.receive(carrier.id, quiet.principal('jarvis'));
+test('quiet ACKs: a batch ACK to relay is quiet too; the option off (or not exactly true) keeps every ACK wake', async () => {
+  const quiet = await fixture({ legacyCarriers: true, recipients: ['atlas'], bridgeOptions: { quietAcks: () => true } });
+  const item = quiet.sync('relay', { subject: 'S' }); await quiet.send(item);
+  const carrier = quiet.message('relay'); await quiet.send(carrier);
+  const done = await quiet.receive(carrier.id, quiet.principal('atlas'));
   assert.equal(done.syncBatchAcks?.length, 1);
   assert.deepEqual(ackJobs(quiet.snapshot(), done.syncBatchAcks![0]!.ackMessageId), [], 'batch ACK stored without a wake');
   for (const quietAcks of [undefined, () => false, () => 'true' as unknown as boolean]) {
     const f = await fixture({ legacyCarriers: true, bridgeOptions: quietAcks ? { quietAcks } : {} });
-    const m = f.message('friday'); await f.send(m);
-    const acked = await f.handle(f.principal('jarvis'), m.id);
+    const m = f.message('relay'); await f.send(m);
+    const acked = await f.handle(f.principal('atlas'), m.id);
     assert.equal(ackJobs(f.snapshot(), acked.ackMessageId).length, 1);
   }
 });
 test('runtime: urgent ACKs always wake and bridge_health reports quiet ACK configuration only once set', async () => {
   const f = await runtimeFixture({ BRIDGE_QUIET_WEBHOOK_ACKS: 'true' });
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, true);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, true);
   const ackJobCount = async (env: string | undefined) => {
     f.env.BRIDGE_QUIET_WEBHOOK_ACKS = env;
-    const m = { ...f.message({ from: 'friday', to: 'jarvis' }) }; delete m.class;
+    const m = { ...f.message({ from: 'relay', to: 'atlas' }) }; delete m.class;
     m.expiresAt = iso(Date.parse(m.sentAt as string) + HOUR);
-    await f.call('friday', 'bridge_message_send', m);
-    const claim = (await f.call('jarvis', 'bridge_receipt_claim', { messageId: m.id })).structuredContent;
-    const done = (await f.call('jarvis', 'bridge_receipt_complete', { messageId: m.id, claimId: claim.claimId,
+    await f.call('relay', 'bridge_message_send', m);
+    const claim = (await f.call('atlas', 'bridge_receipt_claim', { messageId: m.id })).structuredContent;
+    const done = (await f.call('atlas', 'bridge_receipt_complete', { messageId: m.id, claimId: claim.claimId,
       hostedEventId: null, hostedTurnId: null })).structuredContent;
     assert.ok(done.ackMessageId); return f.document().messages[done.ackMessageId]!.jobIds.length;
   };
   assert.equal(await ackJobCount('true'), 1);
   assert.equal(await ackJobCount('1'), 1);
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, false);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, false);
   assert.equal(await ackJobCount(undefined), 1);
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, undefined);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.quietWebhookAcks, undefined);
 });
 
 // --- Text-hash dedupe of subjectless queued items ---------------------------------
 test('dedupe: exact subjectless repeats collapse into the newest, with repeatCount and collapsedInto recorded', async () => {
   const f = await fixture();
   const threadId = randomUUID();
-  const a = f.sync('jarvis', { text: 'Build green.', threadId }), b = f.sync('jarvis', { text: '  Build   green. ', threadId }), c = f.sync('jarvis', { text: 'Build green.', threadId });
+  const a = f.sync('atlas', { text: 'Build green.', threadId }), b = f.sync('atlas', { text: '  Build   green. ', threadId }), c = f.sync('atlas', { text: 'Build green.', threadId });
   for (const m of [a, b, c]) { assert.equal((await f.send(m)).delivery, 'batched'); f.advance(MINUTE); }
   // The same line in another thread is a separate item: dedupe is thread-scoped.
-  const other = f.sync('jarvis', { text: 'Build green.' }); await f.send(other);
+  const other = f.sync('atlas', { text: 'Build green.' }); await f.send(other);
   const s = f.snapshot();
   assert.equal(s.messages[c.id]!.sync!.queuedAt, start, 'the earliest queue time is kept: repeats never postpone a flush');
   assert.deepEqual([a, b].map(m => [s.messages[m.id]!.sync!.state, s.messages[m.id]!.sync!.collapsedInto]), [['superseded', b.id], ['superseded', c.id]],
     'each repeat folds into the next; the newest carries the total');
   assert.equal(s.messages[c.id]!.sync!.repeatCount, 3);
-  const status = await f.bridge.status(jarvis, { messageId: a.id });
+  const status = await f.bridge.status(atlas, { messageId: a.id });
   assert.equal(status.sync!.collapsedInto, b.id);
-  const read = await f.bridge.inboxRead(friday);
+  const read = await f.bridge.inboxRead(relay);
   assert.deepEqual(read.syncBatches[0]!.items.map(i => [i.messageId, i.repeatCount]), [[c.id, 3], [other.id, undefined]]);
 });
 test('dedupe: different text or kind, effective/due times, subjects and WAKE sends never collapse by text', async () => {
   const f = await fixture();
   const base = { text: 'Same words.' };
-  const kept = [f.sync('jarvis', base), f.sync('jarvis', { ...base, text: 'Other words.' }), f.sync('jarvis', { ...base, kind: 'message' }),
-    f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, dueAt: iso(start + 5 * HOUR) }),
-    f.sync('jarvis', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('jarvis', { ...base, subject: 'S' }),
-    f.sync('jarvis', { ...base, expiresAt: iso(start + 2 * HOUR + 31 * MINUTE) })]; // A shorter-lived repeat never replaces a copy.
+  const kept = [f.sync('atlas', base), f.sync('atlas', { ...base, text: 'Other words.' }), f.sync('atlas', { ...base, kind: 'message' }),
+    f.sync('atlas', { ...base, dueAt: iso(start + 5 * HOUR) }), f.sync('atlas', { ...base, dueAt: iso(start + 5 * HOUR) }),
+    f.sync('atlas', { ...base, effectiveAt: iso(start + 5 * HOUR) }), f.sync('atlas', { ...base, subject: 'S' }),
+    f.sync('atlas', { ...base, expiresAt: iso(start + 2 * HOUR + 31 * MINUTE) })]; // A shorter-lived repeat never replaces a copy.
   for (const m of kept) assert.equal((await f.send(m)).delivery, 'batched');
   // An identical subjectless WAKE does not supersede the queued SYNC copy.
-  const wake = f.message('jarvis', base); const sent = await f.send(wake);
+  const wake = f.message('atlas', base); const sent = await f.send(wake);
   assert.equal(sent.delivery, 'immediate');
-  assert.equal(Object.keys(f.snapshot().syncQueues!.friday!.pending).length, kept.length);
+  assert.equal(Object.keys(f.snapshot().syncQueues!.relay!.pending).length, kept.length);
   const s = f.snapshot();
   for (const m of kept) assert.equal(s.messages[m.id]!.sync!.collapsedInto, undefined, m.id);
   const owner = 'a'.repeat(64);
@@ -2692,11 +2692,11 @@ test('dedupe: different text or kind, effective/due times, subjects and WAKE sen
 test('dedupe: a reclaimed, previously presented copy keeps its own slot instead of folding into a pending repeat', async () => {
   const f = await fixture();
   // Digest items stay live past the 12h reclaim, so the presented copy is requeued (not ended as expired).
-  const a = f.sync('jarvis', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(a);
-  await f.bridge.inboxRead(friday); // Presented live, never acknowledged.
+  const a = f.sync('atlas', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(a);
+  await f.bridge.inboxRead(relay); // Presented live, never acknowledged.
   f.advance(MINUTE);
-  const b = f.sync('jarvis', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(b);
-  f.set(start + 12 * HOUR + 2 * MINUTE); await f.bridge.inboxRead(friday); // Reclaim runs.
+  const b = f.sync('atlas', { class: 'digest', text: 'Build green.', expiresAt: iso(start + 24 * HOUR) }); await f.send(b);
+  f.set(start + 12 * HOUR + 2 * MINUTE); await f.bridge.inboxRead(relay); // Reclaim runs.
   const s = f.snapshot();
   assert.notEqual(s.messages[a.id]!.sync!.state, 'superseded'); assert.equal(s.messages[a.id]!.sync!.collapsedInto, undefined);
   assert.notEqual(s.messages[a.id]!.sync!.state, 'expired'); assert.equal(s.messages[a.id]!.sync!.redeliveries, 1);
@@ -2723,21 +2723,21 @@ test('digest schedule: HH:MM parsing, defaults, and America/Chicago instants acr
 const toDigest = (f: Awaited<ReturnType<typeof fixture>>, id: string) => { f.store.state.messages[id]!.sync!.lane = 'digest'; };
 test('digest and SYNC use the same fixed boundary', async () => {
   const f = await fixture();
-  const d = f.sync('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  const d = f.sync('atlas', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
   f.set(noon - MINUTE); assert.deepEqual((await f.bridge.flushSync()).results, []);
   f.set(noon);
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
-  assert.equal(f.snapshot().syncQueues!.friday!.flushCount, 1);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
+  assert.equal(f.snapshot().syncQueues!.relay!.flushCount, 1);
   assert.deepEqual((await f.bridge.flushSync()).results, []);
 });
 test('digest lane: rides any SYNC flush, including under store pressure', async () => {
   const f = await fixture();
-  const d = f.sync('jarvis', { text: 'FYI only.' }); await f.send(d); toDigest(f, d.id);
-  const r = f.sync('jarvis', { text: 'Routine.' }); await f.send(r);
+  const d = f.sync('atlas', { text: 'FYI only.' }); await f.send(d); toDigest(f, d.id);
+  const r = f.sync('atlas', { text: 'Routine.' }); await f.send(r);
   f.set(noon + 5000);
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 2 }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 2 }]);
   const p = await fixture();
-  const q = p.sync('jarvis', { text: 'FYI only.' }); await p.send(q); toDigest(p, q.id);
+  const q = p.sync('atlas', { text: 'FYI only.' }); await p.send(q); toDigest(p, q.id);
   p.set(start + 20 * MINUTE);
   assert.deepEqual((await p.bridge.flushSync()).results, [], 'pressure waits for the next SYNC boundary');
   const template = p.store.state.messages[q.id]!;
@@ -2746,23 +2746,23 @@ test('digest lane: rides any SYNC flush, including under store pressure', async 
     delete copy.sync; p.store.state.messages[id] = { ...copy, envelope: { ...copy.envelope, id } };
   }
   p.set(noon + 5000);
-  assert.deepEqual((await p.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
+  assert.deepEqual((await p.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'scheduled', items: 1 }]);
 });
 test('runtime: BRIDGE_DIGEST_FLUSH_TIMES validity is reported only once set', async () => {
   const f = await runtimeFixture({ BRIDGE_DIGEST_FLUSH_TIMES: '7:30' });
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, false);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, false);
   f.env.BRIDGE_DIGEST_FLUSH_TIMES = '07:30,19:30';
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, true);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, true);
   f.env.BRIDGE_DIGEST_FLUSH_TIMES = undefined;
-  assert.equal((await f.call('friday', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, undefined);
+  assert.equal((await f.call('relay', 'bridge_health', {})).structuredContent.readiness.digestFlushTimesValid, undefined);
 });
 
 // --- DIGEST class (opt-in per message) -------------------------------------------
 test('digest class: validated with a 24h lifetime; uses the same urgency deadline as SYNC', () => {
-  const draft = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'jarvis', to: 'friday', kind: 'status', sentAt: iso(start),
+  const draft = { protocol: MESSAGE_PROTOCOL, id: randomUUID(), from: 'atlas', to: 'relay', kind: 'status', sentAt: iso(start),
     threadId: randomUUID(), route: 'inbox', text: 'FYI.', class: 'digest' };
-  assert.equal(validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR) }, jarvis, start).envelope.class, 'digest');
-  assert.throws(() => validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR + 1000) }, jarvis, start), /invalid_message_lifetime/);
+  assert.equal(validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR) }, atlas, start).envelope.class, 'digest');
+  assert.throws(() => validateMessage({ ...draft, expiresAt: iso(start + 24 * HOUR + 1000) }, atlas, start), /invalid_message_lifetime/);
   const deadline = start + SYNC_DEADLINE_MS;
   assert.deepEqual(classify({ class: 'digest', expiresAt: iso(start + 24 * HOUR) }, start), { class: 'digest' });
   assert.deepEqual(classify({ class: 'digest', dueAt: iso(deadline) }, start), { class: 'wake', promoted: 'due_before_sync_deadline' });
@@ -2775,7 +2775,7 @@ test('digest class: validated with a 24h lifetime; uses the same urgency deadlin
 });
 test('digest-only batches recover after a lost read and stop on completion', async () => {
   const f = await fixture();
-  const d = f.message('jarvis', { class: 'digest', text: 'Logged decision.', expiresAt: iso(start + 24 * HOUR) });
+  const d = f.message('atlas', { class: 'digest', text: 'Logged decision.', expiresAt: iso(start + 24 * HOUR) });
   const sent = await f.send(d);
   assert.deepEqual([sent.class, sent.delivery, sent.jobIds], ['digest', 'batched', []]);
   f.set(noon);
@@ -2783,7 +2783,7 @@ test('digest-only batches recover after a lost read and stop on completion', asy
   await f.bridge.markSyncDispatched([batch]);
   const worker = recoveryWorker(f, []);
   await worker.run(f.snapshot().messages[batch]!.jobIds[0]!);
-  const read = await f.bridge.inboxRead(friday);
+  const read = await f.bridge.inboxRead(relay);
   assert.deepEqual(read.syncBatches.map(b => b!.items.map(i => [i.messageId, i.class])), [[[d.id, 'digest']]]);
   f.advance(SYNC_RECEIPT_RECOVERY_MS);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, [batch]);
@@ -2794,10 +2794,10 @@ test('digest-only batches recover after a lost read and stop on completion', asy
 });
 test('a SYNC repeat of a queued digest keeps the original flush window across a late tick', async () => {
   const f = await fixture();
-  const digest = f.sync('jarvis', { class: 'digest' });
+  const digest = f.sync('atlas', { class: 'digest' });
   await f.send(digest);
   f.set(noon + MINUTE);
-  const repeat = f.sync('jarvis', { threadId: digest.threadId });
+  const repeat = f.sync('atlas', { threadId: digest.threadId });
   await f.send(repeat);
   f.set(noon + 5 * MINUTE);
   const [batch] = (await f.bridge.flushSync()).dispatch;
@@ -2806,15 +2806,15 @@ test('a SYNC repeat of a queued digest keeps the original flush window across a 
 });
 test('digest class: replacing routine SYNC data keeps it routine, with the earlier queue time', async () => {
   const f = await fixture();
-  const s = f.sync('jarvis', { text: 'Same words.' }); await f.send(s);
-  f.advance(MINUTE); const d = f.message('jarvis', { class: 'digest', text: 'Same words.', threadId: s.threadId, expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
+  const s = f.sync('atlas', { text: 'Same words.' }); await f.send(s);
+  f.advance(MINUTE); const d = f.message('atlas', { class: 'digest', text: 'Same words.', threadId: s.threadId, expiresAt: iso(start + 24 * HOUR) }); await f.send(d);
   assert.deepEqual([f.snapshot().messages[d.id]!.sync!.lane, f.snapshot().messages[d.id]!.sync!.queuedAt], [undefined, start]);
   f.set(noon + 5000); assert.equal((await f.bridge.flushSync()).results[0]!.reason, 'scheduled');
 });
 test('digest class: a recipient without wake/sync gets it as an ordinary WAKE, within the SYNC lifetime bound', async () => {
   const f = await fixture({ recipients: [] });
-  await assert.rejects(f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) })), { message: 'invalid_message_lifetime' });
-  const sent = await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 12 * HOUR) }));
+  await assert.rejects(f.send(f.message('atlas', { class: 'digest', expiresAt: iso(start + 24 * HOUR) })), { message: 'invalid_message_lifetime' });
+  const sent = await f.send(f.message('atlas', { class: 'digest', expiresAt: iso(start + 12 * HOUR) }));
   assert.equal(sent.jobIds.length, 1); assert.equal(sent.delivery, undefined);
 });
 // A digest delivered as WAKE could otherwise live 24h and outlive the content
@@ -2822,7 +2822,7 @@ test('digest class: a recipient without wake/sync gets it as an ordinary WAKE, w
 test('digest class: promoted to WAKE, over 12h is refused before any preparation; within 12h it is a WAKE and replays', async () => {
   const f = await fixture();
   for (const extra of [{ kind: 'handoff_request' }, { attachmentIds: [randomUUID()] }, { dueAt: iso(start + 2 * HOUR) }, { effectiveAt: iso(start + 2 * HOUR) }]) {
-    const long = f.message('jarvis', { class: 'digest', expiresAt: iso(start + 12 * HOUR + MINUTE), ...extra });
+    const long = f.message('atlas', { class: 'digest', expiresAt: iso(start + 12 * HOUR + MINUTE), ...extra });
     const before = f.snapshot();
     await assert.rejects(f.send(long), { message: 'invalid_message_lifetime' });
     const after = f.snapshot();
@@ -2834,19 +2834,19 @@ test('digest class: promoted to WAKE, over 12h is refused before any preparation
     assert.equal((await f.send(ok)).duplicate, true);
   }
   // An unpromoted digest keeps its 24h lifetime.
-  assert.equal((await f.send(f.message('jarvis', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }))).class, 'digest');
+  assert.equal((await f.send(f.message('atlas', { class: 'digest', expiresAt: iso(start + 24 * HOUR) }))).class, 'digest');
 });
 
 test('digest class: a promotion the preparation window crosses is refused before publication, never after it', async () => {
   // The deadline enters the urgent window during send preparation.
   const boundary = Date.parse('2026-10-20T00:30:00Z'), published: string[] = [];
   const f: Fx = await fixture({ at: boundary - 500, bridgeOptions: { prepareMessage: async (id: string) => { published.push(id); f.advance(1000); } } });
-  const d = f.message('jarvis', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(boundary + 13 * HOUR) });
+  const d = f.message('atlas', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(boundary + 13 * HOUR) });
   await assert.rejects(f.send(d), { message: 'invalid_message_lifetime' });
   assert.deepEqual(published, []); assert.equal(f.snapshot().messages[d.id], undefined);
   // Final insertion keeps the bound on its own (staged past the window, or without a preparation).
-  const late = f.message('jarvis', { class: 'digest', kind: 'handoff_request', expiresAt: iso(f.clock() + 20 * HOUR) });
-  await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, f.principal('jarvis'), late)), { message: 'invalid_message_lifetime' });
+  const late = f.message('atlas', { class: 'digest', kind: 'handoff_request', expiresAt: iso(f.clock() + 20 * HOUR) });
+  await assert.rejects(f.store.transaction(s => f.bridge.stageMessage(s, f.principal('atlas'), late)), { message: 'invalid_message_lifetime' });
   assert.equal(f.snapshot().messages[late.id], undefined);
 });
 
@@ -2857,7 +2857,7 @@ test('digest class: one clock read decides the preparation window, so a publishe
     prepareMessage: async (id: string) => { published = true; step = 0; t = f.snapshot().messagePreparations![id]!.until - 1; } } });
   for (let offset = 60020; offset >= 59980; offset--) {
     t = boundary - offset; step = 1; published = false; f.set(t); await f.store.transaction(s => { s.probeAdmissions = {}; });
-    const outcome = await f.send(f.message('jarvis', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(t + 13 * HOUR) })).then(() => 'sent', (e: BridgeError) => e.code);
+    const outcome = await f.send(f.message('atlas', { class: 'digest', dueAt: iso(boundary + SYNC_DEADLINE_MS), expiresAt: iso(t + 13 * HOUR) })).then(() => 'sent', (e: BridgeError) => e.code);
     assert.ok(outcome === 'sent' || (outcome === 'invalid_message_lifetime' && !published), `${offset} ms before the boundary: ${outcome} after publication`);
   }
 });
@@ -2866,14 +2866,14 @@ test('digest class: one clock read decides the preparation window, so a publishe
 test("hold: an item whose hold would end within a batch's life is never batched; it ends expired and the batch stays whole", async () => {
   for (const [at, withX] of [[SYNC_HOLD_MS - SYNC_BATCH_TTL_MS - 1, true], [SYNC_HOLD_MS - SYNC_BATCH_TTL_MS, false], [SYNC_HOLD_MS - 30 * MINUTE, false]] as [number, boolean][]) {
     const f = await fixture(), x = f.sync(); await f.send(x);                      // every flush is missed until `at`
-    f.set(start + at); const y = f.sync('jarvis', { expiresAt: iso(start + at + 12 * HOUR) }); await f.send(y);
-    const flushed = (await f.bridge.flushSync()).results.some(r => r.outcome === 'flushed'); await f.bridge.inboxRead(friday);
+    f.set(start + at); const y = f.sync('atlas', { expiresAt: iso(start + at + 12 * HOUR) }); await f.send(y);
+    const flushed = (await f.bridge.flushSync()).results.some(r => r.outcome === 'flushed'); await f.bridge.inboxRead(relay);
     // Ended X is already past its content retention, so it is pruned at once (its replay tombstone stays).
     assert.deepEqual([flushed, f.snapshot().messages[x.id]?.sync!.state ?? 'pruned', !!f.snapshot().messageIds![x.id]], [true, withX ? 'delivered' : 'pruned', true]);
     const batch = batchesIn(f.snapshot())[0]!.envelope.id, want = withX ? [[x.id, y.id]] : [[y.id]];
     for (const t of [at + MINUTE, SYNC_HOLD_MS + 1, at + SYNC_BATCH_TTL_MS - 1]) {
       if (t >= at + SYNC_BATCH_TTL_MS) continue; f.set(start + t);
-      assert.deepEqual(ids((await f.bridge.inboxRead(friday)).syncBatches), want, `cut ${at}, read ${t}`);
+      assert.deepEqual(ids((await f.bridge.inboxRead(relay)).syncBatches), want, `cut ${at}, read ${t}`);
     }
     assert.ok((await f.receive(batch)).ackMessageId);
     assert.equal(f.snapshot().receipts[y.id]?.state, 'complete'); assert.equal(f.snapshot().receipts[x.id], undefined);
@@ -2882,36 +2882,36 @@ test("hold: an item whose hold would end within a batch's life is never batched;
 test('inbox repair fences possibly handled originals when a damaged batch is replaced', async () => {
   const f = await fixture(), old = f.sync(), survivor = f.sync();
   await f.send(old); await f.send(survivor);
-  const damaged = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  const stale = await f.bridge.claim(friday, { messageId: damaged });
+  const damaged = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  const stale = await f.bridge.claim(relay, { messageId: damaged });
   await f.store.transaction(s => { delete s.messages[old.id]; });
   f.advance(MINUTE); const other = f.sync(); await f.send(other);
-  const read = await f.bridge.inboxRead(friday);
+  const read = await f.bridge.inboxRead(relay);
   assert.deepEqual(ids(read.syncBatches), [[other.id]]);
-  const status = await f.bridge.status(jarvis, { messageId: survivor.id });
+  const status = await f.bridge.status(atlas, { messageId: survivor.id });
   assert.deepEqual([status.deliveryState, status.reconciliation, status.unacknowledged], ['uncertain', 'batch', true]);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, read.syncBatches);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, read.syncBatches);
   assert.ok(f.snapshot().messages[damaged]!.syncBatch!.reclaimedAt);
-  await assert.rejects(f.bridge.claim(friday, { messageId: damaged }), /sync_batch_item_missing/);
-  await assert.rejects(f.bridge.complete(friday, { messageId: damaged, claimId: stale.claimId, hostedEventId: null, hostedTurnId: null }), /receipt_claim_required/);
+  await assert.rejects(f.bridge.claim(relay, { messageId: damaged }), /sync_batch_item_missing/);
+  await assert.rejects(f.bridge.complete(relay, { messageId: damaged, claimId: stale.claimId, hostedEventId: null, hostedTurnId: null }), /receipt_claim_required/);
   assert.equal(f.snapshot().messages[damaged]!.syncBatch!.ackedAt, undefined);
   assert.ok((await f.receive(read.syncBatches[0]!.messageId)).ackMessageId);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   assert.equal(f.snapshot().receipts[survivor.id], undefined);
   assert.equal(f.snapshot().receipts[old.id], undefined);
 });
 test('carrier claim: a presented attached batch later missing an item is inactive and never held; its intact sibling completes', async () => {
   const f = await fixture({ legacyCarriers: true }), a = f.sync(); await f.send(a);
-  const carrier = f.message('jarvis', { kind: 'message' }); await f.send(carrier);
-  const b1 = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches![0]!.messageId;
+  const carrier = f.message('atlas', { kind: 'message' }); await f.send(carrier);
+  const b1 = (await f.bridge.read(relay, { messageId: carrier.id })).syncBatches![0]!.messageId;
   f.advance(MINUTE); const d = f.sync(); await f.send(d);
-  const b2 = (await f.bridge.read(friday, { messageId: carrier.id })).syncBatches!.map(b => b.messageId).find(id => id !== b1)!;
+  const b2 = (await f.bridge.read(relay, { messageId: carrier.id })).syncBatches!.map(b => b.messageId).find(id => id !== b1)!;
   await f.store.transaction(s => { delete s.messages[a.id]; });
-  const claim = await f.bridge.claim(friday, { messageId: carrier.id });
+  const claim = await f.bridge.claim(relay, { messageId: carrier.id });
   assert.deepEqual([claim.syncBatchIds, claim.syncBatchesInactive], [[b2], [b1]]);
   const base = { messageId: carrier.id, claimId: claim.claimId, hostedEventId: null, hostedTurnId: null };
-  await assert.rejects(f.bridge.complete(friday, { ...base, syncBatchIds: [b1, b2] }), { message: 'sync_batch_not_held' });
-  assert.ok((await f.bridge.complete(friday, { ...base, syncBatchIds: [b2] })).ackMessageId);
+  await assert.rejects(f.bridge.complete(relay, { ...base, syncBatchIds: [b1, b2] }), { message: 'sync_batch_not_held' });
+  assert.ok((await f.bridge.complete(relay, { ...base, syncBatchIds: [b2] })).ackMessageId);
   const s = f.snapshot(); assert.equal(s.receipts[d.id]?.state, 'complete'); assert.equal(s.messages[b1]!.syncBatch!.ackedAt, undefined);
 });
 
@@ -2928,9 +2928,9 @@ async function tickFor(f: Fx, worker: DeliveryWorker, ms: number) {
   }
   return outcomes;
 }
-for (const from of ['jarvis', 'friday']) test(`expired unacknowledged SYNC (${from}): one delivery and its recoveries, then terminal 'expired'; nothing fabricated`, async () => {
+for (const from of ['atlas', 'relay']) test(`expired unacknowledged SYNC (${from}): one delivery and its recoveries, then terminal 'expired'; nothing fabricated`, async () => {
   const { f, item, batch, worker } = await recoveryFixture(from);
-  const to = from === 'jarvis' ? friday : jarvis;
+  const to = from === 'atlas' ? relay : atlas;
   const outcomes = await tickFor(f, worker, 3 * 24 * HOUR);
   assert.deepEqual(outcomes, Array(MAX_SYNC_RECEIPT_RECOVERIES).fill('receipt_recovery'), 'no re-flush after the batch lapses');
   const s = f.snapshot();
@@ -2945,30 +2945,30 @@ test('expired item: terminal status is visible, its claim is refused, and its ol
   const { f, item, batch } = await recoveryFixture();
   f.set(noon + SYNC_BATCH_TTL_MS);
   assert.deepEqual((await f.bridge.flushSync()).dispatch, []);
-  const status = await f.bridge.status(jarvis, { messageId: item.id });
+  const status = await f.bridge.status(atlas, { messageId: item.id });
   assert.deepEqual([status.sync!.state, status.sync!.presentedLive, status.receiptCompleted], ['expired', false, false]);
   assert.equal(status.sync!.expiredAt, iso(noon + SYNC_BATCH_TTL_MS));
-  await rejectsWith(f.bridge.claim(friday, { messageId: item.id }), 'sync_item_expired');
-  await rejectsWith(f.bridge.claim(friday, { messageId: batch }), 'message_authorization_inactive');
-  assert.equal((await f.bridge.status(jarvis, { messageId: batch })).syncBatch!.reclaimed, true);
+  await rejectsWith(f.bridge.claim(relay, { messageId: item.id }), 'sync_item_expired');
+  await rejectsWith(f.bridge.claim(relay, { messageId: batch }), 'message_authorization_inactive');
+  assert.equal((await f.bridge.status(atlas, { messageId: batch })).syncBatch!.reclaimed, true);
 });
 
 test('existing state: an expired item already requeued by older code gets one last batch, then ends', async () => {
   const f = await fixture();
   const x = f.sync(); await f.send(x);
-  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const old = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   f.advance(SYNC_BATCH_TTL_MS);
   // What the previous release wrote at reclaim: the expired item pending again.
   await f.store.transaction(s => {
     s.messages[old]!.syncBatch!.reclaimedAt = f.clock();
     const key = s.messages[x.id]!.sync!.key!;
     s.messages[x.id]!.sync = { state: 'pending', key, queuedAt: f.clock(), redeliveries: 3, livePresentedAt: start };
-    s.syncQueues!.friday!.pending[key] = x.id;
+    s.syncQueues!.relay!.pending[key] = x.id;
   });
   const flushed = await f.bridge.flushSync();
-  assert.deepEqual(flushed.results, [{ recipient: 'friday', outcome: 'flushed', reason: 'expiring', items: 1 }]);
+  assert.deepEqual(flushed.results, [{ recipient: 'relay', outcome: 'flushed', reason: 'expiring', items: 1 }]);
   f.advance(SYNC_BATCH_TTL_MS);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'expired');
   assert.equal(f.snapshot().messages[x.id]!.sync!.livePresentedAt, start);
 });
@@ -2977,7 +2977,7 @@ test('rollback: an expired leftover is flushed once in a batch, then ends', asyn
   const f = await fixture();
   const x = f.sync(); await f.send(x);
   f.set(start + 7 * HOUR); f.enabled.recipients = [];                  // x expired at +6h, still queued
-  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'friday', outcome: 'flushed', reason: 'rollback', items: 1 }]);
+  assert.deepEqual((await f.bridge.flushSync()).results, [{ recipient: 'relay', outcome: 'flushed', reason: 'rollback', items: 1 }]);
   f.advance(SYNC_BATCH_TTL_MS);
   const later = await f.bridge.flushSync();
   assert.equal(later.results.some(r => r.outcome === 'flushed'), false);
@@ -2987,12 +2987,12 @@ test('rollback: an expired leftover is flushed once in a batch, then ends', asyn
 test('an acknowledged batch and an unclassified v1 message are unchanged by reclaim', async () => {
   const f = await fixture();
   const x = f.sync(); await f.send(x);
-  const batch = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
+  const batch = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
   await f.receive(batch);
   const v1 = f.message(); await f.send(v1);
   const before = f.snapshot();
   f.advance(13 * HOUR);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   const after = f.snapshot();
   assert.deepEqual(after.messages[x.id]!.sync, before.messages[x.id]!.sync);
   assert.deepEqual(after.receipts[x.id], before.receipts[x.id]);
@@ -3005,68 +3005,68 @@ test('an expired item is kept while its lapsed batch is stored, so a carrier pre
   const f = await fixture();
   const x = f.sync(); await f.send(x);                                   // retained to +24h, expires +6h
   f.set(start + HOUR);
-  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId; // retained to +25h, lapses +13h
+  const old = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId; // retained to +25h, lapses +13h
   f.set(start + 13 * HOUR); await f.bridge.flushSync();
   assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'expired');
   f.set(start + 24 * HOUR + MINUTE);                                     // past x's own retention
   const carrier = f.message(); await f.send(carrier);
   await f.store.transaction(s => { s.messages[carrier.id]!.syncBatchIds = [old]; }); // e.g. a re-homed batch
-  const read = await f.bridge.read(friday, { messageId: carrier.id });
+  const read = await f.bridge.read(relay, { messageId: carrier.id });
   assert.deepEqual(read.syncBatches!.map(b => [b.messageId, b.items.map(i => [i.messageId, i.expired, i.text])]), [[old, [[x.id, true, '']]]]);
-  assert.equal((await f.bridge.status(jarvis, { messageId: x.id })).sync!.state, 'expired');
+  assert.equal((await f.bridge.status(atlas, { messageId: x.id })).sync!.state, 'expired');
   f.set(start + 25 * HOUR + MINUTE);                                     // the batch's retention ends: both go
   const later = f.message(); await f.send(later);
   await f.store.transaction(s => { s.messages[later.id]!.syncBatchIds = [old]; });
-  assert.equal('syncBatches' in await f.bridge.read(friday, { messageId: later.id }), false);
+  assert.equal('syncBatches' in await f.bridge.read(relay, { messageId: later.id }), false);
   assert.equal(f.snapshot().messages[x.id], undefined);
 });
 
 test('reclaim of expired sync-class updates: newest wins (supersede before expiry), whatever expired', async () => {
   // Two 6h SYNC updates on one subject in two lapsed batches: v1 is superseded, v2 ends as expired.
   const f = await fixture();
-  const v1 = f.sync('jarvis', { subject: 'Deploy', text: 'v1' }); await f.send(v1);
-  await f.bridge.inboxRead(friday);
+  const v1 = f.sync('atlas', { subject: 'Deploy', text: 'v1' }); await f.send(v1);
+  await f.bridge.inboxRead(relay);
   f.advance(HOUR);
-  const v2 = f.sync('jarvis', { subject: 'Deploy', text: 'v2' }); await f.send(v2);
-  await f.bridge.inboxRead(friday);
+  const v2 = f.sync('atlas', { subject: 'Deploy', text: 'v2' }); await f.send(v2);
+  await f.bridge.inboxRead(relay);
   f.advance(13 * HOUR);
-  assert.deepEqual((await f.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await f.bridge.inboxRead(relay)).syncBatches, []);
   assert.deepEqual([f.snapshot().messages[v1.id]!.sync!.state, f.snapshot().messages[v1.id]!.sync!.supersededBy], ['superseded', v2.id]);
   assert.equal(f.snapshot().messages[v2.id]!.sync!.state, 'expired');
   // A same-subject WAKE admitted later is the newest update for an expired item too.
   const g = await fixture();
-  const s1 = g.sync('jarvis', { subject: 'Owner' }); await g.send(s1);
-  await g.bridge.inboxRead(friday);
-  const wake = g.message('jarvis', { subject: 'Owner', text: 'decided' }); await g.send(wake);
-  await g.handle(friday, wake.id);
+  const s1 = g.sync('atlas', { subject: 'Owner' }); await g.send(s1);
+  await g.bridge.inboxRead(relay);
+  const wake = g.message('atlas', { subject: 'Owner', text: 'decided' }); await g.send(wake);
+  await g.handle(relay, wake.id);
   g.advance(13 * HOUR);
-  assert.deepEqual((await g.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await g.bridge.inboxRead(relay)).syncBatches, []);
   assert.equal(g.snapshot().messages[s1.id]!.sync!.supersededBy, wake.id);
   // A live older digest update is superseded by a newer one even though the newer one expired (newest wins).
   const h = await fixture();
   const d1 = long(h, { subject: 'Plan', text: 'd1' }); await h.send(d1);
-  await h.bridge.inboxRead(friday);
+  await h.bridge.inboxRead(relay);
   h.advance(HOUR);
-  const d2 = h.sync('jarvis', { subject: 'Plan', text: 'd2', expiresAt: iso(h.clock() + 3 * HOUR) }); await h.send(d2);
-  await h.bridge.inboxRead(friday);
+  const d2 = h.sync('atlas', { subject: 'Plan', text: 'd2', expiresAt: iso(h.clock() + 3 * HOUR) }); await h.send(d2);
+  await h.bridge.inboxRead(relay);
   h.advance(13 * HOUR);
-  assert.deepEqual((await h.bridge.inboxRead(friday)).syncBatches, []);
+  assert.deepEqual((await h.bridge.inboxRead(relay)).syncBatches, []);
   assert.equal(h.snapshot().messages[d1.id]!.sync!.supersededBy, d2.id);
   assert.equal(h.snapshot().messages[d2.id]!.sync!.state, 'expired');
 });
 
 test('a superseded item is kept while its batch is stored, so a carrier presenting that batch still reads', async () => {
   const f = await fixture();
-  const x = f.sync('jarvis', { subject: 'Topic' }); await f.send(x);
+  const x = f.sync('atlas', { subject: 'Topic' }); await f.send(x);
   f.set(start + HOUR);
-  const old = (await f.bridge.inboxRead(friday)).syncBatches[0]!.messageId;
-  const newer = f.message('jarvis', { subject: 'Topic', text: 'newer' }); await f.send(newer); await f.handle(friday, newer.id);
+  const old = (await f.bridge.inboxRead(relay)).syncBatches[0]!.messageId;
+  const newer = f.message('atlas', { subject: 'Topic', text: 'newer' }); await f.send(newer); await f.handle(relay, newer.id);
   f.set(start + 13 * HOUR); await f.bridge.flushSync();
   assert.equal(f.snapshot().messages[x.id]!.sync!.state, 'superseded');
   f.set(start + 24 * HOUR + MINUTE);
   const carrier = f.message(); await f.send(carrier);
   await f.store.transaction(s => { s.messages[carrier.id]!.syncBatchIds = [old]; });
-  assert.deepEqual((await f.bridge.read(friday, { messageId: carrier.id })).syncBatches!.map(b => b.messageId), [old]);
+  assert.deepEqual((await f.bridge.read(relay, { messageId: carrier.id })).syncBatches!.map(b => b.messageId), [old]);
 });
 
 test('a failed source commit leaves neither sender success, delivery job nor outbox entry', async () => {
@@ -3085,7 +3085,7 @@ test('a failed source commit leaves neither sender success, delivery job nor out
   assert.equal(f.snapshot().senderOutbox![m.id]!.hash, f.snapshot().messages[m.id]!.hash);
 });
 
-for (const from of ['jarvis', 'friday']) test('only a pre-dispatch failure allows another urgent attempt from ' + from, async () => {
+for (const from of ['atlas', 'relay']) test('only a pre-dispatch failure allows another urgent attempt from ' + from, async () => {
   const f = await fixture(), m = f.message(from, { class: 'wake' }), { jobIds } = await f.send(m);
   const observed: { eventId: string; messageId: string }[] = [], worker = recoveryWorker(f, observed);
   const status = () => f.bridge.status(f.principal(from), { messageId: m.id });
@@ -3113,7 +3113,7 @@ test('a late tick keeps post-boundary submissions in the following window', asyn
   const f = await fixture();
   const first = f.sync(); await f.send(first);
   f.set(noon);
-  const second = f.sync('jarvis', { text: 'Next window.' }); await f.send(second);
+  const second = f.sync('atlas', { text: 'Next window.' }); await f.send(second);
   f.advance(5 * MINUTE);
   const batch = (await f.bridge.flushSync()).dispatch[0]!;
   assert.deepEqual(f.snapshot().messages[batch]!.syncBatch!.itemIds, [first.id]);
@@ -3126,7 +3126,7 @@ test('a late tick keeps post-boundary submissions in the following window', asyn
 });
 
 test('urgent scheduler backup reoffers the original job if both initial dispatch paths were lost', async () => {
-  const f = await fixture(), m = f.message('jarvis', { class: 'wake', expiresAt: iso(start + 9 * MINUTE) });
+  const f = await fixture(), m = f.message('atlas', { class: 'wake', expiresAt: iso(start + 9 * MINUTE) });
   const { jobIds } = await f.send(m), offered: string[] = [];
   f.advance(5 * MINUTE);
   await f.bridge.flushSync();
@@ -3137,20 +3137,20 @@ test('urgent scheduler backup reoffers the original job if both initial dispatch
   assert.equal(events.length, 1);
   await f.receive(m.id);
   f.advance(25 * HOUR);
-  const sender = await f.bridge.status(jarvis, { messageId: m.id });
+  const sender = await f.bridge.status(atlas, { messageId: m.id });
   assert.equal(sender.deliveryState, 'receiver_confirmed');
   assert.ok(sender.ackMessageId);
   assert.equal(f.snapshot().messages[m.id], undefined);
-  await assert.rejects(f.bridge.status(friday, { messageId: m.id }), /message_not_found/);
+  await assert.rejects(f.bridge.status(relay, { messageId: m.id }), /message_not_found/);
 });
 
 test('an early urgent callback retries in place and repeated queue deliveries never double-post', async () => {
-  const f = await fixture(), m = f.message('jarvis', { class: 'wake' });
+  const f = await fixture(), m = f.message('atlas', { class: 'wake' });
   const posts: { eventId: string; messageId: string }[] = [], published = new Set<string>();
   const worker = recoveryWorker(f, posts);
   worker.accessAllowed = async () => false;
   const q = createQueueAdapter({ store: f.store, clock: f.clock, worker, enabled: true,
-    policyIds: { jarvis: policy, friday: policy },
+    policyIds: { atlas: policy, relay: policy },
     client: { send: async (_topic, _payload, options) => { published.add(options.idempotencyKey); } } });
   await f.send(m);
   const payload = { dispatchMessageId: m.id }, md = { topicName: TOPIC, region: 'iad1', deliveryCount: 1 };
@@ -3172,18 +3172,18 @@ test('an early urgent callback retries in place and repeated queue deliveries ne
   assert.equal(published.size, 5);
 });
 
-test('overflow remains queued for the next binding Jarvis batch', async () => {
-  const f = await fixture({ recipients: ['jarvis'] });
+test('overflow remains queued for the next binding Atlas batch', async () => {
+  const f = await fixture({ recipients: ['atlas'] });
   for (let i = 0; i < 101; i++) {
     if (i && !(i % 10)) f.advance(MINUTE + 1);
-    await f.send(f.sync('friday', { text: 'Update ' + i }));
+    await f.send(f.sync('relay', { text: 'Update ' + i }));
   }
   f.set(noon);
   const first = (await f.bridge.flushSync()).dispatch[0]!;
   assert.equal(f.snapshot().messages[first]!.syncBatch!.itemIds.length, 100);
-  assert.equal(Object.keys(f.snapshot().syncQueues!.jarvis!.pending).length, 1);
+  assert.equal(Object.keys(f.snapshot().syncQueues!.atlas!.pending).length, 1);
   await f.bridge.markSyncDispatched([first]);
-  await f.receive(first, jarvis);
+  await f.receive(first, atlas);
   f.set(noon + 2 * HOUR);
   const second = (await f.bridge.flushSync()).dispatch[0]!;
   assert.equal(f.snapshot().messages[second]!.syncBatch!.itemIds.length, 1);
@@ -3193,21 +3193,21 @@ test('100 superseded or expired copies leave the live queue without losing sende
   const f = await fixture(), threadId = randomUUID(), sent: Draft[] = [];
   for (let i = 0; i < 100; i++) {
     if (i && !(i % 10)) f.advance(MINUTE + 1);
-    const m = f.sync('jarvis', i % 2 ? { subject: 'Update ' + (i % 4) } : { threadId });
+    const m = f.sync('atlas', i % 2 ? { subject: 'Update ' + (i % 4) } : { threadId });
     await f.send(m); sent.push(m);
   }
   f.advance(MINUTE + 1);
   assert.equal((await f.send(f.message())).queued, true);
   f.advance(6 * 86400000 + HOUR);
   const first = sent[0]!;
-  const sender = await f.bridge.status(jarvis, { messageId: first.id });
+  const sender = await f.bridge.status(atlas, { messageId: first.id });
   assert.equal(sender.deliveryState, 'expired_unacknowledged');
   assert.ok(sender.sync?.supersededBy);
   assert.equal(sender.needsAttention, false);
   const archived = f.snapshot().senderArchive!;
   assert.equal(Object.keys(archived).length, 101);
   assert.ok(sent.every(m => archived[m.id]?.envelope.text === m.text));
-  assert.equal((await f.send(f.message(), who('jarvis', f.clock() + HOUR))).duplicate, false);
+  assert.equal((await f.send(f.message(), who('atlas', f.clock() + HOUR))).duplicate, false);
   f.advance(2 * 86400000);
   assert.equal((await f.send(first)).duplicate, true, 'the archive prevents replay after its ordinary tombstone lapses');
 });
@@ -3225,8 +3225,8 @@ for (const batch of [false, true]) test('duplicate ' + (batch ? 'direct batch' :
   assert.ok((await recoveryWorker(f, []).run(job)).transportAccepted);
   let effects = 0;
   const handle = async () => {
-    await f.bridge.read(friday, { messageId });
-    const claim = await f.bridge.claim(friday, { messageId });
+    await f.bridge.read(relay, { messageId });
+    const claim = await f.bridge.claim(relay, { messageId });
     assert.ok(claim.claimId);
     effects++; // Non-idempotent. Crash before the result record and ACK.
     return claim.claimId;
@@ -3237,39 +3237,39 @@ for (const batch of [false, true]) test('duplicate ' + (batch ? 'direct batch' :
   f.advance(MINUTE);
   await assert.rejects(handle(), /receipt_reconciliation_required/);
   assert.equal(f.snapshot().receipts[messageId]!.claimId, claimId);
-  assert.equal((await f.bridge.status(jarvis, { messageId: m.id })).deliveryState, 'uncertain');
-  const authorization = { outcome: 'handled', receiver: 'friday', messageId, claimId,
+  assert.equal((await f.bridge.status(atlas, { messageId: m.id })).deliveryState, 'uncertain');
+  const authorization = { outcome: 'handled', receiver: 'relay', messageId, claimId,
     originalIds: [m.id], from: f.clock(), until: f.clock() + MINUTE };
-  await assert.rejects(f.bridge.complete(friday, { ...args, reconciliation: authorization }), /invalid_params/);
-  for (const invalid of [{ outcome: 'unknown' }, { claimId: randomUUID() }, { receiver: 'jarvis' },
+  await assert.rejects(f.bridge.complete(relay, { ...args, reconciliation: authorization }), /invalid_params/);
+  for (const invalid of [{ outcome: 'unknown' }, { claimId: randomUUID() }, { receiver: 'atlas' },
     { messageId: randomUUID() }, { originalIds: [randomUUID()] }, { until: f.clock() }, { until: f.clock() + 6 * MINUTE }]) {
     grant = JSON.stringify({ ...authorization, ...invalid });
-    await assert.rejects(f.bridge.complete(friday, args), /stale_receipt_claim/);
+    await assert.rejects(f.bridge.complete(relay, args), /stale_receipt_claim/);
   }
   grant = JSON.stringify(authorization);
   await assert.rejects(handle(), /receipt_reconciliation_required/);
   revokeOnPrepare = true;
-  await assert.rejects(f.bridge.complete(friday, args), /stale_receipt_claim/);
+  await assert.rejects(f.bridge.complete(relay, args), /stale_receipt_claim/);
   assert.equal(ackOf(f.snapshot(), messageId).length, 0);
   revokeOnPrepare = false;
   grant = JSON.stringify(authorization);
-  const done = await f.bridge.complete(friday, args);
+  const done = await f.bridge.complete(relay, args);
   grant = undefined;
   assert.ok(done.ackMessageId);
-  assert.equal((await f.bridge.complete(friday, args)).ackMessageId, done.ackMessageId);
-  assert.equal((await f.bridge.claim(friday, { messageId })).completed, true);
-  assert.equal((await f.bridge.status(jarvis, { messageId: m.id })).deliveryState, 'receiver_confirmed');
+  assert.equal((await f.bridge.complete(relay, args)).ackMessageId, done.ackMessageId);
+  assert.equal((await f.bridge.claim(relay, { messageId })).completed, true);
+  assert.equal((await f.bridge.status(atlas, { messageId: m.id })).deliveryState, 'receiver_confirmed');
   assert.equal(ackOf(f.snapshot(), messageId).length, 1);
   assert.equal(effects, 1);
 });
 
 for (const lane of ['wake', 'sync'] as const) {
-  test(`pinned Jarvis ${lane}: five callbacks without installation metadata share one result and ACK`, async () => {
+  test(`pinned Atlas ${lane}: five callbacks without installation metadata share one result and ACK`, async () => {
     const expectedInstanceId = randomUUID();
-    const f = await runtimeFixture({ BRIDGE_INSTANCE_ID: expectedInstanceId, BRIDGE_WAKE_SYNC_RECIPIENTS: 'jarvis' });
-    const source = f.message({ from: 'friday', to: 'jarvis', class: lane,
+    const f = await runtimeFixture({ BRIDGE_INSTANCE_ID: expectedInstanceId, BRIDGE_WAKE_SYNC_RECIPIENTS: 'atlas' });
+    const source = f.message({ from: 'relay', to: 'atlas', class: lane,
       expiresAt: iso(start + (lane === 'sync' ? 6 : 1) * HOUR) });
-    const sent = (await f.call('friday', 'bridge_message_send', source)).structuredContent;
+    const sent = (await f.call('relay', 'bridge_message_send', source)).structuredContent;
     assert.equal(sent.delivery, lane === 'sync' ? 'batched' : 'immediate');
     if (lane === 'sync') {
       f.set(noon);
@@ -3279,25 +3279,25 @@ for (const lane of ['wake', 'sync'] as const) {
     assert.ok(typeof messageId === 'string');
     const args = { messageId, expectedInstanceId };
     for (const tool of ['bridge_read', 'bridge_receipt_claim']) {
-      assert.equal((await f.call('friday', tool, args)).structuredContent.error, 'message_not_found');
+      assert.equal((await f.call('relay', tool, args)).structuredContent.error, 'message_not_found');
     }
     const callbacks = await Promise.all(Array.from({ length: 5 }, async () => {
-      const read = (await f.call('jarvis', 'bridge_read', args)).structuredContent;
-      assert.equal(read.envelope.to, 'jarvis');
+      const read = (await f.call('atlas', 'bridge_read', args)).structuredContent;
+      assert.equal(read.envelope.to, 'atlas');
       assert.equal(lane === 'sync' ? read.syncBatches[0]!.items[0]!.messageId : read.envelope.id, source.id);
-      return (await f.call('jarvis', 'bridge_receipt_claim', args)).structuredContent;
+      return (await f.call('atlas', 'bridge_receipt_claim', args)).structuredContent;
     }));
     const winners = callbacks.filter(c => c.claimId);
     assert.equal(winners.length, 1);
     assert.equal(callbacks.filter(c => c.error === 'receipt_busy').length, 4);
     const completion = { ...args, claimId: winners[0]!.claimId, hostedEventId: null, hostedTurnId: null };
-    await f.call('jarvis', 'bridge_receipt_complete', completion); // response lost
+    await f.call('atlas', 'bridge_receipt_complete', completion); // response lost
     const [ack] = ackOf(f.document(), messageId);
     assert.ok(ack);
-    const retry = (await f.call('jarvis', 'bridge_receipt_complete', completion)).structuredContent;
+    const retry = (await f.call('atlas', 'bridge_receipt_complete', completion)).structuredContent;
     assert.equal(retry.ackMessageId, ack.envelope.id);
     assert.equal(ackOf(f.document(), messageId).length, 1);
-    assert.equal((await f.call('jarvis', 'bridge_receipt_claim', args)).structuredContent.completed, true);
+    assert.equal((await f.call('atlas', 'bridge_receipt_claim', args)).structuredContent.completed, true);
   });
 }
 
@@ -3305,12 +3305,12 @@ test('a crash after execution leaves a pinned claim unresolved across lease expi
   const expectedInstanceId = randomUUID();
   const f = await runtimeFixture({ BRIDGE_INSTANCE_ID: expectedInstanceId });
   const source = f.message({ class: 'wake', expiresAt: iso(start + HOUR) });
-  await f.call('jarvis', 'bridge_message_send', source);
+  await f.call('atlas', 'bridge_message_send', source);
   const args = { messageId: source.id, expectedInstanceId };
   const results: string[] = [];
   const handle = async () => {
-    await f.call('friday', 'bridge_read', args);
-    const claim = (await f.call('friday', 'bridge_receipt_claim', args)).structuredContent;
+    await f.call('relay', 'bridge_read', args);
+    const claim = (await f.call('relay', 'bridge_receipt_claim', args)).structuredContent;
     if (claim.claimId) results.push(source.id); // execution persisted, process lost before completion
     return claim;
   };

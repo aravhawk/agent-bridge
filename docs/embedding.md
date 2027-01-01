@@ -5,6 +5,11 @@ Use it when the host already has a Vercel project and a PostgreSQL database, and
 second deployment would add only another network hop. Peer URLs, OAuth audiences,
 principals, message IDs, reservations and delivery behavior do not change.
 
+Set `BRIDGE_PUBLIC_ORIGIN`, `BRIDGE_PEERS` and any other
+[deployment identity](configuration.md#deployment-identity) settings in the
+host process **before import**, including during builds. The `env` argument
+supplies runtime settings and cannot change these values.
+
 ```ts
 import { createEmbeddedBridge, runtimeDatabaseUrl } from 'agent-inbox-bridge/embed';
 
@@ -24,7 +29,7 @@ The host must do the following.
 2. Mount `bridge.queue` as a `queue/v2beta` consumer for `QUEUE_TOPIC` with 20 maximum
    deliveries. A queue consumer has no public URL. Never route to it from a public path.
 3. Apply [schema.sql](../schema.sql) and
-   [authority-schema.sql](../cloudflare/authority-schema.sql), then record the writer
+   [authority-schema.sql](../adapters/authority-schema.sql), then record the writer
    identity, epoch and storage-key fingerprint. Every transition checks all three plus the
    `active` mode in the same transaction. Reads and writes fail closed on a mismatch.
 4. Pass only the settings the Bridge needs. `CRON_SECRET` authorizes the scheduler route,

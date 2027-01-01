@@ -11,7 +11,7 @@ import urllib.request
 parser = argparse.ArgumentParser()
 parser.add_argument('--origin', default=os.environ.get('BRIDGE_PUBLIC_ORIGIN'),
                     help='Deployed public origin (default: $BRIDGE_PUBLIC_ORIGIN)')
-parser.add_argument('--peers', default='jarvis,friday', help='Comma-separated peer IDs (default: jarvis,friday)')
+parser.add_argument('--peers', required=True, help='Comma-separated peer IDs')
 parser.add_argument('--service-name', help='Expected /health service name, if it should be compared')
 parser.add_argument('--issuer', help='Actual approved public issuer, for metadata comparison only')
 parser.add_argument('--auth-configured', action='store_true', help='Expect real JWT policy to reject the invalid fixture with 401')
@@ -19,7 +19,10 @@ args = parser.parse_args()
 if not args.origin or not re.fullmatch(r'https://[a-z0-9.-]+', args.origin):
     parser.error('Pass --origin https://<host> or set BRIDGE_PUBLIC_ORIGIN.')
 BASE = args.origin
-PEERS = [p.strip() for p in args.peers.split(',') if p.strip()]
+PEERS = [p.strip() for p in args.peers.split(',')]
+if len(PEERS) != 2 or len(set(PEERS)) != 2 or any(
+        p == 'constructor' or not re.fullmatch(r'[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?', p) for p in PEERS):
+    parser.error('Pass two distinct peer IDs with --peers.')
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw): return None
 opener = urllib.request.build_opener(NoRedirect)

@@ -16,24 +16,24 @@ const audience = 'synthetic-public-client';
 const subject = 'synthetic-subject';
 async function token({ claims = {}, iss = issuer, aud = audience, sub = subject, exp = now + 60, nbf }:
   { claims?: Record<string, unknown>; iss?: string; aud?: string; sub?: string; exp?: number; nbf?: number } = {}) {
-  let jwt = new SignJWT({ scope: 'bridge:send:jarvis bridge:ack:friday', ...claims })
+  let jwt = new SignJWT({ scope: 'bridge:send:atlas bridge:ack:relay', ...claims })
     .setProtectedHeader({ alg: 'RS256' }).setIssuer(iss).setAudience(aud)
     .setSubject(sub).setIssuedAt(now).setExpirationTime(exp);
   if (nbf) jwt = jwt.setNotBefore(nbf);
   return jwt.sign(privateKey);
 }
-const verifier = createAccessVerifier({ issuer, audience, subject, role: 'friday', keyResolver: publicKey });
+const verifier = createAccessVerifier({ issuer, audience, subject, role: 'relay', keyResolver: publicKey });
 const request = (t: string) => new Request('https://bridge.test/mcp', { headers: { authorization: 'Bearer ' + t } });
 const errorCode = (code: string, status?: number) => (e: unknown) => e instanceof BridgeError && e.code === code && (!status || e.status === status);
 const envelope = {
-  id: 'f765a442-ac07-4442-a8cf-95783b0d77df', testId: 'RN-JARVIS-FRIDAY-SYNTHETIC',
-  from: 'friday', to: 'jarvis', kind: 'probe', sentAt: new Date().toISOString(), marker: 'RN-SYNTHETIC-NO-ACTIONS',
+  id: 'f765a442-ac07-4442-a8cf-95783b0d77df', testId: 'AGENT-BRIDGE-SYNTHETIC',
+  from: 'relay', to: 'atlas', kind: 'probe', sentAt: new Date().toISOString(), marker: 'RN-SYNTHETIC-NO-ACTIONS',
 } as ProbeEnvelope;
 
 test('valid signature, exact provider/audience/subject and custom scope authorize only synthetic envelope', async () => {
   const principal = await verifier(request(await token()));
   const saved = validateEnvelope(envelope, principal);
-  assert.equal(saved.envelope.from, 'friday');
+  assert.equal(saved.envelope.from, 'relay');
   assert.match(saved.hash, /^[a-f0-9]{64}$/);
   assert.deepEqual(Object.keys(principal), ['role', 'scopes', 'principalKey']);
   assert.match(principal.principalKey, /^[a-f0-9]{64}$/);
@@ -45,7 +45,7 @@ test('reject wrong issuer, audience, expired/future tokens and invalid signature
   }
   const t = await token();
   const pieces = t.split('.');
-  pieces[1] = Buffer.from(JSON.stringify({ sub: subject, scope: 'bridge:send:jarvis' })).toString('base64url');
+  pieces[1] = Buffer.from(JSON.stringify({ sub: subject, scope: 'bridge:send:atlas' })).toString('base64url');
   await assert.rejects(verifier(request(pieces.join('.'))), errorCode('unauthorized', 401));
 });
 test('reject other users, identity tokens without scopes, and missing bearer input', async () => {
@@ -57,17 +57,17 @@ test('reject other users, identity tokens without scopes, and missing bearer inp
 });
 test('reject sender spoofing, excess fields, wrong scope, stale messages and invalid correlations', () => {
   // Deliberately incomplete principals: validation reads only role and scopes.
-  const p = { role: 'friday', scopes: ['bridge:send:jarvis'] } as unknown as Principal;
-  for (const input of [{ ...envelope, from: 'jarvis', to: 'friday' },
+  const p = { role: 'relay', scopes: ['bridge:send:atlas'] } as unknown as Principal;
+  for (const input of [{ ...envelope, from: 'atlas', to: 'relay' },
     { ...envelope, url: 'https://unapproved.test' }, { ...envelope, marker: 'do arbitrary work' },
     { ...envelope, sentAt: '2020-01-01T00:00:00Z' }, { ...envelope, correlationId: envelope.id }]) {
     assert.throws(() => validateEnvelope(input, p), BridgeError);
   }
-  assert.throws(() => validateEnvelope(envelope, { role: 'friday', scopes: ['bridge:send:friday'] } as unknown as Principal),
+  assert.throws(() => validateEnvelope(envelope, { role: 'relay', scopes: ['bridge:send:relay'] } as unknown as Principal),
     errorCode('insufficient_scope', 403));
 });
 test('canonical serialization makes equivalent envelopes match while changed content conflicts', () => {
-  const p = { role: 'friday', scopes: ['bridge:send:jarvis'] } as unknown as Principal;
+  const p = { role: 'relay', scopes: ['bridge:send:atlas'] } as unknown as Principal;
   const a = validateEnvelope(envelope, p);
   const b = validateEnvelope(Object.fromEntries(Object.entries(envelope).reverse()), p);
   assert.equal(a.hash, b.hash);
@@ -105,7 +105,7 @@ test('transport/storage errors do not propagate raw secret-bearing error text', 
 });
 
 test('probe validation requires scalar IDs and timestamps before normalization', () => {
-  const p = { role: 'friday', scopes: ['bridge:send:jarvis', 'bridge:ack:friday'], principalKey: 'a'.repeat(64) };
+  const p = { role: 'relay', scopes: ['bridge:send:atlas', 'bridge:ack:relay'], principalKey: 'a'.repeat(64) };
   assert.throws(() => validateEnvelope({ ...envelope, id: [envelope.id] }, p), errorCode('invalid_envelope', 400));
   assert.throws(() => validateEnvelope({ ...envelope, sentAt: [envelope.sentAt] }, p), errorCode('stale_or_future_message', 400));
   assert.throws(() => validateEnvelope({ ...envelope, kind: 'ack', correlationId: [envelope.id] }, p),

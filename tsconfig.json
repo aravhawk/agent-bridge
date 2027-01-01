@@ -34,6 +34,6 @@
     "api/**/*.ts",
     "scripts/**/*.ts",
     "test/**/*.ts",
-    "cloudflare/**/*.ts"
+    "adapters/**/*.ts"
   ]
 }

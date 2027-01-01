@@ -21,17 +21,17 @@ const start = Date.UTC(2026, 9, 22), policyId = 'c'.repeat(64);
 function fixture() {
   let now = start;
   const clock = () => now, expiry = start + 600000, store = new MemoryStore();
-  const who = (role: string) => Object.defineProperty<Principal>({ role, principalKey: (role === 'jarvis' ? 'a' : 'b').repeat(64),
+  const who = (role: string) => Object.defineProperty<Principal>({ role, principalKey: (role === 'atlas' ? 'a' : 'b').repeat(64),
     scopes: Object.values(SCOPES[role]!) }, VERIFIED_AUTHORIZATION, { value: { policyId, expiresAt: expiry } }) as VerifiedPrincipal;
-  const jarvis = who('jarvis'), friday = who('friday');
-  const params = { name: EVENT_NAME, arguments: { recipient: 'jarvis' }, ttlMs: 10000, cursor: null,
+  const atlas = who('atlas'), relay = who('relay');
+  const params = { name: EVENT_NAME, arguments: { recipient: 'atlas' }, ttlMs: 10000, cursor: null,
     delivery: { mode: 'webhook', url: 'https://callback.example.test/contract',
       secret: 'whsec_' + Buffer.alloc(32, 6).toString('base64') } };
   const events = new NativeEvents({ store, protector: createProtector(Buffer.alloc(32, 7)),
     policyId, clock, enabled: true, transport: async (_url: string, req: TransportRequest): Promise<TransportResponse> => ({ status: 200,
       body: JSON.stringify({ challenge: JSON.parse(req.body).challenge }) }) });
-  const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: { jarvis: policyId, friday: policyId } });
-  return { jarvis, friday, params, events, bridge, store, clock, expiry, advance: (ms: number) => { now += ms; } };
+  const bridge = new Bridge({ store, clock, dailyEnabled: true, messagePolicyIds: { atlas: policyId, relay: policyId } });
+  return { atlas, relay, params, events, bridge, store, clock, expiry, advance: (ms: number) => { now += ms; } };
 }
 
 test('MCP Event capabilities follow protocol discovery, role, scope and health-only fences', async () => {
@@ -49,33 +49,33 @@ test('MCP Event capabilities follow protocol discovery, role, scope and health-o
   const pre2 = ['2025-03-26', '2025-06-18', '2025-11-25'];
   for (const protocolVersion of pre2) {
     const params = { protocolVersion, capabilities: {}, clientInfo: { name: 'fixture', version: '1' } };
-    assert.deepEqual((await rpc(f.jarvis, 'initialize', params)).capabilities, { tools: {}, events: {} });
-    assert.deepEqual((await rpc({ ...f.jarvis, scopes: [SCOPES.jarvis!.probe] }, 'initialize', params)).capabilities, { tools: {} });
-    assert.deepEqual((await rpc(f.friday, 'initialize', params)).capabilities, { tools: {} });
-    assert.deepEqual((await rpc(f.jarvis, 'initialize', params, true)).capabilities, { tools: {} });
+    assert.deepEqual((await rpc(f.atlas, 'initialize', params)).capabilities, { tools: {}, events: {} });
+    assert.deepEqual((await rpc({ ...f.atlas, scopes: [SCOPES.atlas!.probe] }, 'initialize', params)).capabilities, { tools: {} });
+    assert.deepEqual((await rpc(f.relay, 'initialize', params)).capabilities, { tools: {} });
+    assert.deepEqual((await rpc(f.atlas, 'initialize', params, true)).capabilities, { tools: {} });
   }
   const v2 = { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } };
-  assert.deepEqual((await rpc(f.jarvis, 'initialize', v2)).capabilities, { tools: {} });
-  assert.deepEqual((await rpc(f.jarvis, 'server/discover')).capabilities, { tools: {}, events: {} });
-  assert.deepEqual((await rpc({ ...f.jarvis, scopes: [SCOPES.jarvis!.probe] }, 'server/discover')).capabilities, { tools: {} });
-  assert.deepEqual((await rpc(f.friday, 'server/discover')).capabilities, { tools: {} });
-  assert.deepEqual((await rpc(f.jarvis, 'server/discover', {}, true)).capabilities, { tools: {} });
+  assert.deepEqual((await rpc(f.atlas, 'initialize', v2)).capabilities, { tools: {} });
+  assert.deepEqual((await rpc(f.atlas, 'server/discover')).capabilities, { tools: {}, events: {} });
+  assert.deepEqual((await rpc({ ...f.atlas, scopes: [SCOPES.atlas!.probe] }, 'server/discover')).capabilities, { tools: {} });
+  assert.deepEqual((await rpc(f.relay, 'server/discover')).capabilities, { tools: {} });
+  assert.deepEqual((await rpc(f.atlas, 'server/discover', {}, true)).capabilities, { tools: {} });
 });
 
 test('contract: repeated subscribe re-grants TTL within the unchanged verified-token expiry', async () => {
-  const f = fixture(), first = await f.events.subscribe(f.jarvis, f.params);
+  const f = fixture(), first = await f.events.subscribe(f.atlas, f.params);
   f.advance(5000);
-  const next = await f.events.subscribe(f.jarvis, f.params);
+  const next = await f.events.subscribe(f.atlas, f.params);
   assert.equal(next.id, first.id);
   assert.equal(Date.parse(next.refreshBefore), f.clock() + f.params.ttlMs);
   assert.ok(Date.parse(next.refreshBefore) <= f.expiry);
 });
 
 test('contract: an expired shorter TTL can recover under still-valid authority after restart', async () => {
-  const f = fixture(), first = await f.events.subscribe(f.jarvis, f.params);
+  const f = fixture(), first = await f.events.subscribe(f.atlas, f.params);
   f.advance(10001);
   f.events.store = new MemoryStore(f.store.snapshot());
-  const next = await f.events.subscribe(f.jarvis, f.params);
+  const next = await f.events.subscribe(f.atlas, f.params);
   assert.equal(next.id, first.id);
   assert.equal(Date.parse(next.refreshBefore), f.clock() + f.params.ttlMs);
   assert.equal(Object.keys((f.events.store as MemoryStore).snapshot().subscriptions).length, 1);
@@ -83,15 +83,15 @@ test('contract: an expired shorter TTL can recover under still-valid authority a
 });
 
 test('contract: a busy receipt is a tool execution error, not a failed MCP connection', async () => {
-  const f = fixture(); await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
+  const f = fixture(); await f.events.subscribe(f.atlas, { ...f.params, ttlMs: null });
   const id = randomUUID();
-  await f.bridge.sendMessage(f.friday, { protocol: 'jarvis-friday/1', id, threadId: randomUUID(),
-    from: 'friday', to: 'jarvis', kind: 'message', route: 'inbox', text: 'Offline fixture only.',
+  await f.bridge.sendMessage(f.relay, { protocol: 'atlas-relay/1', id, threadId: randomUUID(),
+    from: 'relay', to: 'atlas', kind: 'message', route: 'inbox', text: 'Offline fixture only.',
     sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 60000).toISOString() });
-  const firstClaim = await f.bridge.claim(f.jarvis, { messageId: id });
-  const handler = createMcpHandler({ enabled: true, verify: async () => f.jarvis,
+  const firstClaim = await f.bridge.claim(f.atlas, { messageId: id });
+  const handler = createMcpHandler({ enabled: true, verify: async () => f.atlas,
     bridge: f.bridge, events: f.events, scheduleJobs: async () => {}, health: () => ({}) });
-  const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST',
+  const response = await handler(new Request(resourceFor('atlas'), { method: 'POST',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1,
       method: 'tools/call', params: { name: 'bridge_receipt_claim', arguments: { messageId: id } } }) }));
   const rpc = await response.json() as ToolResponse;
@@ -99,17 +99,17 @@ test('contract: a busy receipt is a tool execution error, not a failed MCP conne
   assert.equal(rpc.result.isError, true);
   assert.deepEqual(rpc.result.structuredContent, { error: 'receipt_busy' });
   assert.deepEqual(f.store.snapshot().receipts[id], {
-    state: 'claimed', owner: f.jarvis.principalKey,
+    state: 'claimed', owner: f.atlas.principalKey,
     claimId: firstClaim.claimId, leaseUntil: Date.parse(firstClaim.leaseUntil!),
   });
 });
 
 for (const phase of ['access_check', 'state_recheck']) {
   test(`recovery: temporary storage failure in ${phase} does not permanently kill authorized queued work`, async () => {
-    const f = fixture(); await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
+    const f = fixture(); await f.events.subscribe(f.atlas, { ...f.params, ttlMs: null });
     const id = randomUUID();
-    const sent = await f.bridge.sendMessage(f.friday, { protocol: 'jarvis-friday/1', id, threadId: randomUUID(),
-      from: 'friday', to: 'jarvis', kind: 'message', route: 'inbox', text: 'Offline recovery fixture.',
+    const sent = await f.bridge.sendMessage(f.relay, { protocol: 'atlas-relay/1', id, threadId: randomUUID(),
+      from: 'relay', to: 'atlas', kind: 'message', route: 'inbox', text: 'Offline recovery fixture.',
       sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 600000).toISOString() });
     let reads = 0, posts = 0;
     const faultingStore: Store = { transaction: <T>(op: Transition<T>): Promise<T> => {
@@ -117,7 +117,7 @@ for (const phase of ['access_check', 'state_recheck']) {
       return f.store.transaction(op);
     } };
     const options: DeliveryWorkerOptions = { store: faultingStore, clock: f.clock, enabled: true, policyId,
-      messagePolicyIds: { jarvis: policyId, friday: policyId }, protector: f.events.protector,
+      messagePolicyIds: { atlas: policyId, relay: policyId }, protector: f.events.protector,
       transport: async () => { posts++; return { status: 202 }; },
       accessAllowed: async () => {
         if (phase === 'access_check') throw new BridgeError('storage_unavailable', 503);
@@ -140,20 +140,20 @@ for (const phase of ['access_check', 'state_recheck']) {
 
 test('wire lifecycle: valid renewal, hard401 challenge, later verified token and same-identity recovery', async () => {
   const f = fixture(), { publicKey, privateKey } = await generateKeyPair('RS256');
-  const sign = (expiry: number) => new SignJWT({ scope: SCOPES.jarvis!.ack }).setProtectedHeader({ alg: 'RS256' })
-    .setIssuer(ISSUER).setSubject('fixture-wire-lifecycle').setAudience(resourceFor('jarvis'))
+  const sign = (expiry: number) => new SignJWT({ scope: SCOPES.atlas!.ack }).setProtectedHeader({ alg: 'RS256' })
+    .setIssuer(ISSUER).setSubject('fixture-wire-lifecycle').setAudience(resourceFor('atlas'))
     .setIssuedAt(Math.floor(start / 1000)).setExpirationTime(expiry / 1000).sign(privateKey);
-  const verifier = () => createAccessVerifier({ issuer: ISSUER, audience: resourceFor('jarvis'),
-    subject: 'fixture-wire-lifecycle', role: 'jarvis', keyResolver: publicKey, currentDate: new Date(f.clock()) });
+  const verifier = () => createAccessVerifier({ issuer: ISSUER, audience: resourceFor('atlas'),
+    subject: 'fixture-wire-lifecycle', role: 'atlas', keyResolver: publicKey, currentDate: new Date(f.clock()) });
   const token = await sign(start + 5000);
-  const request = (bearer: string) => new Request(resourceFor('jarvis'), { method: 'POST', headers: {
+  const request = (bearer: string) => new Request(resourceFor('atlas'), { method: 'POST', headers: {
     authorization: 'Bearer ' + bearer, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'events/subscribe', params: { ...f.params, ttlMs: 1000 } }) });
   const principal = await verifier()(request(token));
   f.events.policyId = principal[VERIFIED_AUTHORIZATION].policyId;
   const handler = createMcpHandler({ enabled: true, verify: req => verifier()(req), bridge: f.bridge,
     events: f.events, scheduleJobs: async () => assert.fail('renewal never enqueues application events'),
-    resourceMetadataUrl: metadataFor('jarvis') });
+    resourceMetadataUrl: metadataFor('atlas') });
   const firstResponse = await handler(request(token)), first = (await firstResponse.json() as RpcResponse<{ id: string }>).result;
   assert.equal(firstResponse.status, 200);
   f.advance(500);
@@ -162,7 +162,7 @@ test('wire lifecycle: valid renewal, hard401 challenge, later verified token and
   f.advance(4500);
   const before = f.store.snapshot(), denied = await handler(request(token));
   assert.equal(denied.status, 401);
-  assert.equal(denied.headers.get('www-authenticate'), `Bearer resource_metadata="${metadataFor('jarvis')}"`);
+  assert.equal(denied.headers.get('www-authenticate'), `Bearer resource_metadata="${metadataFor('atlas')}"`);
   assert.deepEqual(f.store.snapshot(), before, 'pre-auth failures neither renew nor journal');
   f.events.store = new MemoryStore(before);
   const fresh = await sign(start + 600000), recoveredResponse = await handler(request(fresh));
@@ -183,10 +183,10 @@ test('tool boundary consistently exposes sanitized execution failures while reta
     [new BridgeError('insufficient_scope', 403), 403, 'insufficient_scope'],
     [new BridgeError('unauthorized', 401), 401, 'unauthorized']] as [Error, number, string][];
   for (const [error, status, code] of cases) {
-    const handler = createMcpHandler({ enabled: true, verify: async () => f.jarvis,
+    const handler = createMcpHandler({ enabled: true, verify: async () => f.atlas,
       bridge: { claim: async () => { throw error; } } as Partial<McpBridge> as McpBridge, events: f.events, scheduleJobs: async () => {},
-      resourceMetadataUrl: metadataFor('jarvis') });
-    const request = (method: string) => new Request(resourceFor('jarvis'), { method: 'POST', headers: { 'content-type': 'application/json' },
+      resourceMetadataUrl: metadataFor('atlas') });
+    const request = (method: string) => new Request(resourceFor('atlas'), { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 43, method, params: { name: 'bridge_receipt_claim', arguments: { messageId: randomUUID() } } }) });
     const response = await handler(request('tools/call')), rpc = await response.json() as ToolResponse;
     assert.equal(response.status, status);
@@ -203,20 +203,20 @@ test('tool boundary consistently exposes sanitized execution failures while reta
 
 test('storage retries remain bounded and never bypass source expiry, denial or terminal configuration errors', async () => {
   for (const mode of ['budget', 'expiry', 'denial', 'configuration']) {
-    const f = fixture(); await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
-    const id = randomUUID(), sent = await f.bridge.sendMessage(f.friday, { protocol: 'jarvis-friday/1', id,
-      threadId: randomUUID(), from: 'friday', to: 'jarvis', kind: 'message', route: 'inbox', text: 'Offline budget fixture.',
+    const f = fixture(); await f.events.subscribe(f.atlas, { ...f.params, ttlMs: null });
+    const id = randomUUID(), sent = await f.bridge.sendMessage(f.relay, { protocol: 'atlas-relay/1', id,
+      threadId: randomUUID(), from: 'relay', to: 'atlas', kind: 'message', route: 'inbox', text: 'Offline budget fixture.',
       sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 600000).toISOString() });
     let posts = 0, failures = mode === 'budget' ? Infinity : 1;
     const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, policyId,
-      messagePolicyIds: { jarvis: policyId, friday: policyId }, protector: f.events.protector,
+      messagePolicyIds: { atlas: policyId, relay: policyId }, protector: f.events.protector,
       transport: async () => { posts++; return { status: 202 }; }, accessAllowed: async () => {
         if (failures-- > 0) throw new BridgeError(mode === 'configuration' ? 'storage_configuration_required' : 'storage_unavailable', 503);
         return true;
       } });
     await worker.run(sent.jobIds[0]!);
     if (mode === 'expiry') f.advance(600000);
-    if (mode === 'denial') await f.store.transaction(s => { s.resourceDenials = { [f.friday.principalKey]: {} as ResourceDenial }; });
+    if (mode === 'denial') await f.store.transaction(s => { s.resourceDenials = { [f.relay.principalKey]: {} as ResourceDenial }; });
     for (let n = 0; n < 6; n++) { f.advance(16000); await worker.run(sent.jobIds[0]!); }
     const job = f.store.snapshot().jobs[sent.jobIds[0]!]!;
     assert.equal(job.state, 'dead'); assert.ok(job.attempts <= 5); assert.equal(posts, 0);
@@ -230,13 +230,13 @@ test('storage retries remain bounded and never bypass source expiry, denial or t
 });
 
 test('an adapter storage error after transport starts is terminal, not a pre-send recovery opportunity', async () => {
-  const f = fixture(); await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
-  const id = randomUUID(), sent = await f.bridge.sendMessage(f.friday, { protocol: 'jarvis-friday/1', id,
-    threadId: randomUUID(), from: 'friday', to: 'jarvis', kind: 'message', route: 'inbox', text: 'Offline ambiguous adapter fixture.',
+  const f = fixture(); await f.events.subscribe(f.atlas, { ...f.params, ttlMs: null });
+  const id = randomUUID(), sent = await f.bridge.sendMessage(f.relay, { protocol: 'atlas-relay/1', id,
+    threadId: randomUUID(), from: 'relay', to: 'atlas', kind: 'message', route: 'inbox', text: 'Offline ambiguous adapter fixture.',
     sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 600000).toISOString() });
   let posts = 0;
   const worker = new DeliveryWorker({ store: f.store, clock: f.clock, enabled: true, policyId,
-    messagePolicyIds: { jarvis: policyId, friday: policyId }, protector: f.events.protector,
+    messagePolicyIds: { atlas: policyId, relay: policyId }, protector: f.events.protector,
     accessAllowed: async () => true, transport: async () => { posts++; throw new BridgeError('storage_unavailable', 503); } });
   await worker.run(sent.jobIds[0]!); f.advance(30000); await worker.run(sent.jobIds[0]!);
   const job = f.store.snapshot().jobs[sent.jobIds[0]!]!;
@@ -246,10 +246,10 @@ test('an adapter storage error after transport starts is terminal, not a pre-sen
 
 test('a failed immediate schedule reports uncertainty without promising an unwired reconciler', async () => {
   const f = fixture();
-  const handler = createMcpHandler({ enabled: true, verify: async () => f.jarvis, events: f.events,
+  const handler = createMcpHandler({ enabled: true, verify: async () => f.atlas, events: f.events,
     bridge: { sendMessage: async () => ({ messageId: randomUUID(), queued: true, jobIds: ['job_' + 'a'.repeat(64)] }) } as Partial<McpBridge> as McpBridge,
     scheduleJobs: async () => { throw Error('FIXTURE_PRIVATE_BACKEND'); } });
-  const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST', headers: { 'content-type': 'application/json' },
+  const response = await handler(new Request(resourceFor('atlas'), { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 44, method: 'tools/call', params: { name: 'bridge_message_send', arguments: {} } }) }));
   const result = (await response.json() as RpcResponse<ToolCallResult>).result;
   assert.equal(result.isError, false); assert.equal(result.structuredContent.queued, true);
@@ -261,12 +261,12 @@ test('a failed immediate schedule reports uncertainty without promising an unwir
 
 test('MCP reports malformed message fields as input errors, including on replay', async () => {
   const f = fixture();
-  const message = { protocol: 'jarvis-friday/1', id: randomUUID(), threadId: randomUUID(),
-    from: 'jarvis', to: 'friday', kind: 'message', route: 'inbox', text: 'Fixture',
+  const message = { protocol: 'atlas-relay/1', id: randomUUID(), threadId: randomUUID(),
+    from: 'atlas', to: 'relay', kind: 'message', route: 'inbox', text: 'Fixture',
     sentAt: new Date(f.clock()).toISOString(), expiresAt: new Date(f.clock() + 60000).toISOString() };
-  await f.events.subscribe(f.jarvis, { ...f.params, ttlMs: null });
-  await f.bridge.sendMessage(f.jarvis, message);
-  const handler = createMcpHandler({ enabled: true, verify: async () => f.jarvis,
+  await f.events.subscribe(f.atlas, { ...f.params, ttlMs: null });
+  await f.bridge.sendMessage(f.atlas, message);
+  const handler = createMcpHandler({ enabled: true, verify: async () => f.atlas,
     bridge: f.bridge, events: f.events, scheduleJobs: async () => {} });
   for (const [fields, error] of [
     [{ id: [message.id] }, 'invalid_message'],
@@ -275,7 +275,7 @@ test('MCP reports malformed message fields as input errors, including on replay'
     [{ sentAt: { toString: null } }, 'invalid_message_lifetime'],
     [{ dueAt: { toString: null } }, 'invalid_message_schedule'],
   ] as const) {
-    const response = await handler(new Request(resourceFor('jarvis'), { method: 'POST', headers: { 'content-type': 'application/json' },
+    const response = await handler(new Request(resourceFor('atlas'), { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
         params: { name: 'bridge_message_send', arguments: { ...message, ...fields } } }) }));
     assert.deepEqual((await response.json() as ToolResponse).result.structuredContent, { error });
